@@ -145,7 +145,8 @@ src/lego_rl/
 │   ├── store.py          # ProvenanceStore 接口（Memory / RayObjectStore / TransferQueue）
 │   └── schema.py         # Plugin Tensor Registry（声明对齐与 padding 规则）
 ├── bridge/               # [编排桥接层] 独立于具体 trainer，依赖 env + provenance
-│   ├── coordinator.py    # GroupRolloutCoordinator（并发控制、组超时、故障分类）
+│   ├── episode.py        # EpisodeRunner（单条轨迹异步多轮执行、超时重试、Provenance 防泄漏）
+│   ├── coordinator.py    # GroupRolloutCoordinator（组级协程并发调度、早停、故障与陈旧度治理）
 │   ├── policy_client.py  # AbstractPolicyClient（TITO 采样抽象）
 │   ├── packer.py         # TrajectoryPacker（mask 构造、截断、多子轨迹拆分）
 │   └── harness_proxy.py  # 可选：黑盒外部 Agent Harness 的本地 Token-Tracking Proxy

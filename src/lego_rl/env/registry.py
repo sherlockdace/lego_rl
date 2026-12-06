@@ -1,0 +1,59 @@
+"""Registry for named environments and ``EnvGroupBuilder`` factories."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from lego_rl.env.protocol import DefaultEnvGroupBuilder, EnvGroupBuilder, Environment
+
+EnvFactory = Callable[[], Environment]
+GroupBuilderFactory = Callable[[], EnvGroupBuilder]
+
+
+class EnvRegistry:
+    """In-memory registry decoupling environment resolution from rollout loops."""
+
+    def __init__(self) -> None:
+        self._env_factories: dict[str, EnvFactory] = {}
+        self._group_builders: dict[str, GroupBuilderFactory] = {}
+
+    def register_env(self, name: str, factory: EnvFactory, *, overwrite: bool = False) -> None:
+        if name in self._env_factories and not overwrite:
+            raise ValueError(f"Environment '{name}' is already registered.")
+        self._env_factories[name] = factory
+
+    def register_group_builder(
+        self,
+        name: str,
+        factory: GroupBuilderFactory,
+        *,
+        overwrite: bool = False,
+    ) -> None:
+        if name in self._group_builders and not overwrite:
+            raise ValueError(f"EnvGroupBuilder '{name}' is already registered.")
+        self._group_builders[name] = factory
+
+    def create_env(self, name: str) -> Environment:
+        if name not in self._env_factories:
+            raise KeyError(f"Unknown environment '{name}'. Registered: {sorted(self._env_factories)}")
+        return self._env_factories[name]()
+
+    def create_group_builder(self, name: str) -> EnvGroupBuilder:
+        if name in self._group_builders:
+            return self._group_builders[name]()
+        if name in self._env_factories:
+            return DefaultEnvGroupBuilder(self._env_factories[name])
+        raise KeyError(
+            f"Unknown environment or group builder '{name}'. "
+            f"Registered envs: {sorted(self._env_factories)}, "
+            f"builders: {sorted(self._group_builders)}"
+        )
+
+    def list_envs(self) -> list[str]:
+        return sorted(self._env_factories)
+
+    def list_group_builders(self) -> list[str]:
+        return sorted(set(self._env_factories) | set(self._group_builders))
+
+
+default_env_registry = EnvRegistry()

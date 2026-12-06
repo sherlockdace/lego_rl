@@ -1,0 +1,170 @@
+"""Framework-agnostic RL environment and verifier protocol definitions.
+
+Architectural invariant: ``lego_rl.env`` MUST NOT import ``verl``, ``torch``,
+``ray``, ``vllm``, ``sglang``, ``numpy``, or ``lego_rl.adapters``.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+from enum import Enum
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class ToolCall(BaseModel):
+    """Structured tool invocation parsed from a model's response."""
+
+    id: str
+    name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+class ToolSchema(BaseModel):
+    """JSON-Schema declaration of a tool exposed by an environment."""
+
+    name: str
+    description: str
+    parameters: dict[str, Any] = Field(default_factory=dict)
+
+
+class TaskSpec(BaseModel):
+    """Specification of a single RL task / problem instance."""
+
+    task_id: str
+    domain: str = "default"
+    prompt: list[dict[str, Any]]
+    ground_truth: dict[str, Any] = Field(default_factory=dict)
+    sandbox_spec: dict[str, Any] | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class Observation(BaseModel):
+    """Environment feedback appended to the agent's conversation context."""
+
+    messages: list[dict[str, Any]] = Field(default_factory=list)
+    raw_content: str | None = None
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
+    info: dict[str, Any] = Field(default_factory=dict)
+
+
+class Action(BaseModel):
+    """Semantic model action passed into an environment step.
+
+    ``extra="forbid"`` enforces the architectural boundary that sampling/RL
+    internals (``token_ids``, ``logprobs``, ``routed_experts``,
+    ``policy_version``) can never leak into ``Environment``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    raw_text: str
+    tool_calls: list[ToolCall] = Field(default_factory=list)
+    stop_reason: Literal["stop", "tool_calls", "length"] = "stop"
+
+
+class StepStatus(str, Enum):
+    """Outcome classification of a single environment step."""
+
+    OK = "ok"
+    TASK_ERROR = "task_error"
+    INFRA_ERROR = "infra_error"
+
+
+class StepResult(BaseModel):
+    """Return contract of ``Environment.step()``."""
+
+    observation: Observation = Field(default_factory=Observation)
+    step_reward: float = 0.0
+    done: bool = False
+    status: StepStatus = StepStatus.OK
+    error_detail: str | None = None
+    metrics: dict[str, float] = Field(default_factory=dict)
+
+
+class VerifyStatus(str, Enum):
+    """Outcome classification of terminal verification / reward scoring."""
+
+    OK = "ok"
+    INFRA_ERROR = "infra_error"
+    TIMEOUT = "timeout"
+
+
+class RewardResult(BaseModel):
+    """Structured reward and diagnostic payload returned by ``verify()``."""
+
+    reward: float
+    success: bool | None = None
+    components: dict[str, float] = Field(default_factory=dict)
+    status: VerifyStatus = VerifyStatus.OK
+    diagnostics: dict[str, Any] = Field(default_factory=dict)
+
+
+class TrajectorySummary(BaseModel):
+    """Semantic summary of a finished episode passed to ``verify()``.
+
+    Contains only business-level messages and rewards—never token IDs or
+    sampling probabilities.
+    """
+
+    task_id: str
+    messages: list[dict[str, Any]] = Field(default_factory=list)
+    final_text: str = ""
+    num_turns: int = 0
+    step_rewards: list[float] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class Environment(ABC):
+    """Stateful, single-episode RL environment abstraction."""
+
+    @abstractmethod
+    async def reset(
+        self,
+        task: TaskSpec,
+        seed: int | None = None,
+    ) -> tuple[Observation, list[ToolSchema]]:
+        """Initialize the episode and return the initial observation and tools."""
+
+    @abstractmethod
+    async def step(self, action: Action) -> StepResult:
+        """Advance the environment by one turn given a semantic model action."""
+
+    @abstractmethod
+    async def verify(self, trajectory_summary: TrajectorySummary) -> RewardResult:
+        """Compute terminal verifiable reward after the rollout finishes."""
+
+    @abstractmethod
+    async def close(self) -> None:
+        """Idempotently release resources (sandboxes, sessions, temp files)."""
+
+
+class EnvGroupBuilder(ABC):
+    """Builds a group of ``G`` isolated environments for the same ``TaskSpec``."""
+
+    @abstractmethod
+    async def make_envs(self, task: TaskSpec, group_size: int) -> list[Environment]:
+        """Instantiate ``group_size`` isolated environment instances."""
+
+    async def compute_group_rewards(
+        self,
+        task: TaskSpec,
+        results: list[RewardResult],
+        summaries: list[TrajectorySummary],
+    ) -> list[RewardResult]:
+        """Optional hook for group-level reward adjustments (e.g. pairwise judge)."""
+        return results
+
+
+class DefaultEnvGroupBuilder(EnvGroupBuilder):
+    """Default builder that creates ``group_size`` environments via a factory."""
+
+    def __init__(self, env_factory: Callable[[], Environment]) -> None:
+        self._env_factory = env_factory
+
+    async def make_envs(self, task: TaskSpec, group_size: int) -> list[Environment]:
+        if group_size <= 0:
+            raise ValueError(f"group_size must be positive, got {group_size}")
+        return [self._env_factory() for _ in range(group_size)]

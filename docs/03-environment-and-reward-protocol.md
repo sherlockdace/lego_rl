@@ -151,6 +151,19 @@ class EnvGroupBuilder(ABC):
 3. **Weighted / Gated Composite Verifier（组合打分器）**：
    - 支持门控逻辑（例如：格式错误直接归零，测试全过再加代码规范分），并将每一项得分写入 `RewardResult.components`，训练日志自动按维度聚合上报（借鉴 NeMo-Gym 的 `aggregate_metrics`）。
 
+### 4.1 Verifier 与 Rollout 的解耦及防 Reward Hacking 设计
+
+在 Coding / Terminal / SWE 类任务中，必须严格防止两类风险：**（1）模型在 rollout 期间偷看或篡改答案/测试集（Reward Hacking）；（2）耗时/重 CPU 验证阻塞调度事件循环。**
+
+`lego-rl` 的 `Environment`（`reset` / `step` / `verify` / `close`）+ `RemoteEnvServer`（`use_task_id_only` + 服务端 `task_loader`）+ `SandboxProvider`（`upload_bytes` / `download_bytes` / `exec`）天然支持以下两种防作弊解耦验证模式：
+
+| 验证模式 | 执行流程 | 适用场景 | 防作弊强度 |
+| :--- | :--- | :--- | :--- |
+| **模式 1：Post-Rollout Test Injection（结束后注入隐藏测试）** | 1) `reset()` 拉起**不含隐藏测试**的干净沙箱；<br>2) `step()` 阶段模型完全看不到测试文件；<br>3) Rollout 彻底结束后，`verify()` 通过 `sandbox.upload_bytes()` 上传隐藏测试并执行；<br>4) `close()` 销毁沙箱。 | **Terminal-Bench / OS 状态变更类任务**（需检查容器内文件、进程、配置等完整终态） | **高**：杜绝 rollout 期间偷看测试，但仍需防极端模型在 rollout 期间篡改 `pytest` / 系统二进制。 |
+| **模式 2：Clean-Room Artifact Verification（洁净室产物验证，Coding 推荐）** | 1) `step()` 结束后，`verify()` 仅从 rollout 沙箱提取**纯产物**（如 `git diff` patch）并立刻释放 rollout 沙箱；<br>2) 将纯 patch 投递给**全新的只读验证沙箱或独立异步 Verifier 服务**执行 `git apply` + 隐藏单元测试。 | **SWE-bench / 代码生成类任务**（终态可由代码补丁完整表达） | **最高**：即使模型在 rollout 沙箱内篡改了 `pytest`、留了后台进程或改了环境变量，也无法影响洁净室打分；且 rollout 沙箱可立刻归还温池复用。 |
+
+> **重型 Verifier 隔离纪律**：无论采用哪种模式，任何重型纯 Python CPU 校验（如复杂 SymPy 化简、本地编译）或长耗时验证，都**严禁**同步运行在 `GroupRolloutCoordinator` 的 `asyncio` 事件循环线程内，必须通过 `RemoteEnvServer`、独立沙箱或专用 CPU Verifier Worker 进程池做进程外隔离，并为 `verify()` 配置独立的 `verify_timeout_s`。
+
 ---
 
 ## 5. “一次编写，处处运行”的工作流

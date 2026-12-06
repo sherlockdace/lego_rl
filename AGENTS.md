@@ -57,6 +57,10 @@ Every PR and implementation MUST uphold the following invariants:
 6. **Sandbox Safety & Resource Hygiene**:
    - Every acquired sandbox MUST carry a finite `lease_ttl_s`, bounded stdout/stderr output limits, and idempotent `release()`.
    - Tier 2 untrusted code execution MUST default to `network_mode="none"` and run physically isolated from GPU training hosts in production.
+7. **Event-Loop Hygiene, Heavy Verifier Isolation & Anti-Hacking Verification**:
+   - The rollout scheduler (`lego_rl.bridge`) MUST remain pure non-blocking `asyncio` coroutines (no threads, multiprocessing pools, or blocking `time.sleep`).
+   - Heavy CPU-bound or long-running verifiers (e.g., complex SymPy simplification, test compilation, heavy parsing) MUST be isolated out-of-process behind `RemoteEnvServer`, a sandbox, or a dedicated CPU verifier worker pool—never executed synchronously on the rollout event loop.
+   - Hidden test files and `ground_truth` MUST NEVER be placed inside the rollout sandbox during `step()`. Enforce strict rollout-verifier separation via either **Post-Rollout Test Injection** (upload hidden tests only inside `verify()` after `step()` ends) or **Clean-Room Artifact Verification** (extract pure patch/artifact from the rollout sandbox, then verify inside a fresh clean sandbox/service).
 
 ---
 

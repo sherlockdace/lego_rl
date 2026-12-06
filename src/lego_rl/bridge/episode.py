@@ -1,0 +1,347 @@
+"""Single-episode asynchronous rollout runner (pure ``asyncio`` coroutines).
+
+Decouples single-episode multi-turn execution (timeouts, ``INFRA_ERROR`` retries,
+resource cleanup, and provenance leak prevention) from group-level scheduling
+in :mod:`lego_rl.bridge.coordinator`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any
+
+from lego_rl.bridge.policy_client import (
+    AbstractPolicyClient,
+    SamplingRequest,
+    TokenizerProtocol,
+)
+from lego_rl.env.protocol import (
+    Environment,
+    RewardResult,
+    StepStatus,
+    TaskSpec,
+    TrajectorySummary,
+    VerifyStatus,
+)
+from lego_rl.provenance.records import (
+    Trajectory,
+    TrajectoryMeta,
+    TrajectoryRole,
+    TrajectoryStatus,
+    TurnEvent,
+)
+from lego_rl.provenance.store import ProvenanceStore
+
+ContextCompactor = Callable[
+    [list[int], list[dict[str, Any]]],
+    tuple[list[int], list[dict[str, Any]]],
+]
+
+EnvSupplier = Callable[[], Awaitable[Environment]]
+
+
+@dataclass(frozen=True)
+class EpisodeRunConfig:
+    """Execution parameters for a single multi-turn episode."""
+
+    max_turns: int = 16
+    step_timeout_s: float = 30.0
+    verify_timeout_s: float = 120.0
+    episode_timeout_s: float = 300.0
+    infra_error_retries: int = 2
+    record_rollout_logprobs: bool = True
+    record_sampling_logprobs: bool = True
+    record_stability_info: bool = False
+    sampling_params: dict[str, Any] | None = None
+
+
+class EpisodeRunner:
+    """Drives one asynchronous multi-turn episode with fault isolation and cleanup."""
+
+    def __init__(
+        self,
+        policy_client: AbstractPolicyClient,
+        tokenizer: TokenizerProtocol,
+        *,
+        provenance_store: ProvenanceStore | None = None,
+        context_compactor: ContextCompactor | None = None,
+    ) -> None:
+        self._policy_client = policy_client
+        self._tokenizer = tokenizer
+        self._provenance_store = provenance_store
+        self._context_compactor = context_compactor
+
+    async def cleanup_provenance(self, trajectory: Trajectory) -> None:
+        """Delete all sidecar provenance records referenced by ``trajectory``."""
+        if self._provenance_store is None:
+            return
+        seq_ids = [ref.sequence_id for ref in trajectory.provenance_refs]
+        if seq_ids:
+            await self._provenance_store.delete(seq_ids)
+
+    async def run_with_retries(
+        self,
+        *,
+        initial_env: Environment,
+        retry_env_supplier: EnvSupplier,
+        task: TaskSpec,
+        config: EpisodeRunConfig,
+        group_id: str,
+        seed: int,
+        role: TrajectoryRole = TrajectoryRole.PRIMARY,
+        trainable: bool = True,
+    ) -> tuple[Trajectory, TrajectorySummary, RewardResult | None]:
+        """Run an episode using ``initial_env``, retrying on ``INFRA_ERROR``."""
+        last_result: tuple[Trajectory, TrajectorySummary, RewardResult | None] | None = None
+        max_attempts = 1 + config.infra_error_retries
+
+        for attempt in range(max_attempts):
+            env = initial_env if attempt == 0 else await retry_env_supplier()
+            try:
+                traj, summary, reward_res = await asyncio.wait_for(
+                    self.run_once(
+                        env=env,
+                        task=task,
+                        config=config,
+                        group_id=group_id,
+                        seed=seed + attempt * 100_000,
+                        role=role,
+                        trainable=trainable,
+                    ),
+                    timeout=config.episode_timeout_s,
+                )
+            except TimeoutError:
+                traj, summary, reward_res = self._make_infra_result(
+                    episode_id=f"ep-{uuid.uuid4().hex[:10]}",
+                    group_id=group_id,
+                    task_id=task.task_id,
+                    role=role,
+                    trainable=trainable,
+                    detail=f"Episode timed out after {config.episode_timeout_s}s",
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                traj, summary, reward_res = self._make_infra_result(
+                    episode_id=f"ep-{uuid.uuid4().hex[:10]}",
+                    group_id=group_id,
+                    task_id=task.task_id,
+                    role=role,
+                    trainable=trainable,
+                    detail=f"Unhandled episode infrastructure error: {exc}",
+                )
+            finally:
+                try:
+                    await env.close()
+                except Exception:
+                    pass
+
+            if traj.meta.status != TrajectoryStatus.INFRA_ERROR:
+                return traj, summary, reward_res
+
+            await self.cleanup_provenance(traj)
+            last_result = (traj, summary, reward_res)
+
+        assert last_result is not None
+        return last_result
+
+    async def run_once(
+        self,
+        *,
+        env: Environment,
+        task: TaskSpec,
+        config: EpisodeRunConfig,
+        group_id: str,
+        seed: int,
+        role: TrajectoryRole = TrajectoryRole.PRIMARY,
+        trainable: bool = True,
+    ) -> tuple[Trajectory, TrajectorySummary, RewardResult | None]:
+        """Execute a single episode attempt without retries."""
+        episode_id = f"ep-{uuid.uuid4().hex[:10]}"
+        turns: list[TurnEvent] = []
+        allocated_sequence_ids: list[str] = []
+        step_rewards: list[float] = []
+        messages: list[dict[str, Any]] = []
+        final_text = ""
+
+        def _infra(detail: str) -> tuple[Trajectory, TrajectorySummary, RewardResult | None]:
+            return self._make_infra_result(
+                episode_id=episode_id,
+                group_id=group_id,
+                task_id=task.task_id,
+                role=role,
+                trainable=trainable,
+                detail=detail,
+                turns=turns,
+                messages=messages,
+                final_text=final_text,
+                step_rewards=step_rewards,
+            )
+
+        try:
+            init_obs, tools = await asyncio.wait_for(
+                env.reset(task, seed=seed),
+                timeout=config.step_timeout_s,
+            )
+        except Exception as exc:
+            return _infra(f"Environment reset failed: {exc}")
+
+        messages.extend(init_obs.messages)
+        prompt_token_ids = self._tokenizer.encode_messages(messages, tools=tools)
+
+        status = TrajectoryStatus.TRUNCATED_TURNS
+        saw_task_error = False
+
+        try:
+            for turn_index in range(config.max_turns):
+                if self._context_compactor is not None:
+                    prompt_token_ids, messages = self._context_compactor(prompt_token_ids, messages)
+
+                req = SamplingRequest(
+                    request_id=episode_id,
+                    prompt_token_ids=prompt_token_ids,
+                    sampling_params=dict(config.sampling_params or {}),
+                    record_rollout_logprobs=config.record_rollout_logprobs,
+                    record_sampling_logprobs=config.record_sampling_logprobs,
+                    record_stability_info=config.record_stability_info,
+                )
+                sample_out = await self._policy_client.sample_turn(req, turn_index=turn_index)
+                if sample_out.record.provenance_ref is not None:
+                    allocated_sequence_ids.append(sample_out.record.provenance_ref.sequence_id)
+                final_text = sample_out.text
+                messages.append({"role": "assistant", "content": sample_out.text})
+
+                action = self._policy_client.to_action(sample_out)
+                try:
+                    step_res = await asyncio.wait_for(
+                        env.step(action),
+                        timeout=config.step_timeout_s,
+                    )
+                except TimeoutError:
+                    turns.append(TurnEvent(sampling=sample_out.record, done=True))
+                    return _infra(f"Step {turn_index} timed out after {config.step_timeout_s}s")
+                except Exception as exc:
+                    turns.append(TurnEvent(sampling=sample_out.record, done=True))
+                    return _infra(f"Step {turn_index} raised error: {exc}")
+
+                if step_res.status == StepStatus.INFRA_ERROR:
+                    turns.append(TurnEvent(sampling=sample_out.record, done=True))
+                    return _infra(
+                        step_res.error_detail or f"Environment reported INFRA_ERROR on step {turn_index}"
+                    )
+
+                if step_res.status == StepStatus.TASK_ERROR:
+                    saw_task_error = True
+
+                obs_messages = step_res.observation.messages
+                obs_token_ids = self._tokenizer.encode_observation(obs_messages)
+                messages.extend(obs_messages)
+                step_rewards.append(step_res.step_reward)
+
+                turns.append(
+                    TurnEvent(
+                        sampling=sample_out.record,
+                        obs_token_ids=obs_token_ids,
+                        step_reward=step_res.step_reward,
+                        done=step_res.done,
+                        step_metrics=dict(step_res.metrics),
+                    )
+                )
+
+                prompt_token_ids = (
+                    sample_out.record.prompt_token_ids
+                    + sample_out.record.gen_token_ids
+                    + obs_token_ids
+                )
+
+                if step_res.done:
+                    if sample_out.stop_reason == "length":
+                        status = TrajectoryStatus.TRUNCATED_LENGTH
+                    elif saw_task_error:
+                        status = TrajectoryStatus.ENV_TASK_ERROR
+                    else:
+                        status = TrajectoryStatus.COMPLETED
+                    break
+
+            summary = TrajectorySummary(
+                task_id=task.task_id,
+                messages=messages,
+                final_text=final_text,
+                num_turns=len(turns),
+                step_rewards=step_rewards,
+            )
+
+            try:
+                reward_res = await asyncio.wait_for(
+                    env.verify(summary),
+                    timeout=config.verify_timeout_s,
+                )
+            except TimeoutError:
+                return _infra(f"Verifier timed out after {config.verify_timeout_s}s")
+            except Exception as exc:
+                return _infra(f"Verifier raised error: {exc}")
+
+            if reward_res.status != VerifyStatus.OK:
+                return _infra(f"Verifier returned {reward_res.status.value}: {reward_res.diagnostics}")
+
+            traj = Trajectory(
+                meta=TrajectoryMeta(
+                    episode_id=episode_id,
+                    group_id=group_id,
+                    task_id=task.task_id,
+                    role=role,
+                    trainable=trainable,
+                    status=status,
+                ),
+                turns=turns,
+                reward=reward_res.reward + sum(step_rewards),
+                reward_components=dict(reward_res.components),
+                success=reward_res.success,
+                diagnostics=dict(reward_res.diagnostics),
+            )
+            return traj, summary, reward_res
+        except asyncio.CancelledError:
+            if self._provenance_store is not None and allocated_sequence_ids:
+                await self._provenance_store.delete(allocated_sequence_ids)
+                allocated_sequence_ids.clear()
+            raise
+
+    @staticmethod
+    def _make_infra_result(
+        *,
+        episode_id: str,
+        group_id: str,
+        task_id: str,
+        role: TrajectoryRole,
+        trainable: bool,
+        detail: str,
+        turns: list[TurnEvent] | None = None,
+        messages: list[dict[str, Any]] | None = None,
+        final_text: str = "",
+        step_rewards: list[float] | None = None,
+    ) -> tuple[Trajectory, TrajectorySummary, RewardResult | None]:
+        turn_list = list(turns) if turns is not None else []
+        traj = Trajectory(
+            meta=TrajectoryMeta(
+                episode_id=episode_id,
+                group_id=group_id,
+                task_id=task_id,
+                role=role,
+                trainable=trainable,
+                status=TrajectoryStatus.INFRA_ERROR,
+                error_detail=detail,
+            ),
+            turns=turn_list,
+            reward=None,
+        )
+        summary = TrajectorySummary(
+            task_id=task_id,
+            messages=list(messages) if messages is not None else [],
+            final_text=final_text,
+            num_turns=len(turn_list),
+            step_rewards=list(step_rewards) if step_rewards is not None else [],
+        )
+        return traj, summary, None

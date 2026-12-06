@@ -1,0 +1,302 @@
+"""TITO trajectory packer with prefix continuity checking, sub-trajectory
+splitting on context compaction, and atomic truncation slicing.
+
+Architectural invariants upheld here:
+1. Every ``align="response"`` tensor matches ``len(response_ids)`` exactly.
+2. Environment observation tokens carry ``response_mask == 0`` and sentinel
+   fill values in all logprob / extra tensors.
+3. Any token prefix discontinuity (e.g. context compaction) splits into a new
+   ``PackedSubTrajectory`` rather than concatenating mismatched prefixes.
+4. ``INFRA_ERROR`` trajectories are never packed into training batches.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+from pydantic import BaseModel, ConfigDict, Field
+
+from lego_rl.provenance.records import (
+    ProvenanceRef,
+    Trajectory,
+    TrajectoryGroup,
+    TrajectoryRole,
+    TrajectoryStatus,
+    TurnEvent,
+)
+from lego_rl.provenance.schema import (
+    FieldSpec,
+    PluginTensorRegistry,
+    create_default_registry,
+)
+
+
+class ProvenanceSpan(BaseModel):
+    """Maps a sidecar ``ProvenanceRef`` to its ``[start_idx, end_idx)`` response span."""
+
+    ref: ProvenanceRef
+    start_idx: int
+    end_idx: int
+
+
+class PackedSubTrajectory(BaseModel):
+    """Strictly aligned, variable-length packed trajectory ready for ``verl`` V1."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    episode_id: str
+    group_id: str
+    task_id: str
+    sub_trajectory_index: int = 0
+    role: TrajectoryRole = TrajectoryRole.PRIMARY
+    trainable: bool = True
+    status: TrajectoryStatus = TrajectoryStatus.COMPLETED
+
+    prompt_ids: np.ndarray
+    response_ids: np.ndarray
+    response_mask: np.ndarray
+    rollout_logprobs: np.ndarray | None = None
+    extra_tensors: dict[str, np.ndarray] = Field(default_factory=dict)
+    provenance_spans: list[ProvenanceSpan] = Field(default_factory=list)
+
+    reward: float | None = None
+    reward_components: dict[str, float] = Field(default_factory=dict)
+    min_policy_version: int | None = None
+    max_policy_version: int | None = None
+    num_turns: int = 0
+
+
+def _np_dtype(dtype_name: str) -> np.dtype[Any]:
+    return np.dtype(dtype_name)
+
+
+class TrajectoryPacker:
+    """Packs multi-turn ``Trajectory`` objects into strictly aligned sub-trajectories."""
+
+    def __init__(
+        self,
+        *,
+        registry: PluginTensorRegistry | None = None,
+        max_response_tokens: int | None = None,
+    ) -> None:
+        if max_response_tokens is not None and max_response_tokens <= 0:
+            raise ValueError(f"max_response_tokens must be positive, got {max_response_tokens}")
+        self._registry = registry or create_default_registry()
+        self._max_response_tokens = max_response_tokens
+
+    @staticmethod
+    def split_by_prefix_continuity(turns: list[TurnEvent]) -> list[list[TurnEvent]]:
+        """Split ``turns`` into contiguous TITO prefix segments.
+
+        If ``turn[k].sampling.prompt_token_ids`` does not equal
+        ``turn[k-1].sampling.prompt_token_ids + gen_token_ids + obs_token_ids``,
+        a context compaction or history rewrite occurred and a new segment begins.
+        """
+        if not turns:
+            return []
+
+        segments: list[list[TurnEvent]] = [[turns[0]]]
+        for prev, curr in zip(turns, turns[1:], strict=False):
+            expected_prompt = (
+                prev.sampling.prompt_token_ids
+                + prev.sampling.gen_token_ids
+                + prev.obs_token_ids
+            )
+            if curr.sampling.prompt_token_ids == expected_prompt:
+                segments[-1].append(curr)
+            else:
+                segments.append([curr])
+        return segments
+
+    def pack_trajectory(self, trajectory: Trajectory) -> list[PackedSubTrajectory]:
+        """Pack a single valid ``Trajectory`` into one or more ``PackedSubTrajectory`` items."""
+        if trajectory.meta.status == TrajectoryStatus.INFRA_ERROR:
+            raise ValueError(
+                f"Refusing to pack INFRA_ERROR trajectory '{trajectory.meta.episode_id}'. "
+                "Infrastructure failures MUST be excluded from training batches."
+            )
+        if not trajectory.turns:
+            return []
+
+        segments = self.split_by_prefix_continuity(trajectory.turns)
+        packed: list[PackedSubTrajectory] = []
+        for idx, segment in enumerate(segments):
+            packed.append(self._pack_segment(trajectory, segment, sub_index=idx))
+        return packed
+
+    def pack_group(
+        self,
+        group: TrajectoryGroup,
+        *,
+        include_non_trainable: bool = False,
+    ) -> list[PackedSubTrajectory]:
+        """Pack all valid trajectories in a ``TrajectoryGroup``, excluding ``INFRA_ERROR``."""
+        packed_all: list[PackedSubTrajectory] = []
+        for traj in group.trajectories:
+            if traj.meta.status == TrajectoryStatus.INFRA_ERROR:
+                continue
+            if not include_non_trainable and not traj.meta.trainable:
+                continue
+            packed_all.extend(self.pack_trajectory(traj))
+        return packed_all
+
+    def _extract_response_field_for_turn(
+        self,
+        spec: FieldSpec,
+        turn: TurnEvent,
+    ) -> list[float | int] | None:
+        sampling = turn.sampling
+        n_gen = len(sampling.gen_token_ids)
+        if spec.name == "sampling_logprobs":
+            return list(sampling.sampling_logprobs) if sampling.sampling_logprobs is not None else None
+        if spec.name == "token_policy_versions":
+            return [sampling.policy_version] * n_gen
+        if spec.name in sampling.scalar_extras:
+            return list(sampling.scalar_extras[spec.name])
+        return None
+
+    def _pack_segment(
+        self,
+        trajectory: Trajectory,
+        segment: list[TurnEvent],
+        *,
+        sub_index: int,
+    ) -> PackedSubTrajectory:
+        prompt_ids = np.asarray(segment[0].sampling.prompt_token_ids, dtype=np.int64)
+
+        response_ids_list: list[int] = []
+        response_mask_list: list[int] = []
+
+        has_rollout_lp = all(t.sampling.rollout_logprobs is not None for t in segment)
+        rollout_lp_list: list[float] | None = [] if has_rollout_lp else None
+
+        response_specs = self._registry.response_aligned_specs()
+        active_specs: list[FieldSpec] = []
+        extra_buffers: dict[str, list[float | int]] = {}
+        for spec in response_specs:
+            if all(self._extract_response_field_for_turn(spec, t) is not None for t in segment):
+                active_specs.append(spec)
+                extra_buffers[spec.name] = []
+
+        provenance_spans: list[ProvenanceSpan] = []
+
+        for turn in segment:
+            gen_ids = turn.sampling.gen_token_ids
+            obs_ids = turn.obs_token_ids
+            start_idx = len(response_ids_list)
+            end_idx = start_idx + len(gen_ids)
+
+            response_ids_list.extend(gen_ids)
+            response_mask_list.extend([1] * len(gen_ids))
+
+            if rollout_lp_list is not None:
+                assert turn.sampling.rollout_logprobs is not None
+                rollout_lp_list.extend(turn.sampling.rollout_logprobs)
+
+            for spec in active_specs:
+                values = self._extract_response_field_for_turn(spec, turn)
+                assert values is not None
+                extra_buffers[spec.name].extend(values)
+
+            if turn.sampling.provenance_ref is not None:
+                provenance_spans.append(
+                    ProvenanceSpan(
+                        ref=turn.sampling.provenance_ref,
+                        start_idx=start_idx,
+                        end_idx=end_idx,
+                    )
+                )
+
+            if obs_ids:
+                n_obs = len(obs_ids)
+                response_ids_list.extend(obs_ids)
+                response_mask_list.extend([0] * n_obs)
+                if rollout_lp_list is not None:
+                    rollout_lp_list.extend([0.0] * n_obs)
+                for spec in active_specs:
+                    extra_buffers[spec.name].extend([spec.mask_zero_fill] * n_obs)
+
+        response_ids = np.asarray(response_ids_list, dtype=np.int64)
+        response_mask = np.asarray(response_mask_list, dtype=np.int64)
+        rollout_logprobs = (
+            np.asarray(rollout_lp_list, dtype=np.float32) if rollout_lp_list is not None else None
+        )
+        extra_tensors: dict[str, np.ndarray] = {
+            spec.name: np.asarray(extra_buffers[spec.name], dtype=_np_dtype(spec.dtype))
+            for spec in active_specs
+        }
+
+        status = trajectory.meta.status
+        if self._max_response_tokens is not None and len(response_ids) > self._max_response_tokens:
+            limit = self._max_response_tokens
+            response_ids = response_ids[:limit]
+            response_mask = response_mask[:limit]
+            if rollout_logprobs is not None:
+                rollout_logprobs = rollout_logprobs[:limit]
+            extra_tensors = {name: arr[:limit] for name, arr in extra_tensors.items()}
+            clipped_spans: list[ProvenanceSpan] = []
+            for span in provenance_spans:
+                if span.start_idx >= limit:
+                    continue
+                clipped_spans.append(
+                    ProvenanceSpan(
+                        ref=span.ref,
+                        start_idx=span.start_idx,
+                        end_idx=min(span.end_idx, limit),
+                    )
+                )
+            provenance_spans = clipped_spans
+            if status == TrajectoryStatus.COMPLETED:
+                status = TrajectoryStatus.TRUNCATED_LENGTH
+
+        # Mandatory exit assertions guaranteeing strict token alignment.
+        resp_len = len(response_ids)
+        assert len(response_mask) == resp_len, (
+            f"response_mask length {len(response_mask)} != response_ids length {resp_len}"
+        )
+        if rollout_logprobs is not None:
+            assert len(rollout_logprobs) == resp_len, (
+                f"rollout_logprobs length {len(rollout_logprobs)} != response_ids length {resp_len}"
+            )
+            env_positions = response_mask == 0
+            if np.any(env_positions):
+                assert np.all(rollout_logprobs[env_positions] == 0.0), (
+                    "Non-zero rollout_logprobs found on response_mask == 0 positions."
+                )
+
+        env_positions = response_mask == 0
+        for spec in active_specs:
+            arr = extra_tensors[spec.name]
+            assert len(arr) == resp_len, (
+                f"Extra tensor '{spec.name}' length {len(arr)} != response_ids length {resp_len}"
+            )
+            if np.any(env_positions):
+                expected_fill = np.asarray(spec.mask_zero_fill, dtype=arr.dtype)
+                assert np.all(arr[env_positions] == expected_fill), (
+                    f"Extra tensor '{spec.name}' violated mask_zero_fill on response_mask == 0 positions."
+                )
+
+        min_ver = min(t.sampling.policy_version for t in segment)
+        max_ver = max(t.sampling.policy_version for t in segment)
+
+        return PackedSubTrajectory(
+            episode_id=trajectory.meta.episode_id,
+            group_id=trajectory.meta.group_id,
+            task_id=trajectory.meta.task_id,
+            sub_trajectory_index=sub_index,
+            role=trajectory.meta.role,
+            trainable=trajectory.meta.trainable,
+            status=status,
+            prompt_ids=prompt_ids,
+            response_ids=response_ids,
+            response_mask=response_mask,
+            rollout_logprobs=rollout_logprobs,
+            extra_tensors=extra_tensors,
+            provenance_spans=provenance_spans,
+            reward=trajectory.reward,
+            reward_components=dict(trajectory.reward_components),
+            min_policy_version=min_ver,
+            max_policy_version=max_ver,
+            num_turns=len(segment),
+        )

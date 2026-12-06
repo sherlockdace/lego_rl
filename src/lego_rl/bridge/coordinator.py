@@ -1,0 +1,285 @@
+"""Group-level coroutine rollout scheduler (pure ``asyncio``).
+
+Focuses strictly on group orchestration: batch ``EnvGroupBuilder`` allocation,
+oversampling early cutoff, Partial-Group Fallback, ``BASELINE_PROBE`` extra
+sampling, staleness filtering, and group-level reward hooks. Single-episode
+execution lives in :mod:`lego_rl.bridge.episode`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from typing import Any
+
+from pydantic import BaseModel, Field, model_validator
+
+from lego_rl.bridge.episode import ContextCompactor, EpisodeRunConfig, EpisodeRunner
+from lego_rl.bridge.policy_client import AbstractPolicyClient, TokenizerProtocol
+from lego_rl.env.protocol import EnvGroupBuilder, Environment, RewardResult, TaskSpec, TrajectorySummary
+from lego_rl.env.verifier import aggregate_metrics
+from lego_rl.provenance.records import (
+    Trajectory,
+    TrajectoryGroup,
+    TrajectoryRole,
+    TrajectoryStatus,
+)
+from lego_rl.provenance.store import ProvenanceStore
+
+_EpisodeOutcome = tuple[Trajectory, TrajectorySummary, RewardResult | None]
+
+
+class RolloutConfig(BaseModel):
+    """Configuration governing group rollout concurrency, timeouts, and retries."""
+
+    group_size: int = Field(default=8, gt=0)
+    oversample_size: int | None = None
+    min_group_size: int | None = None
+    baseline_probe_count: int = Field(default=0, ge=0)
+    max_turns: int = 16
+    step_timeout_s: float = Field(default=30.0, gt=0)
+    verify_timeout_s: float = Field(default=120.0, gt=0)
+    episode_timeout_s: float = Field(default=300.0, gt=0)
+    infra_error_retries: int = Field(default=2, ge=0)
+    max_staleness: int | None = Field(default=None, ge=0)
+    record_rollout_logprobs: bool = True
+    record_sampling_logprobs: bool = True
+    record_stability_info: bool = False
+    sampling_params: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_group_bounds(self) -> RolloutConfig:
+        if self.oversample_size is not None and self.oversample_size < self.group_size:
+            raise ValueError(
+                f"oversample_size ({self.oversample_size}) must be >= group_size ({self.group_size})."
+            )
+        if self.min_group_size is not None:
+            if self.min_group_size <= 0 or self.min_group_size > self.group_size:
+                raise ValueError(
+                    f"min_group_size ({self.min_group_size}) must be in [1, {self.group_size}]."
+                )
+        return self
+
+    @property
+    def effective_launch_size(self) -> int:
+        return self.oversample_size if self.oversample_size is not None else self.group_size
+
+    @property
+    def effective_min_group_size(self) -> int:
+        return self.min_group_size if self.min_group_size is not None else self.group_size
+
+    def to_episode_config(self) -> EpisodeRunConfig:
+        return EpisodeRunConfig(
+            max_turns=self.max_turns,
+            step_timeout_s=self.step_timeout_s,
+            verify_timeout_s=self.verify_timeout_s,
+            episode_timeout_s=self.episode_timeout_s,
+            infra_error_retries=self.infra_error_retries,
+            record_rollout_logprobs=self.record_rollout_logprobs,
+            record_sampling_logprobs=self.record_sampling_logprobs,
+            record_stability_info=self.record_stability_info,
+            sampling_params=dict(self.sampling_params),
+        )
+
+
+class GroupRolloutResult(BaseModel):
+    """Result returned by ``GroupRolloutCoordinator.run_group()``."""
+
+    group: TrajectoryGroup
+    is_valid_group: bool
+    dropped_infra_errors: int = 0
+    dropped_stale: int = 0
+    cancelled_stragglers: int = 0
+    baseline_reward_mean: float | None = None
+
+
+class GroupRolloutCoordinator:
+    """Schedules concurrent episode coroutines for a ``TaskSpec`` group."""
+
+    def __init__(
+        self,
+        policy_client: AbstractPolicyClient,
+        tokenizer: TokenizerProtocol,
+        *,
+        provenance_store: ProvenanceStore | None = None,
+        context_compactor: ContextCompactor | None = None,
+        episode_runner: EpisodeRunner | None = None,
+    ) -> None:
+        self._runner = episode_runner or EpisodeRunner(
+            policy_client=policy_client,
+            tokenizer=tokenizer,
+            provenance_store=provenance_store,
+            context_compactor=context_compactor,
+        )
+
+    async def run_group(
+        self,
+        task: TaskSpec,
+        group_builder: EnvGroupBuilder,
+        config: RolloutConfig,
+        *,
+        group_id: str | None = None,
+        current_step: int | None = None,
+    ) -> GroupRolloutResult:
+        """Execute a rollout group concurrently using ``asyncio`` coroutines."""
+        gid = group_id or f"grp-{task.task_id}-{uuid.uuid4().hex[:8]}"
+        ep_cfg = config.to_episode_config()
+
+        async def _retry_env() -> Environment:
+            return (await group_builder.make_envs(task, group_size=1))[0]
+
+        # Allocate initial primary environments as one batch so custom EnvGroupBuilder
+        # implementations can share read-only setup/snapshots across the group.
+        primary_envs = await group_builder.make_envs(task, group_size=config.effective_launch_size)
+        probe_envs = (
+            await group_builder.make_envs(task, group_size=config.baseline_probe_count)
+            if config.baseline_probe_count > 0
+            else []
+        )
+
+        primary_tasks: list[asyncio.Task[_EpisodeOutcome]] = [
+            asyncio.create_task(
+                self._runner.run_with_retries(
+                    initial_env=env,
+                    retry_env_supplier=_retry_env,
+                    task=task,
+                    config=ep_cfg,
+                    group_id=gid,
+                    seed=i,
+                    role=TrajectoryRole.PRIMARY,
+                    trainable=True,
+                )
+            )
+            for i, env in enumerate(primary_envs)
+        ]
+
+        probe_tasks: list[asyncio.Task[_EpisodeOutcome]] = [
+            asyncio.create_task(
+                self._runner.run_with_retries(
+                    initial_env=env,
+                    retry_env_supplier=_retry_env,
+                    task=task,
+                    config=ep_cfg,
+                    group_id=gid,
+                    seed=10_000 + i,
+                    role=TrajectoryRole.BASELINE_PROBE,
+                    trainable=False,
+                )
+            )
+            for i, env in enumerate(probe_envs)
+        ]
+
+        completed_primary, dropped_infra, dropped_stale, cancelled = await self._collect_primary(
+            primary_tasks,
+            config=config,
+            current_step=current_step,
+        )
+
+        completed_probes: list[_EpisodeOutcome] = []
+        if probe_tasks:
+            for outcome in await asyncio.gather(*probe_tasks):
+                traj = outcome[0]
+                if traj.meta.status == TrajectoryStatus.INFRA_ERROR:
+                    dropped_infra += 1
+                    await self._runner.cleanup_provenance(traj)
+                elif self._is_stale(traj, config=config, current_step=current_step):
+                    dropped_stale += 1
+                    await self._runner.cleanup_provenance(traj)
+                else:
+                    completed_probes.append(outcome)
+
+        valid_pairs = [(t, s, r) for t, s, r in completed_primary if r is not None]
+        if valid_pairs:
+            adjusted = await group_builder.compute_group_rewards(
+                task,
+                [r for _, _, r in valid_pairs],
+                [s for _, s, _ in valid_pairs],
+            )
+            for (traj, _, _), adj in zip(valid_pairs, adjusted, strict=True):
+                traj.reward = adj.reward
+                traj.reward_components = dict(adj.components)
+                traj.success = adj.success
+                traj.diagnostics = dict(adj.diagnostics)
+
+        group_metrics = aggregate_metrics([r for _, _, r in completed_primary if r is not None])
+        probe_rewards = [t.reward for t, _, _ in completed_probes if t.reward is not None]
+        baseline_reward_mean = sum(probe_rewards) / len(probe_rewards) if probe_rewards else None
+        if baseline_reward_mean is not None:
+            group_metrics["baseline_probe/reward_mean"] = baseline_reward_mean
+
+        all_trajectories = [t for t, _, _ in completed_primary] + [t for t, _, _ in completed_probes]
+        is_valid_group = len(completed_primary) >= config.effective_min_group_size
+
+        if not is_valid_group:
+            for traj in all_trajectories:
+                await self._runner.cleanup_provenance(traj)
+            all_trajectories = []
+
+        group = TrajectoryGroup(
+            group_id=gid,
+            task_id=task.task_id,
+            trajectories=all_trajectories,
+            dropped_infra_errors=dropped_infra,
+            group_metrics=group_metrics,
+        )
+        return GroupRolloutResult(
+            group=group,
+            is_valid_group=is_valid_group,
+            dropped_infra_errors=dropped_infra,
+            dropped_stale=dropped_stale,
+            cancelled_stragglers=cancelled,
+            baseline_reward_mean=baseline_reward_mean,
+        )
+
+    async def _collect_primary(
+        self,
+        primary_tasks: list[asyncio.Task[_EpisodeOutcome]],
+        *,
+        config: RolloutConfig,
+        current_step: int | None,
+    ) -> tuple[list[_EpisodeOutcome], int, int, int]:
+        completed: list[_EpisodeOutcome] = []
+        dropped_infra = 0
+        dropped_stale = 0
+        cancelled = 0
+
+        pending: set[asyncio.Task[_EpisodeOutcome]] = set(primary_tasks)
+        while pending:
+            done_set, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for finished in done_set:
+                outcome = finished.result()
+                traj = outcome[0]
+                if traj.meta.status == TrajectoryStatus.INFRA_ERROR:
+                    dropped_infra += 1
+                    await self._runner.cleanup_provenance(traj)
+                elif self._is_stale(traj, config=config, current_step=current_step):
+                    dropped_stale += 1
+                    await self._runner.cleanup_provenance(traj)
+                else:
+                    completed.append(outcome)
+
+            if len(completed) >= config.group_size and pending:
+                for straggler in pending:
+                    straggler.cancel()
+                    cancelled += 1
+                for res in await asyncio.gather(*pending, return_exceptions=True):
+                    if isinstance(res, tuple):
+                        await self._runner.cleanup_provenance(res[0])
+                pending.clear()
+                break
+
+        return completed[: config.group_size], dropped_infra, dropped_stale, cancelled
+
+    @staticmethod
+    def _is_stale(
+        trajectory: Trajectory,
+        *,
+        config: RolloutConfig,
+        current_step: int | None,
+    ) -> bool:
+        if config.max_staleness is None or current_step is None:
+            return False
+        min_ver = trajectory.min_policy_version
+        if min_ver is None:
+            return False
+        return (current_step - min_ver) > config.max_staleness
