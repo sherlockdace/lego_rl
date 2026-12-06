@@ -1,0 +1,151 @@
+# 06. 新版 `verl` 集成方案与分阶段演进路线
+
+本文档说明 `lego-rl` 如何以**零侵入、薄适配**的方式接入新版 `verl` 包，避免重蹈“绑定旧版代理导致无法升级”的覆辙，并给出清晰的工程实施路线图与验收标准。
+
+---
+
+## 1. 新版 `verl`（`0.11.0.dev` 实测核对）统一集成架构（`LegoAgentLoopManager`）
+
+以下挂载点已对照本地克隆的上游 `verl`（`0.11.0.dev`）V1 源码（`agent_loop.py`、`agent_loop_tq.py`、`tq_schema.py`、`streaming_dataloader.py`）核对确认。`lego-rl` **统一采用 `LegoAgentLoopManager`（通过 `verl` 官方 `agent_loop_manager_class` 插件口接入）**，不维护受限的单轨 `AgentLoopBase` 分叉路径，且完全不修改 `verl` 源码。
+
+### 1.1 架构决策：为什么选 `LegoAgentLoopManager` 而不选单轨 `AgentLoopBase`？
+
+对比 `verl 0.11.0.dev` 提供的两种官方扩展口：
+
+| 对比维度 | 仅继承 `AgentLoopBase`（已弃选） | 实现 `LegoAgentLoopManager` via `agent_loop_manager_class` **【唯一选定方案】** |
+| :--- | :--- | :--- |
+| **可见视野** | 仅可见**单条轨迹**（外层 `AgentLoopWorkerTQ._run_prompt` 循环起 $n$ 个孤立 session） | 拥有**完整 Prompt Group 全局视野**（掌控 `EnvGroupBuilder` 全生命周期与全部并发 session） |
+| **故障容错** | 上游 `AgentLoopWorkerTQ` 中任意 1 条 session 报错即标记整组 `PROMPT_FAILURE`，整组算力浪费 | 原生支持单条重试、组超时截断与 **Partial-Group Fallback**（有效样本数达标即成组提交） |
+| **外部黑盒 Harness** | 极难操控外部 Agent 生命周期与会话隔离 | 原生掌控外部 Harness（Claude Code / SWE-agent 等）全生命周期与本地 Token-Tracking Proxy |
+| **高级算法支持** | 无法做组级 Pairwise Judge、`BASELINE_PROBE` 额外采样与跨轨迹快照分叉；且上游 `AgentLoopOutput.as_dict()` 限制 `topk_log_probs` 仅支持单轮 | 完整覆盖所有高级场景，并直接绕开单轮限制；**同时 100% 向下兼容最简单的单轮/多轮环境** |
+
+> **核心结论**：`LegoAgentLoopManager` 在能力上是单轨 `AgentLoopBase` 的**严格超集**，而其对 `verl` 的契约边界极其精简（仅需实现 `create()`、`generate_sequences(prompts: TensorDict) -> None`，以及 77 行的 `tq_schema` 协议）。统一走这一条路径既避免维护两套适配代码，又能真正支撑复杂 Harness 与大规模生产级 RL。
+
+### 1.2 新版 `verl 0.11.0.dev` 精确挂载点清单
+
+| 新版 `verl` 扩展面 | `lego-rl` 对应实现 | 职责与数据契约 |
+| :--- | :--- | :--- |
+| **`agent_loop_manager_class` + `TransferQueue` (`tq_schema`)** (`verl.trainer.ppo.v1.streaming_dataloader` / `tq_schema`) | `LegoAgentLoopManager` (`lego_rl.adapters.verl.manager`) | 配置 `actor_rollout_ref.rollout.agent.agent_loop_manager_class` 即可零侵入挂载；实现 `create()` 与非阻塞 `generate_sequences(prompts: TensorDict) -> None`，驱动 `GroupRolloutCoordinator` 与 Ray Workers 执行全组调度、Harness 编排与 Partial-Group Fallback，并严格按 `tq_schema`（`{uid}` / `{uid}_{session_id}` / `{uid}_{session_id}_{index}`）向 `TransferQueue` 写入变长 `TensorDict` 与 staleness 标签（`min_global_steps` / `max_global_steps`）。 |
+| **`LLMServerClient` & `TokenOutput`** (`verl.workers.rollout.llm_server` / `replica`) | `VerlPolicyClient` (`lego_rl.adapters.verl.llm_client`) | 封装 `llm_client.generate(request_id, prompt_ids=..., sampling_params=...) -> TokenOutput`，利用 sticky session 共享 KV prefix cache，采集 `response_logprobs`、`sampling_logprobs`、`routed_experts` 及自定义 stability info。 |
+| **`Continuous Token Builder` & `TransferQueue` TensorDict 契约** (`verl.utils.tokenizer.continuous_token_wiring` / `tq_schema`) | `VerlTrajectoryConverter` (`lego_rl.adapters.verl.converter`) | 复用 `verl` 原生 `create_continuous_token_builder` 保障 TITO 连续性；将对齐后的 `Trajectory`（或 Context Compaction 拆分后的多条 `SubTrajectory`）直接打包为符合 `verl` V1 `TransferQueue` 契约的变长 `TensorDict`（`prompts`, `responses`, `response_mask`, `loss_mask`, `input_ids`, `position_ids`, `rollout_log_probs`, `rm_scores`, `extra_fields` + `provenance_refs`）。 |
+| **Rollout Correction / Score Centering / Custom Loss** | `LossHydrationHook` (`lego_rl.adapters.verl.loss_hooks`) | 原生兼容 `verl` 的 `rollout_is` / `rollout_rs`；由于上游 `verl 0.11.0.dev` 的 `AgentLoopOutput.as_dict()` 目前将 `response_topk_log_probs` 限制为单轮（`num_turns > 2` 抛 `ValueError`），`lego-rl` 在 `LegoAgentLoopManager` + 侧车 `ProvenanceStore(sequence_id)` 路径下天然避开该限制，零改 `verl` 支撑多轮 `StableReinforce` 与 top-k 采样溯源。 |
+
+> **关键依赖兼容性提示（实测发现）**：上游 `verl 0.11.0.dev` 在 `verl/pyproject.toml` 中声明了 `requires-python = ">=3.10,<3.13"`（受 PyTorch / vLLM / SGLang 原生 wheel 栈约束）。`Remote Env Server` 等独立服务可以使用任意 Python 版本（如 3.13+），但 `lego-rl` 包本身需要能装进 `verl` 的 `.venv`（供 `adapters/verl` 被 import），因此 `lego-rl` 已在 `pyproject.toml` 中声明 `requires-python = ">=3.12"`（`.python-version = 3.12`，同时兼容 3.12 与 3.13+）。
+
+---
+
+## 2. 外部黑盒 Agent Harness 的可选兼容方案
+
+虽然 `lego-rl` 的主力范式是 **“通用解耦 Environment + Bridge 掌控 TITO 采样”**，但实际业务中偶尔仍需要接入黑盒外部 Agent（如 Claude Code / SWE-agent / OpenHands CLI，它们内部自己写死了多轮逻辑，只认 OpenAI/Anthropic HTTP API）。
+
+`lego-rl` 通过一个极薄的可选模块 **`bridge/harness_proxy.py`** 兼容该需求，同时保住我们核心架构的三大底线：
+1. **紧贴训练侧启动本地回环代理**：Harness Proxy 运行在 `LegoRolloutWorker` 本机，收到黑盒 Agent 的 HTTP 请求后，**直接转发给 `VerlPolicyClient`（走 `LLMServerClient` TITO）**，而不是另起独立的 Model Server。
+2. **拦截并记录全量 Provenance**：Proxy 在本地拦截每一轮生成的精确 `token_ids`、`rollout_logprobs`、`sampling_logprobs` 与 `sequence_id`，写入同一个 `TrajectoryBuilder` 与 `ProvenanceStore`。
+3. **Prefix 断裂自动切分**：如果黑盒 Agent 在内部私自改写/压缩了聊天历史，Proxy 的 Prefix Continuity Check 会自动切分 `SubTrajectory`，确保训练梯度依然数学合法。
+
+---
+
+## 3. 配置驱动的组合式设计（“乐高积木”理念）
+
+`lego-rl` 的名字源于其像乐高一样自由组合四个正交维度，互不耦合：
+
+```yaml
+# 配置结构示意（与 verl Hydra 配置无缝组合）
+lego_rl:
+  environment:
+    type: "remote_http"                 # "in_process" | "remote_http" | "harbor_task"
+    endpoint: "http://env-server:8080"
+    group_builder: "default_grpo"
+  sandbox:
+    provider: "harbor"                  # "none" | "harbor" | "code_pool" | "k8s_warm_pool"
+    backend: "modal"                    # harbor: docker | modal | daytona
+    lease_ttl_s: 600
+    acquire_timeout_s: 60
+  rollout:
+    group_size: 8
+    min_group_size: 6                   # Partial-group fallback 阈值
+    max_turns: 30
+    episode_timeout_s: 900
+    max_staleness: 4                    # 半异步陈旧度上限
+    infra_error_retries: 2              # infra_error 自动重试，严禁当 0 分
+  provenance:
+    record_rollout_logprobs: true
+    record_sampling_logprobs: true      # 供 StableReinforce / 无偏 IS 使用
+    record_stability_info: true         # 写入 Sidecar ProvenanceStore
+    store_backend: "ray_object_store"   # "memory" | "ray_object_store" | "transfer_queue"
+    ttl_s: 1800
+```
+
+只要更换配置中的任意一块积木（例如把 `sandbox.provider` 从 `harbor` 换成 `k8s_warm_pool`，或把 `environment.type` 从 `in_process` 换成 `remote_http`），其余三层代码**零修改**。
+
+---
+
+## 4. 仓库协作、上游升级与 `uv` 原生工作流
+
+### 4.1 为什么这套设计能抗住 `verl` 上游快速演进？
+
+`verl` 社区迭代非常快，保持长期可维护性的关键在于将 `verl` API 接触面严格压缩在 `src/lego_rl/adapters/verl/` 这一个目录下（预计仅占全仓代码量的 15%~20%）：
+- **所有环境、Verifier、沙箱适配、Provenance 契约与编排逻辑 100% 在适配层之外**；
+- 当 `verl` 升级新版本（例如 `tq_schema` / `TransferQueue` 契约或 `LLMServerClient` API 演进）时，只需要更新 `adapters/verl/` 中极少数适配文件并通过契约集成测试，即可完成全栈升级。
+
+### 4.2 `verl` 仓库管理与 `uv` 原生开发规范（严禁 `git submodule`）
+
+- **不将 `verl` 作为 `git submodule` 嵌入 `lego_rl`**，避免破坏 `lego_rl.env` 的轻量化依赖边界与制造 detached HEAD / 指针冲突。
+- **采用两级渐进协作策略**：
+  - **Level 0（默认部署与日常开发）**：仅维护 `lego_rl` 单仓库，`verl` 作为 `[project.optional-dependencies]` 由 `pyproject.toml` + `uv.lock` 精确锁定版本；使用或上集群部署只需拉取 `lego_rl` 并执行 `uv sync --extra verl`。
+  - **Level 1（需修改 `verl` 源码打补丁时）**：在兄弟目录 `../verl` 独立克隆维护（`upstream` 指向上游 `verl-project/verl`，`origin` 指向私有镜像仓或公开 fork）。本地联调通过原生 `uv` 命令切换 editable 源（如 `uv add --optional verl --editable ../verl` 或临时配置 `[tool.uv.sources]`），补丁验证通过后在 `pyproject.toml` 锁死目标 `rev` 并保持定期 `git rebase upstream/main`。
+- **全流程使用原生 `uv` 命令**：依赖增删用 `uv add` / `uv remove`，环境同步用 `uv sync`，运行脚本与测试用 `uv run -m <module>` / `uv run pytest`。
+
+---
+
+## 5. 分阶段实施路线图（Phased Roadmap）
+
+在确认本文档设计方案后，建议按以下四个阶段循序渐进落地，每个阶段均有清晰的里程碑与可量化验收标准：
+
+### Phase 0：契约落地与最小闭环（纯 CPU 可验证，不依赖 GPU 集群）
+- **交付物**：
+  - `lego_rl.env`（`Environment`, `EnvGroupBuilder`, `TaskSpec`, `RewardResult`, `RemoteEnvServer/Client`）；
+  - `lego_rl.provenance`（`TurnSamplingRecord`, `MemoryProvenanceStore`, `PluginTensorRegistry`）；
+  - `lego_rl.bridge`（`GroupRolloutCoordinator`, `TrajectoryPacker` + Prefix Continuity Check + `infra_error` 隔离）；
+  - 一个内置示例环境（如多轮 Math/Code Mock Env）+ Mock Policy Client + 完整单元/契约测试（验证零 `verl`/`torch` 依赖）。
+- **验收标准**：纯 CPU 环境下，`pytest` 全绿；能正确模拟多轮截断、Context Compaction 拆分、`infra_error` 剔除与 `sampling_logprobs` 严格逐 token 对齐。
+
+### Phase 1：新版 `verl` V1 适配（`LegoAgentLoopManager`）+ Harbor 沙箱打通（8~64 GPU）
+- **交付物**：
+  - `lego_rl.adapters.verl`：
+    - `LegoAgentLoopManager`（对接 `agent_loop_manager_class` 与 `TransferQueue` `tq_schema`，统一覆盖简单单轨、复杂多轮、组级调度、Partial-Group Fallback 与 Harness 生命周期）；
+    - `VerlPolicyClient`（封装 `LLMServerClient`）与 `VerlTrajectoryConverter`（直出 `tq_schema` 变长 `TensorDict`）；
+  - `lego_rl.sandbox`（`SandboxProvider` SPI + `HarborSandboxProvider` + `HarborTaskAdapter`）；
+  - `lego_rl.bridge.harness_proxy`（本地 Token-Tracking Proxy，使 `LegoAgentLoopManager` 可直接驱动外部黑盒 Harness）；
+  - 端到端示例 Recipe：在 `verl` V1 上跑通 Terminal-Bench / Docker/Modal 沙箱 GRPO 多轮训练。
+- **验收标准**：
+  - `LegoAgentLoopManager` 零侵入挂载新版 `verl` V1 管线，TITO 100% 对齐无 retokenization mismatch；
+  - `rollout_logprobs` 与 `verl` 侧 `rollout_is` 指标正常输出且 KL 散度符合预期；
+  - 故意注入 10% 沙箱崩溃时，可在重试后通过 Partial-Group Fallback 保留有效轨迹，错误样本不会以 `reward=0` 进入梯度更新，且不因单条失败浪费整组算力。
+
+### Phase 2：算法扩展（`StableReinforce` / 额外采样）与半异步支持
+- **交付物**：
+  - `RayObjectStoreProvenanceStore` / `TransferQueue` 侧车集成 + TTL 自动回收；
+  - `StableReinforce` Loss 水合钩子（消费 `sampling_logprobs` + `sequence_id` stability info + `token_policy_versions`）；
+  - `TrajectoryGroup` 额外采样（`BASELINE_PROBE` / 分叉采样）与半异步 `max_staleness` 控制。
+- **验收标准**：
+  - 连续 24 小时异步/长程 rollout 压测，ProvenanceStore 内存平稳无泄漏；
+  - 在人为引入 off-policy staleness 时，`StableReinforce` 管线训练稳定性显著优于无校正基线。
+
+### Phase 3：超大规模沙箱治理（千级~万级并发生产级）
+- **交付物**：
+  - `StatelessCodePool` 适配（如 SandboxFusion，接管 Tier 1 代码任务）；
+  - 独立 **Sandbox WarmPool Broker**（可选 Go/Rust 实现）与 `K8sWarmPoolProvider`（支持镜像预取、gVisor/Kata 安全隔离、Default-Deny Egress、Lease Reaper 与 Prometheus 监控看板）。
+- **验收标准**：
+  - 支持 ≥ 2,000 并发沙箱持续稳定运行；温池命中率 > 85%；训练任务异常终止后 100% 孤儿容器在 1 个 Lease 周期内自动回收。
+
+---
+
+## 6. 核心风险与缓解措施
+
+| 风险 | 潜在影响 | 缓解策略 |
+| :--- | :--- | :--- |
+| **`verl` 上游 `TransferQueue` / `tq_schema` / `LLMServerClient` 接口变动** | 适配层报错 | 将 `verl` 依赖死锁在 `adapters/verl/` 单目录，CI 中固定测试矩阵并维护契约测试。 |
+| **采样引擎（vLLM/SGLang）不直接返回截断后 `sampling_logprobs`** | `StableReinforce` 出现 support mismatch | 在 `VerlPolicyClient` 中支持双模式：优先读取引擎原生截断采样概率；若引擎仅返回 raw logprobs + top-k，则在采样侧做轻量精确重归一化或回退为 `rollout_is` + 安全裁剪。 |
+| **长尾沙箱拖垮 GRPO 吞吐** | GPU 利用率暴跌、staleness 飙升 | 强制配置 `step_timeout_s` / `episode_timeout_s` + Partial-Group Fallback + Oversampling 早停（监控截断分布偏差）。 |
+| **恶意或 Bug 代码逃逸/耗尽宿主机资源** | 影响共享集群稳定性 | 严格禁止在 GPU 节点跑沙箱；Tier 2 强制使用 gVisor/Kata/MicroVM + 默认断网 + Lease Reaper。 |

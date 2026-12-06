@@ -1,0 +1,170 @@
+# 03. 环境与 Reward 协议设计（Decoupled Env Spec）
+
+本文档详细定义 `lego-rl` 的 **Environment & Verifier Plane** 协议。该层融合了 **NVIDIA NeMo-Gym（Resources Server + 独立 Verifier）** 与 **Thinking Machines Tinker Cookbook（`Env` / `EnvGroupBuilder`）** 的设计精华，确保环境代码**完全独立于 `verl` 与训练算法**，一次编写即可同时用于本地单测、离线 Benchmark 评估与大规模 RL 训练。
+
+---
+
+## 1. 设计目标与核心约束
+
+1. **零训练框架依赖**：编写一个新环境只需要 `lego_rl.env`（纯 Python + `pydantic` / `asyncio`），绝不需要安装 `verl`、`torch`、`vllm` 或 `ray`。
+2. **双部署形态统一抽象**：
+   - **In-Process Async Mode**：轻量环境（数学校验、逻辑推理、结构化格式、轻量规则/API 模拟）直接以 Python 协程运行，零网络开销。
+   - **Remote Env Server Mode**：有状态、多语言、重依赖或需要挂载大型沙箱的环境（SWE、Terminal、Browser、OS、数据库）可独立部署为无侵入的 HTTP/gRPC 微服务（类 NeMo-Gym `ResourcesServer`），训练侧通过 `RemoteEnvClient` 无缝调用——**对上层 `GroupRolloutCoordinator` 呈现完全一致的 `Environment` 接口**。
+3. **支持多样化 Reward 形态**：
+   - **Outcome Reward（终态验证）**：轨迹结束后调用 `verify()`，支持单元测试执行、正则/符号数学校验、LLM-as-a-Judge 或多维 Rubric 组合。
+   - **Step / Process Reward（过程奖励）**：每次 `step()` 可返回可选的 `step_reward`（如工具调用语法正确性、中间子目标达成、时间/步数惩罚）。
+   - **Group-Level Reward（组级对比奖励）**：支持 `EnvGroupBuilder.compute_group_rewards()`（借鉴 Tinker Cookbook），用于需要组内横向比较或共享校验资源的场景（如 pairwise judge、多样性奖励、共享测试编译产物）。
+
+---
+
+## 2. 核心抽象模型
+
+### 2.1 数据契约（Pydantic Schema 概念定义）
+
+```python
+# 仅作协议设计示意，非最终实现代码
+
+class TaskSpec(BaseModel):
+    task_id: str                        # 全局唯一任务 ID
+    domain: str                         # 领域标识，如 "terminal_bench", "swe", "math"
+    prompt: list[dict[str, Any]]        # 初始消息列表（system / user）
+    ground_truth: dict[str, Any] = {}   # 仅环境/Verifier可见，严禁泄露给模型
+    sandbox_spec: SandboxSpec | None = None
+    metadata: dict[str, Any] = {}       # 难度、数据源、标签等统计字段
+
+class Observation(BaseModel):
+    messages: list[dict[str, Any]]      # 追加到对话上下文的观察消息（tool / user 角色）
+    raw_content: str | None = None      # 可选原始文本（调试/日志用）
+    attachments: list[dict] = []        # 预留多模态扩展（图片/截图引用）
+    info: dict[str, Any] = {}
+
+class Action(BaseModel):
+    raw_text: str                       # 模型本轮解码的原始文本（不含 token_ids/logprobs！）
+    tool_calls: list[ToolCall] = []     # 解析后的结构化工具调用列表
+    stop_reason: str = "stop"           # "stop" | "tool_calls" | "length"
+
+class StepResult(BaseModel):
+    observation: Observation
+    step_reward: float = 0.0            # 过程奖励（默认 0.0）
+    done: bool = False                  # 是否终止 episode
+    status: StepStatus = StepStatus.OK  # OK | TASK_ERROR | INFRA_ERROR
+    error_detail: str | None = None
+    metrics: dict[str, float] = {}      # 步级诊断指标（如命令耗时、退出码）
+
+class RewardResult(BaseModel):
+    reward: float                       # 主标量奖励（供 RL 算法直接消费）
+    success: bool | None = None         # 可选二值成功标志（用于 Pass@K 统计）
+    components: dict[str, float] = {}   # 分项打分（如 {"tests": 0.8, "format": 0.2}）
+    status: VerifyStatus = VerifyStatus.OK  # OK | INFRA_ERROR | TIMEOUT
+    diagnostics: dict[str, Any] = {}    # 失败日志、测试输出摘要（用于离线归因分析）
+```
+
+> **架构红线**：注意 `Action` 中**故意不包含** `token_ids`、`logprobs`、`routed_experts` 或 `policy_version`。所有与模型内部概率和分词相关的信息全部留在 `lego-rl` 的 Bridge/Provenance 层，环境永远只看业务语义。
+
+---
+
+### 2.2 单环境接口：`Environment`
+
+```python
+class Environment(ABC):
+    """单个 Episode 的有状态环境抽象。每次 Rollout 对应一个独立实例/Session。"""
+
+    @abstractmethod
+    async def reset(self, task: TaskSpec, seed: int | None = None) -> tuple[Observation, list[ToolSchema]]:
+        """初始化环境（如租借沙箱、注入题目数据），返回初始观察与可用工具声明。"""
+
+    @abstractmethod
+    async def step(self, action: Action) -> StepResult:
+        """执行一步动作（调用工具 / 运行命令 / 推进状态机），返回观察与过程奖励。"""
+
+    @abstractmethod
+    async def verify(self, trajectory_summary: TrajectorySummary) -> RewardResult:
+        """轨迹结束后执行最终验证与打分（如跑隐藏单元测试、校验最终状态）。"""
+
+    @abstractmethod
+    async def close(self) -> None:
+        """幂等释放资源（归还/销毁沙箱、清理临时 Session 状态）。无论成功失败都必须被调用。"""
+```
+
+### 2.3 组级工厂接口：`EnvGroupBuilder`（借鉴 Tinker Cookbook）
+
+在 GRPO、RLOO、Best-of-N 等算法中，一道题需要并行展开 $G$ 个环境实例。`EnvGroupBuilder` 提供了组级抽象，既能统一创建组内环境，又支持组级共享优化与组级打分：
+
+```python
+class EnvGroupBuilder(ABC):
+    """负责为同一 Task 构建一组（G 个）相互隔离的 Environment，并支持可选的组级打分。"""
+
+    @abstractmethod
+    async def make_envs(self, task: TaskSpec, group_size: int) -> list[Environment]:
+        """创建 G 个相互隔离的环境实例（可在底层复用只读镜像/快照以加速）。"""
+
+    async def compute_group_rewards(
+        self,
+        task: TaskSpec,
+        results: list[RewardResult],
+        summaries: list[TrajectorySummary],
+    ) -> list[RewardResult]:
+        """可选钩子：默认直接透传单条 RewardResult；可覆写实现 Pairwise Judge 或多样性加成。"""
+        return results
+```
+
+---
+
+## 3. Remote Env Server 协议（类 NeMo-Gym `ResourcesServer`）
+
+当环境满足以下任意条件时，推荐将其部署为独立的 **Remote Env Server**，而非跑在 `verl` Worker 进程内：
+- 环境依赖与其他环境或训练镜像冲突（例如不同 Python/OS/数据库依赖）；
+- 环境本身需要挂载远程沙箱集群或重型第三方服务（浏览器、代码库、评测沙箱）；
+- 希望由独立业务团队维护环境与 Verifier 服务，通过标准接口向多个训练任务供数。
+
+### 3.1 HTTP / JSON-RPC 标准端点
+
+借鉴 NeMo-Gym 的 `seed_session` / `verify` 与会话隔离设计，Remote Env Server 只需暴露 5 个极简 REST（或 gRPC）端点：
+
+| 方法与路径 | 功能 | 说明 |
+| :--- | :--- | :--- |
+| `POST /v1/sessions` | 对应 `reset()` | 传入 `TaskSpec` + `seed` + `lease_ttl_s`，创建隔离 Session，返回 `session_id`、`Observation`、`tools_schema`。 |
+| `POST /v1/sessions/{id}/step` | 对应 `step()` | 传入 `Action`，路由至对应 Session 状态执行，返回 `StepResult`。 |
+| `POST /v1/sessions/{id}/verify` | 对应 `verify()` | 传入 `TrajectorySummary`，在服务端隔离状态中运行隐藏测试/校验，返回 `RewardResult`。 |
+| `DELETE /v1/sessions/{id}` | 对应 `close()` | 幂等销毁 Session 并释放底层沙箱。 |
+| `GET /v1/health` | 健康与容量探针 | 返回当前活跃 Session 数、最大并发水位、平均延迟，供上层限流与负载均衡。 |
+
+### 3.2 会话安全与防泄漏机制（Session Lease）
+
+- **Ground Truth 不出服务端**：对于防作弊敏感任务，客户端只需传 `task_id`（而非明文隐藏测试集），`Env Server` 根据 `task_id` 从受控存储加载 `ground_truth` 与测试脚本，防止任何环节泄露给模型。
+- **强制租约（Lease TTL）**：每个 Session 创建时绑定 `lease_ttl_s`（例如 600s），每次 `step` 自动续租；一旦训练进程崩溃未调用 `DELETE`，服务端后台 Reaper 自动回收 Session 及关联沙箱。
+- **幂等键（Idempotency Key）**：`step` 请求携带 `(session_id, turn_index)`，网络超时重试时避免重复执行有副作用的命令（如重复写入文件或重复提交）。
+
+---
+
+## 4. Verifier 与多维打分组合（Composable Verifiers）
+
+参考 NeMo-Gym 的领域 Verifier 实践，`lego_rl.env.verifier` 提供可组合的打分器抽象，避免每个环境重复写样板代码：
+
+1. **Deterministic Verifier（确定性验证器）**：
+   - 代码单元测试执行（`pytest` / 退出码 / 通过率）；
+   - 数学等价性校验（SymPy / 符号化简）；
+   - 文件系统 Diff / 目标状态断言（Terminal-Bench 风格 `test.sh`）；
+   - 格式与约束校验（JSON Schema / IFEval）。
+2. **Model-Based Verifier（Judge 验证器）**：
+   - 通过独立异步 Judge Endpoint（与训练 Policy 推理池隔离，避免争抢训练 GPU 显存与吞吐）进行 Rubric 打分，支持高并发批处理与缓存。
+3. **Weighted / Gated Composite Verifier（组合打分器）**：
+   - 支持门控逻辑（例如：格式错误直接归零，测试全过再加代码规范分），并将每一项得分写入 `RewardResult.components`，训练日志自动按维度聚合上报（借鉴 NeMo-Gym 的 `aggregate_metrics`）。
+
+---
+
+## 5. “一次编写，处处运行”的工作流
+
+因为 `Environment` 完全解耦，一个新环境从开发到上大规模训练的完整生命周期极其顺滑：
+
+```mermaid
+flowchart LR
+    Dev["1. 本地编写 Environment & Verifier\n(纯 Python, pytest 毫秒级单测)"]
+    Eval["2. 离线 Eval Harness\n(接任意 OpenAI/vLLM API 跑基准分)"]
+    Smoke["3. 单机小规模 RL 联调\n(verl + In-Process/Docker Harbor)"]
+    Scale["4. 大规模集群训练\n(verl + Remote Env Server + K8s WarmPool)"]
+
+    Dev --> Eval --> Smoke --> Scale
+```
+
+这套流程把“环境 Bug / Reward Hacking”的排查成本从昂贵的数百卡 GPU 训练阶段，彻底前移到了免费的本地 CPU 单测和离线 Eval 阶段。
