@@ -21,7 +21,7 @@ uv run pytest          # 运行全量纯 CPU 单元与契约测试
 ```
 
 按需安装可选扩展：`uv sync --extra harbor` | `uv sync --extra verl` | `uv sync --extra k8s`。  
-完整的自定义 `Environment` 接入（进程内 / 沙箱防作弊 / `RemoteEnvServer`）、离线 API 评测（[`examples/eval_with_deepseek_api.py`](examples/eval_with_deepseek_api.py)）以及 `verl` V1 训练启动步骤（[`examples/verl_v1_grpo_recipe.yaml`](examples/verl_v1_grpo_recipe.yaml)），请直接查阅 [`docs/00-quickstart-and-env-guide.md`](docs/00-quickstart-and-env-guide.md)。
+完整的自定义 `Environment` 接入（进程内 / 沙箱防作弊 / `RemoteEnvServer`）、示例环境目录（[`examples/README.md`](examples/README.md)，含 Clean-Room 防作弊 [`python_bugfix`](examples/environments/python_bugfix/)）、离线 API 评测（[`examples/recipes/eval_openai_api.py`](examples/recipes/eval_openai_api.py)）以及 `verl` V1 训练启动步骤（[`examples/recipes/verl_v1_grpo_multi_domain.yaml`](examples/recipes/verl_v1_grpo_multi_domain.yaml)），请直接查阅 [`docs/00-quickstart-and-env-guide.md`](docs/00-quickstart-and-env-guide.md)。
 
 ---
 

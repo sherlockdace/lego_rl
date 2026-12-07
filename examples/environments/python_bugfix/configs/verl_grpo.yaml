@@ -1,0 +1,113 @@
+# verl V1 GRPO + Score Centering (arXiv 2609.20807) training config
+# for the `python_bugfix` Clean-Room environment.
+#
+# Verified against upstream verl 0.11.0.dev (`verl/trainer/utils/config.py:_validate_score_centering_config`
+# and `verl/workers/config/rollout.py`):
+#   1. Score centering MUST be enabled and mirrored identically in BOTH:
+#      - `algorithm.rollout_correction`
+#      - `actor_rollout_ref.actor.policy_loss.rollout_correction`
+#   2. Requires `actor_rollout_ref.actor.policy_loss.loss_mode=bypass_mode`,
+#      `bypass_mode=true`, `loss_type=reinforce`, `rollout_is=token` (or `null`),
+#      and `rollout_is_batch_normalize=false`.
+#   3. Requires `actor_rollout_ref.rollout.name=vllm`, `calculate_log_probs=true`,
+#      `logprobs_mode=processed_logprobs`, `topk_log_probs > 0` (128 matches paper; 32 also works),
+#      and `temperature > 0`.
+#   4. Note: upstream verl's built-in agent loop only supports `topk_log_probs` in single-turn;
+#      `LegoAgentLoopManager` natively aligns multi-turn `rollout_topk_ids` / `rollout_topk_log_probs`
+#      / `rollout_support_complete` into TransferQueue without forking verl.
+#
+# Hydra CLI note: pass top-level `lego_rl` overrides with leading `+` in struct mode.
+
+data:
+  # Point to real Parquet train/val splits (with columns: prompt, data_source, reward_model, extra_info).
+  # `data/example.jsonl` contains only 3 smoke-test tasks for CI/API sanity checks, NOT a training split.
+  train_files: data/train.parquet
+  val_files: data/val.parquet
+  train_batch_size: 32
+  max_prompt_length: 2048
+  max_response_length: 4096
+  truncation: left
+
+algorithm:
+  adv_estimator: grpo
+  gamma: 1.0
+  rollout_correction:
+    bypass_mode: true
+    loss_type: reinforce
+    rollout_is: token               # "token" (Token-TIS + Score Centering) or null (plain Score Centering)
+    rollout_is_threshold: 2.0
+    rollout_is_batch_normalize: false
+    rollout_rs: null
+    rollout_rs_threshold: null
+    score_centering: true
+
+actor_rollout_ref:
+  model:
+    # Default training model: Qwen2.5-Coder-3B-Instruct (supports vLLM + hermes tool calling).
+    # For single-GPU smoke tests, you can swap to Qwen/Qwen2.5-0.5B-Instruct.
+    path: Qwen/Qwen2.5-Coder-3B-Instruct
+  actor:
+    strategy: fsdp2                 # fsdp | fsdp2 | veomni | megatron
+    use_fused_kernels: false
+    ppo_mini_batch_size: 32
+    ppo_micro_batch_size_per_gpu: 4
+    ppo_epochs: 1
+    optim:
+      lr: 1.0e-6
+    policy_loss:
+      loss_mode: bypass_mode
+      # Must mirror `algorithm.rollout_correction` exactly for verl config validation.
+      rollout_correction:
+        bypass_mode: true
+        loss_type: reinforce
+        rollout_is: token
+        rollout_is_threshold: 2.0
+        rollout_is_batch_normalize: false
+        score_centering: true
+  rollout:
+    name: vllm
+    n: 8
+    temperature: 1.0                # Must be > 0 for score centering
+    top_p: 1.0
+    top_k: -1
+    calculate_log_probs: true
+    logprobs_mode: processed_logprobs
+    topk_log_probs: 128             # Paper uses 128 (32 also matches with lower memory)
+    response_length: 4096
+    val_kwargs:
+      n: 1
+      temperature: 0.0
+      top_p: 1.0
+      top_k: -1
+    agent:
+      num_workers: 4
+      agent_loop_manager_class: lego_rl.adapters.verl.manager.LegoAgentLoopManager
+
+transfer_queue:
+  enable: true
+
+lego_rl:
+  worker_factory: lego_rl.adapters.verl.factory.create_verl_workers
+  tool_parser: hermes
+  environment:
+    type: clean_room_coding
+    domain: python_bugfix
+    exec_timeout_s: 30.0
+  sandbox:
+    # Switch freely: local | harbor | warm_pool | k8s
+    provider: local
+  rollout:
+    group_size: 8
+    min_group_size: 6
+    max_turns: 10
+    reset_timeout_s: 60.0
+    step_timeout_s: 30.0
+    verify_timeout_s: 120.0
+    episode_timeout_s: 300.0
+    infra_error_retries: 2
+    infra_retry_backoff_s: 0.5
+  provenance:
+    record_rollout_logprobs: true
+    record_sampling_logprobs: true
+    record_stability_info: false
+    ttl_s: 1800.0

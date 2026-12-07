@@ -28,11 +28,13 @@ uv run pytest
 
 ### 1.2 用内置环境和真实 API 跑一次离线 Eval
 
-仓库内置了 `examples/eval_with_deepseek_api.py`，直接用任意 OpenAI 兼容 API（如 DeepSeek、OpenAI、vLLM）验证多轮工具调用环境与本地沙箱：
+仓库内置了 [`examples/recipes/eval_openai_api.py`](../examples/recipes/eval_openai_api.py)（以及完整的 Clean-Room 代码修复示例 [`examples/environments/python_bugfix/`](../examples/environments/python_bugfix/)），直接用任意 OpenAI 兼容 API（如 DeepSeek、OpenAI、vLLM）验证多轮工具调用环境与本地沙箱：
 
 ```bash
 export DEEPSEEK_API_KEY="sk-..."
-uv run python examples/eval_with_deepseek_api.py
+uv run python examples/recipes/eval_openai_api.py
+# 或直接评测 Clean-Room 代码修复示例环境：
+uv run python examples/environments/python_bugfix/env.py --mode eval
 ```
 
 ---
@@ -236,7 +238,7 @@ builder = RemoteEnvGroupBuilder(
 
 ### 3.1 注册并配置你的自定义环境
 
-将你的自定义环境工厂（一个无参可调用对象 `() -> Environment`）写在任意可 import 的模块里（例如 `my_pkg/envs.py` 中的 `make_quiz_env`），然后参考 [examples/verl_v1_grpo_recipe.yaml](../examples/verl_v1_grpo_recipe.yaml) 配置 Hydra：
+将你的自定义环境工厂（一个无参可调用对象 `() -> Environment`）写在任意可 import 的模块里（例如 `my_pkg/envs.py` 中的 `make_quiz_env`），然后参考 [examples/recipes/verl_v1_grpo_multi_domain.yaml](../examples/recipes/verl_v1_grpo_multi_domain.yaml) 配置 Hydra：
 
 ```yaml
 actor_rollout_ref:

@@ -2,10 +2,10 @@
 
 Usage:
     export DEEPSEEK_API_KEY="sk-..."
-    uv run python examples/eval_with_deepseek_api.py
+    uv run python examples/recipes/eval_openai_api.py
 
     # Optional overrides (e.g. OpenAI / Ollama / vLLM):
-    uv run python examples/eval_with_deepseek_api.py \
+    uv run python examples/recipes/eval_openai_api.py \
         --base-url https://api.deepseek.com/v1 \
         --model deepseek-chat \
         --group-size 2

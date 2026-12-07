@@ -1,0 +1,117 @@
+# Multi-domain verl V1 GRPO + Score Centering (arXiv 2609.20807) Hydra overrides
+# plugging lego-rl's LegoAgentLoopManager into upstream verl (0.11.0.dev) without forking verl.
+#
+# Score Centering requirements verified against upstream verl 0.11.0.dev:
+#   - Enable & mirror `rollout_correction` in BOTH `algorithm.rollout_correction`
+#     and `actor_rollout_ref.actor.policy_loss.rollout_correction`
+#   - Set `actor_rollout_ref.actor.policy_loss.loss_mode=bypass_mode`,
+#     `bypass_mode=true`, `loss_type=reinforce`, `rollout_is=token` (or `null`),
+#     `rollout_is_batch_normalize=false`
+#   - Set `actor_rollout_ref.rollout.name=vllm`, `calculate_log_probs=true`,
+#     `logprobs_mode=processed_logprobs`, `topk_log_probs=128` (or 32), `temperature > 0`
+#
+# Hydra struct-mode note:
+#   Pass top-level `lego_rl` CLI overrides with the leading `+` prefix, e.g.:
+#     python3 -m verl.trainer.main_ppo \
+#       actor_rollout_ref.rollout.agent.agent_loop_manager_class=lego_rl.adapters.verl.manager.LegoAgentLoopManager \
+#       +lego_rl.tool_parser=hermes \
+#       +lego_rl.sandbox.provider=local \
+#       +lego_rl.environment.type=calculator_math
+
+data:
+  train_files: data/train.parquet
+  val_files: data/val.parquet
+  train_batch_size: 16
+  max_prompt_length: 2048
+  max_response_length: 1024
+  truncation: left
+
+algorithm:
+  adv_estimator: grpo
+  gamma: 1.0
+  rollout_correction:
+    bypass_mode: true
+    loss_type: reinforce
+    rollout_is: token               # "token" (Token-TIS + Score Centering) or null (plain Score Centering)
+    rollout_is_threshold: 2.0
+    rollout_is_batch_normalize: false
+    rollout_rs: null
+    rollout_rs_threshold: null
+    score_centering: true
+
+actor_rollout_ref:
+  model:
+    path: Qwen/Qwen2.5-0.5B-Instruct
+  actor:
+    strategy: fsdp2                 # fsdp | fsdp2 | veomni | megatron
+    use_fused_kernels: false
+    ppo_mini_batch_size: 16
+    ppo_micro_batch_size_per_gpu: 4
+    ppo_epochs: 1
+    optim:
+      lr: 5.0e-7
+    policy_loss:
+      loss_mode: bypass_mode
+      rollout_correction:
+        bypass_mode: true
+        loss_type: reinforce
+        rollout_is: token
+        rollout_is_threshold: 2.0
+        rollout_is_batch_normalize: false
+        score_centering: true
+  rollout:
+    name: vllm
+    n: 4
+    temperature: 1.0                # Must be > 0 for score centering
+    top_p: 1.0
+    top_k: -1
+    calculate_log_probs: true
+    logprobs_mode: processed_logprobs
+    topk_log_probs: 128             # Paper uses 128 (32 also matches with lower memory)
+    response_length: 1024
+    gpu_memory_utilization: 0.45
+    val_kwargs:
+      n: 1
+      temperature: 0.0
+      top_p: 1.0
+      top_k: -1
+    agent:
+      num_workers: 2
+      agent_loop_manager_class: lego_rl.adapters.verl.manager.LegoAgentLoopManager
+
+transfer_queue:
+  enable: true
+
+lego_rl:
+  # Optional: auto-defaults to lego_rl.adapters.verl.factory.create_verl_workers
+  worker_factory: lego_rl.adapters.verl.factory.create_verl_workers
+  # Reuses verl's built-in multi-family ToolParser (hermes / deepseek / qwen / gemma4 / ...)
+  tool_parser: hermes
+  environments:
+    math:
+      type: calculator_math
+    terminal_bench:
+      type: harbor_task
+      exec_timeout_s: 30.0
+      verify_timeout_s: 60.0
+    python_bugfix:
+      type: clean_room_coding
+      exec_timeout_s: 30.0
+  sandbox:
+    # Use "local" on Colab Pro (no Docker); switch to "harbor" / "warm_pool" / "k8s" on clusters
+    provider: local
+  rollout:
+    group_size: 4
+    min_group_size: 3            # Partial-Group Fallback threshold
+    max_turns: 8
+    reset_timeout_s: 60.0
+    step_timeout_s: 30.0
+    verify_timeout_s: 120.0
+    episode_timeout_s: 300.0
+    infra_error_retries: 2
+    infra_retry_backoff_s: 0.5
+  provenance:
+    record_rollout_logprobs: true
+    record_sampling_logprobs: true
+    record_stability_info: false
+    ttl_s: 1800.0

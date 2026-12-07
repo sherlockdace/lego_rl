@@ -50,7 +50,7 @@
 `lego-rl` 的名字源于其像乐高一样自由组合四个正交维度，互不耦合：
 
 ```yaml
-# 实际可用的 Hydra 配置结构（对应 src/lego_rl/adapters/verl/factory.py 与 examples/verl_v1_grpo_recipe.yaml）
+# 实际可用的 Hydra 配置结构（对应 src/lego_rl/adapters/verl/factory.py 与 examples/recipes/verl_v1_grpo_multi_domain.yaml）
 # 通过 verl CLI 传入时，顶层新增节点使用 `+lego_rl...` 覆盖语法：
 actor_rollout_ref:
   rollout:

@@ -9,6 +9,7 @@ workers for unit/integration tests.
 from __future__ import annotations
 
 import importlib
+import inspect
 import uuid
 from typing import Any
 
@@ -179,6 +180,9 @@ def _build_single_group_builder(env_cfg: Any, sandbox_cfg: Any) -> EnvGroupBuild
         )
     if env_type == "custom":
         factory = _import_symbol(str(_cfg_get(env_cfg, "factory")))
+        if sandbox_cfg is not None and "sandbox_provider" in inspect.signature(factory).parameters:
+            provider = _build_sandbox_provider(sandbox_cfg)
+            return DefaultEnvGroupBuilder(lambda f=factory, p=provider: f(sandbox_provider=p))
         return DefaultEnvGroupBuilder(factory)
     raise ValueError(f"Unsupported lego_rl.environment.type: {env_type!r}")
 
