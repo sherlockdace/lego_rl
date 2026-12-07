@@ -212,6 +212,21 @@ class EpisodeRunner:
 
         messages.extend(init_obs.messages)
         prompt_token_ids = self._token_builder.encode_messages(messages, tools=tools)
+        openai_tools = (
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    },
+                }
+                for t in tools
+            ]
+            if tools
+            else None
+        )
 
         deadline = self._clock() + config.episode_timeout_s
         status = TrajectoryStatus.TRUNCATED_TURNS
@@ -234,6 +249,8 @@ class EpisodeRunner:
                     record_rollout_logprobs=config.record_rollout_logprobs,
                     record_sampling_logprobs=config.record_sampling_logprobs,
                     record_stability_info=config.record_stability_info,
+                    messages=list(messages),
+                    tools=openai_tools,
                 )
                 sample_out = await self._policy_client.sample_turn(req, turn_index=turn_index)
                 if sample_out.record.provenance_ref is not None:

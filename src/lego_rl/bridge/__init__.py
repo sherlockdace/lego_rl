@@ -12,6 +12,7 @@ from lego_rl.bridge.episode import (
 )
 from lego_rl.bridge.eval_runner import EvalReport, EvalRunner
 from lego_rl.bridge.harness_proxy import ChatCompletionRequest, LocalHarnessProxy
+from lego_rl.bridge.openai_client import OpenAIPolicyClient
 from lego_rl.bridge.packer import (
     PackedSubTrajectory,
     ProvenanceSpan,
@@ -20,6 +21,7 @@ from lego_rl.bridge.packer import (
 )
 from lego_rl.bridge.policy_client import (
     AbstractPolicyClient,
+    HermesToolParser,
     MockPolicyClient,
     MockTurnScript,
     SamplingOutput,
@@ -46,9 +48,11 @@ __all__ = [
     "EvalRunner",
     "GroupRolloutCoordinator",
     "GroupRolloutResult",
+    "HermesToolParser",
     "LocalHarnessProxy",
     "MockPolicyClient",
     "MockTurnScript",
+    "OpenAIPolicyClient",
     "PackedSubTrajectory",
     "ProvenanceSpan",
     "RolloutConfig",

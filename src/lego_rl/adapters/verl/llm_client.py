@@ -7,6 +7,7 @@ so pure-CPU contract tests run cleanly without GPU dependencies installed.
 
 from __future__ import annotations
 
+import json
 import uuid
 from typing import Any, Literal
 
@@ -16,7 +17,7 @@ from lego_rl.bridge.policy_client import (
     SamplingRequest,
 )
 from lego_rl.bridge.token_builder import TurnTokenUpdate
-from lego_rl.env.protocol import ToolSchema
+from lego_rl.env.protocol import ToolCall, ToolSchema
 from lego_rl.provenance.records import TurnSamplingRecord
 from lego_rl.provenance.store import ProvenanceStore
 
@@ -35,6 +36,27 @@ def _is_untruncated_sampling(sampling_params: dict[str, Any]) -> bool:
     return float(top_p) >= 1.0 and (top_k is None or int(top_k) <= 0)
 
 
+def _convert_verl_function_calls(fn_calls: Any) -> list[ToolCall]:
+    """Convert ``verl.experimental.agent_loop.tool_parser.FunctionCall`` items to ``ToolCall``."""
+    calls: list[ToolCall] = []
+    for idx, fc in enumerate(fn_calls or ()):
+        name = getattr(fc, "name", None)
+        if not name:
+            continue
+        raw_args = getattr(fc, "arguments", "{}")
+        if isinstance(raw_args, str):
+            try:
+                parsed = json.loads(raw_args) if raw_args.strip() else {}
+            except json.JSONDecodeError:
+                parsed = {"raw": raw_args}
+        else:
+            parsed = raw_args
+        args = parsed if isinstance(parsed, dict) else {"value": parsed}
+        call_id = getattr(fc, "tool_call_id", None) or f"call_{idx}_{uuid.uuid4().hex[:6]}"
+        calls.append(ToolCall(id=str(call_id), name=str(name), arguments=args))
+    return calls
+
+
 class VerlPolicyClient(AbstractPolicyClient):
     """Wraps ``verl.workers.rollout.llm_server.LLMServerClient`` for TITO sampling."""
 
@@ -43,6 +65,7 @@ class VerlPolicyClient(AbstractPolicyClient):
         llm_client: Any,
         tokenizer: Any,
         *,
+        verl_tool_parser: Any | None = None,
         provenance_store: ProvenanceStore | None = None,
         default_sampling_params: dict[str, Any] | None = None,
         default_policy_version: int = 0,
@@ -50,6 +73,7 @@ class VerlPolicyClient(AbstractPolicyClient):
     ) -> None:
         self._llm_client = llm_client
         self._tokenizer = tokenizer
+        self._verl_tool_parser = verl_tool_parser
         self._provenance_store = provenance_store
         self._default_sampling_params = dict(default_sampling_params or {})
         self._default_policy_version = default_policy_version
@@ -110,7 +134,15 @@ class VerlPolicyClient(AbstractPolicyClient):
                 )
 
         stop_reason = _normalize_stop_reason(getattr(output, "stop_reason", None))
-        text = self._decode_tokens(gen_ids)
+        tool_calls: list[ToolCall] = []
+        if self._verl_tool_parser is not None:
+            text, fn_calls = await self._verl_tool_parser.extract_tool_calls(gen_ids)
+            tool_calls = _convert_verl_function_calls(fn_calls)
+            if tool_calls and stop_reason == "stop":
+                stop_reason = "tool_calls"
+        else:
+            text = self._decode_tokens(gen_ids)
+
         record = TurnSamplingRecord(
             sequence_id=sequence_id,
             turn_index=turn_index,
@@ -124,7 +156,8 @@ class VerlPolicyClient(AbstractPolicyClient):
         )
         return SamplingOutput(
             record=record,
-            text=text,
+            text=str(text),
+            tool_calls=tool_calls,
             stop_reason=stop_reason,
         )
 

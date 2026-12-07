@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -27,8 +29,52 @@ class ToolParser(Protocol):
     def parse(self, raw_text: str) -> list[ToolCall]: ...
 
 
+_HERMES_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+
+
+class HermesToolParser:
+    """Reusable example ``ToolParser`` for Hermes / Qwen ``<tool_call>{...}</tool_call>`` syntax.
+
+    Note: When running inside ``verl``, prefer ``VerlPolicyClient(verl_tool_parser=...)``
+    to reuse ``verl``'s built-in multi-family tool parsers directly; when using
+    ``OpenAIPolicyClient`` (e.g. DeepSeek/OpenAI API), structured ``tool_calls``
+    are returned directly by the API without text parsing.
+    """
+
+    def parse(self, raw_text: str) -> list[ToolCall]:
+        calls: list[ToolCall] = []
+        for idx, block in enumerate(_HERMES_TOOL_CALL_RE.findall(raw_text)):
+            try:
+                payload = json.loads(block)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict) or "name" not in payload:
+                continue
+            raw_args = payload.get("arguments", {})
+            if isinstance(raw_args, str):
+                try:
+                    raw_args = json.loads(raw_args)
+                except json.JSONDecodeError:
+                    raw_args = {"raw": raw_args}
+            args = raw_args if isinstance(raw_args, dict) else {"value": raw_args}
+            calls.append(
+                ToolCall(
+                    id=str(payload.get("id") or f"call_{idx}_{uuid.uuid4().hex[:6]}"),
+                    name=str(payload["name"]),
+                    arguments=args,
+                )
+            )
+        return calls
+
+
 class SamplingRequest(BaseModel):
-    """Bridge-side TITO sampling request (never visible to ``Environment``)."""
+    """Bridge-side TITO sampling request (never visible to ``Environment``).
+
+    ``messages`` and ``tools`` are optional semantic context used ONLY by
+    offline chat-API clients (such as ``OpenAIPolicyClient`` for DeepSeek/OpenAI
+    API evaluation). TITO training clients (``VerlPolicyClient``) ignore them
+    and sample strictly from ``prompt_token_ids``.
+    """
 
     request_id: str
     prompt_token_ids: list[int]
@@ -36,6 +82,8 @@ class SamplingRequest(BaseModel):
     record_rollout_logprobs: bool = True
     record_sampling_logprobs: bool = False
     record_stability_info: bool = False
+    messages: list[dict[str, Any]] | None = None
+    tools: list[dict[str, Any]] | None = None
 
 
 class SamplingOutput(BaseModel):

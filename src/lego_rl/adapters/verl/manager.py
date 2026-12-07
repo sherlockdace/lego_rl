@@ -441,11 +441,14 @@ class LegoAgentLoopManager:
             if hasattr(lego_cfg, "get")
             else getattr(lego_cfg, "worker_factory", None)
         )
-        if not factory_fqn:
-            return []
-        module_path, attr_name = str(factory_fqn).rsplit(".", 1)
-        factory = getattr(importlib.import_module(module_path), attr_name)
-        return list(factory(config, llm_client))
+        if factory_fqn:
+            module_path, attr_name = str(factory_fqn).rsplit(".", 1)
+            factory = getattr(importlib.import_module(module_path), attr_name)
+            return list(factory(config, llm_client))
+
+        from lego_rl.adapters.verl.factory import create_verl_workers
+
+        return create_verl_workers(config, llm_client)
 
     def _split_chunks(self, prompts: Any) -> list[Any]:
         num_workers = len(self.workers)
