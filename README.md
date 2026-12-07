@@ -6,7 +6,7 @@ English | [简体中文](README_CN.md)
 
 `lego-rl` is a lightweight, composable integration layer designed to cleanly fuse **completely decoupled RL environments and large-scale execution sandboxes** with the **latest `verl` training runtime**—without forking `verl`, duplicating RL training algorithms, or sacrificing Token-In-Token-Out (TITO) fidelity.
 
-> **Project Status**: Phase 0 & Phase 1 are implemented and verified on pure CPU (plus live multi-turn API evaluation). Core specifications live in [`docs/`](docs/) and follow the phased roadmap in [`docs/06-verl-integration-and-roadmap.md`](docs/06-verl-integration-and-roadmap.md).
+> **Project Status**: Phases 0–3 core architecture and pure-CPU verifiable modules are implemented (`env`, `provenance`, `bridge`, `sandbox`, `adapters.verl`). Specifications live in [`docs/`](docs/) and follow [`docs/06-verl-integration-and-roadmap.md`](docs/06-verl-integration-and-roadmap.md).
 
 ---
 
@@ -87,4 +87,4 @@ flowchart TB
 - **Phase 0 (Done) — Pure-CPU Contracts & Core Bridge**: `lego_rl.env`, `lego_rl.provenance`, `lego_rl.bridge`, mock policy/env tests, and import-boundary checks.
 - **Phase 1 (Done) — `verl` V1 Adapter, Harbor & Offline Eval**: `LegoAgentLoopManager` (`TransferQueue`/`tq_schema`), `VerlPolicyClient` (TITO), `VerlContinuousTokenBuilder`, `HarborSandboxProvider`, `LocalHarnessProxy`, `EvalRunner`, and `OpenAIPolicyClient`.
 - **Phase 2 (Done) — Native Multi-Turn Tensor Passthrough & Production Verifiers**: Aligned passthrough of `verl` native `routed_experts` and multi-turn `rollout_topk_*` tensors into `TransferQueue` (zero algorithm code), `CleanRoomCodingEnvironment` / `CleanRoomArtifactVerifier`, and async `LLMJudgeVerifier`.
-- **Phase 3 (Planned) — Production-Scale Sandbox Fleet**: Tier-1 code pool integration (SandboxFusion) and dedicated K8s WarmPool Provider (gVisor/Kata, default-deny egress, lease reaper, Prometheus telemetry).
+- **Phase 3 (Done) — Production-Scale Sandbox Fleet**: `StatelessCodePoolProvider` (SandboxFusion Tier-1), `WarmPoolBroker` / `WarmPoolSandboxProvider` (pre-warming, prefetch, backpressure, lease reaper, Prometheus `/metrics`), and hardened `K8sSandboxProvider` (gVisor/Kata + default-deny egress).

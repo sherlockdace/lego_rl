@@ -27,8 +27,12 @@ from lego_rl.env.protocol import DefaultEnvGroupBuilder, EnvGroupBuilder
 from lego_rl.env.registry import EnvRegistry
 from lego_rl.env.server import RemoteEnvGroupBuilder
 from lego_rl.provenance.store import MemoryProvenanceStore
+from lego_rl.sandbox.clean_room import CleanRoomCodingEnvironment
+from lego_rl.sandbox.code_pool import StatelessCodePoolProvider
 from lego_rl.sandbox.harbor import HarborSandboxProvider, HarborTaskEnvironment
+from lego_rl.sandbox.k8s import K8sSandboxProvider
 from lego_rl.sandbox.spi import LocalSubprocessSandboxProvider, SandboxProvider
+from lego_rl.sandbox.warm_pool import WarmPoolSandboxProvider
 
 
 def _cfg_get(obj: Any, key: str, default: Any = None) -> Any:
@@ -116,6 +120,24 @@ def _build_sandbox_provider(sandbox_cfg: Any) -> SandboxProvider:
         return LocalSubprocessSandboxProvider(base_dir=_cfg_get(sandbox_cfg, "base_dir", None))
     if provider_type == "harbor":
         return HarborSandboxProvider(backend_name=str(_cfg_get(sandbox_cfg, "backend", "docker")))
+    if provider_type == "code_pool":
+        return StatelessCodePoolProvider(
+            base_url=str(_cfg_get(sandbox_cfg, "endpoint")),
+            run_endpoint=str(_cfg_get(sandbox_cfg, "run_endpoint", "/run_code")),
+            default_language=str(_cfg_get(sandbox_cfg, "default_language", "bash")),
+            timeout_s=float(_cfg_get(sandbox_cfg, "timeout_s", 30.0)),
+        )
+    if provider_type == "warm_pool":
+        return WarmPoolSandboxProvider(
+            base_url=str(_cfg_get(sandbox_cfg, "endpoint")),
+            timeout_s=float(_cfg_get(sandbox_cfg, "timeout_s", 60.0)),
+        )
+    if provider_type == "k8s":
+        return K8sSandboxProvider(
+            namespace=str(_cfg_get(sandbox_cfg, "namespace", "lego-rl-sandboxes")),
+            runtime_class_name=str(_cfg_get(sandbox_cfg, "runtime_class_name", "gvisor")),
+            in_cluster=bool(_cfg_get(sandbox_cfg, "in_cluster", False)),
+        )
     raise ValueError(f"Unsupported sandbox provider type: {provider_type!r}")
 
 
@@ -139,6 +161,20 @@ def _build_single_group_builder(env_cfg: Any, sandbox_cfg: Any) -> EnvGroupBuild
                 provider,
                 exec_timeout_s=exec_timeout_s,
                 verify_timeout_s=verify_timeout_s,
+            )
+        )
+    if env_type == "clean_room_coding":
+        provider = _build_sandbox_provider(sandbox_cfg)
+        verify_sandbox_cfg = _cfg_get(env_cfg, "verify_sandbox", None)
+        verify_provider = (
+            _build_sandbox_provider(verify_sandbox_cfg) if verify_sandbox_cfg is not None else provider
+        )
+        exec_timeout_s = float(_cfg_get(env_cfg, "exec_timeout_s", 30.0))
+        return DefaultEnvGroupBuilder(
+            lambda: CleanRoomCodingEnvironment(
+                provider,
+                verify_provider=verify_provider,
+                exec_timeout_s=exec_timeout_s,
             )
         )
     if env_type == "custom":

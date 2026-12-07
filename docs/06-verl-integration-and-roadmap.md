@@ -124,12 +124,11 @@ lego_rl:
   - **异步 Model-Based Judge Verifier**：[`LLMJudgeVerifier`](../src/lego_rl/env/judge.py)（独立异步 Judge Endpoint，与 `CompositeVerifier` 无缝组合并严格隔离 `INFRA_ERROR`）。
 - **按需可选项**：`TreeRolloutCoordinator`（纯 rollout 侧树状分叉调度器，按实际算法需求再实现）。
 
-### Phase 3（待实施）：超大规模沙箱治理（千级~万级并发生产级）
-- **交付物**：
-  - `StatelessCodePool` 适配（如 SandboxFusion，接管 Tier 1 代码任务）；
-  - 独立 **Sandbox WarmPool Broker**（可选 Go/Rust 实现）与 `K8sWarmPoolProvider`（支持镜像预取、gVisor/Kata 安全隔离、Default-Deny Egress、Lease Reaper 与 Prometheus 监控看板）。
-- **验收标准**：
-  - 支持 ≥ 2,000 并发沙箱持续稳定运行；温池命中率 > 85%；训练任务异常终止后 100% 孤儿容器在 1 个 Lease 周期内自动回收。
+### Phase 3（已完成）：超大规模沙箱治理（千级~万级并发生产级）
+- **已交付**：
+  - [`StatelessCodePoolProvider`](../src/lego_rl/sandbox/code_pool.py)：Tier 1 无状态轻量代码执行池适配（兼容 SandboxFusion `/run_code`，同时提供直调 `run_code()` 与 `SandboxProvider` SPI）；
+  - [`WarmPoolBroker` & `WarmPoolSandboxProvider`](../src/lego_rl/sandbox/warm_pool.py)：独立温池 Broker 参考服务与客户端（按镜像预热温池、`prefetch_images` 批量预取、`503` 背压限流、锁保护 Lease Reaper 孤儿回收、Prometheus `/metrics` 指标暴露）；
+  - [`K8sSandboxProvider`](../src/lego_rl/sandbox/k8s.py)：加固型 Kubernetes Pod 后端（默认 `runtimeClassName="gvisor"`、Default-Deny Egress 标签、CPU/内存/临时磁盘硬限与禁用 ServiceAccount token 挂载），可与 `WarmPoolBroker` 自由组合。
 
 ---
 

@@ -6,7 +6,7 @@
 
 `lego-rl` 旨在以**零魔改、薄适配、职责纯净**的方式，将**完全解耦的 RL 环境、多维打分器（Verifier）与大规模沙箱集群**优雅地融合进新版 **`verl`** 训练框架，原生保障 Token-In-Token-Out (TITO) 一致性与采样元数据无损透传，同时把所有 RL 算法（PPO / GRPO / Rollout IS / Score Centering 等）100% 留给上游 `verl`。
 
-> **当前阶段**：Phase 0 与 Phase 1 已实现并通过纯 CPU 契约测试及真实多轮 API 实测。完整设计文档沉淀在 [`docs/`](docs/)，后续将严格按 [`docs/06-verl-integration-and-roadmap.md`](docs/06-verl-integration-and-roadmap.md) 的精简路线图推进。
+> **当前阶段**：Phase 0–3 核心架构与纯 CPU 可验证模块已全部落地（`env`、`provenance`、`bridge`、`sandbox`、`adapters.verl`）。完整设计文档沉淀在 [`docs/`](docs/)，对应路线图见 [`docs/06-verl-integration-and-roadmap.md`](docs/06-verl-integration-and-roadmap.md)。
 
 ---
 
@@ -87,4 +87,4 @@ flowchart TB
 - **Phase 0（已完成）— 纯 CPU 契约与核心桥接层**：落地 `lego_rl.env`、`lego_rl.provenance`、`lego_rl.bridge`，通过纯 CPU 单测与包依赖边界校验。
 - **Phase 1（已完成）— 新版 `verl` V1 适配、Harbor 与离线评测**：落地 `LegoAgentLoopManager`（`TransferQueue`/`tq_schema`）、`VerlPolicyClient` (TITO)、`VerlContinuousTokenBuilder`、`HarborSandboxProvider`、`LocalHarnessProxy`、`EvalRunner` 与 `OpenAIPolicyClient`。
 - **Phase 2（已完成）— 原生多轮张量直通与生产级 Verifier**：补齐 `routed_experts` 与多轮 `rollout_topk_*` 对齐直通 `TransferQueue`（零算法代码）、`CleanRoomCodingEnvironment` 洁净室产物验证与异步 `LLMJudgeVerifier`。
-- **Phase 3（规划中）— 生产级大规模沙箱集群**：接入 Tier-1 无状态代码池（SandboxFusion）与 `K8sWarmPoolProvider`（gVisor/Kata、默认断网、Lease Reaper、Prometheus 监控）。
+- **Phase 3（已完成）— 生产级大规模沙箱集群**：落地 `StatelessCodePoolProvider`（Tier-1 SandboxFusion 适配）、`WarmPoolBroker` / `WarmPoolSandboxProvider`（预热温池、批量预取、背压限流、Lease Reaper 与 Prometheus `/metrics`）及加固型 `K8sSandboxProvider`（gVisor/Kata + 默认断网）。
