@@ -1,0 +1,238 @@
+"""Unified SandboxProvider SPI and pure-CPU local subprocess provider.
+
+Architectural invariant: ``lego_rl.sandbox`` MUST NOT import ``verl``, ``torch``,
+``ray``, or ``lego_rl.adapters``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import tempfile
+import time
+import uuid
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class SandboxSpec(BaseModel):
+    """Resource, isolation, and lease specification for acquiring a sandbox."""
+
+    image: str = "local"
+    cpu_cores: float = Field(default=1.0, gt=0)
+    memory_mb: int = Field(default=2048, gt=0)
+    disk_mb: int = Field(default=4096, gt=0)
+    network_mode: Literal["none", "egress_proxy"] = "none"
+    lease_ttl_s: float = Field(default=600.0, gt=0)
+    max_output_bytes: int = Field(default=65536, gt=0)
+    env_vars: dict[str, str] = Field(default_factory=dict)
+    labels: dict[str, str] = Field(default_factory=dict)
+
+
+class SandboxHandle(BaseModel):
+    """Opaque handle to a leased sandbox instance."""
+
+    sandbox_id: str
+    provider: str
+    endpoint: str | None = None
+    lease_expires_at: float
+    workdir: str | None = None
+
+
+class ExecResult(BaseModel):
+    """Bounded command execution result returned by ``SandboxProvider.exec()``."""
+
+    stdout: str = ""
+    stderr: str = ""
+    exit_code: int = 0
+    timed_out: bool = False
+    truncated: bool = False
+    duration_ms: float = 0.0
+
+
+def truncate_output(raw: bytes, max_bytes: int) -> tuple[str, bool]:
+    """Decode ``raw`` bytes while enforcing an upper byte bound."""
+    if len(raw) <= max_bytes:
+        return raw.decode("utf-8", errors="replace"), False
+    clipped = raw[:max_bytes].decode("utf-8", errors="replace")
+    return f"{clipped}\n...[truncated to {max_bytes} bytes]", True
+
+
+class SandboxProvider(ABC):
+    """Minimal 5-primitive asynchronous SPI hiding sandbox runtime differences."""
+
+    @abstractmethod
+    async def acquire(self, spec: SandboxSpec, timeout_s: float = 60.0) -> SandboxHandle:
+        """Lease a warm or newly provisioned sandbox matching ``spec``."""
+
+    @abstractmethod
+    async def exec(
+        self,
+        handle: SandboxHandle,
+        command: str,
+        *,
+        timeout_s: float = 30.0,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> ExecResult:
+        """Execute a command inside the sandbox with timeout and output bounds."""
+
+    @abstractmethod
+    async def upload_bytes(self, handle: SandboxHandle, remote_path: str, data: bytes) -> None:
+        """Write raw bytes to ``remote_path`` inside the sandbox."""
+
+    @abstractmethod
+    async def download_bytes(self, handle: SandboxHandle, remote_path: str) -> bytes:
+        """Read raw bytes from ``remote_path`` inside the sandbox."""
+
+    @abstractmethod
+    async def release(self, handle: SandboxHandle, *, dirty: bool = True) -> None:
+        """Idempotently release or destroy the sandbox."""
+
+    async def snapshot(self, handle: SandboxHandle) -> str:
+        """Optional capability: snapshot filesystem state and return ``snapshot_id``."""
+        raise NotImplementedError(f"{type(self).__name__} does not support snapshot().")
+
+
+@dataclass
+class _LocalSandboxEntry:
+    handle: SandboxHandle
+    root_dir: Path
+    spec: SandboxSpec
+
+
+class LocalSubprocessSandboxProvider(SandboxProvider):
+    """Lightweight local temp-dir subprocess provider for CPU dev and contract tests.
+
+    Not intended for untrusted production workloads (use Harbor / gVisor / Kata
+    isolated from GPU nodes in production).
+    """
+
+    def __init__(
+        self,
+        *,
+        base_dir: str | Path | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._base_dir = Path(base_dir) if base_dir is not None else None
+        self._clock = clock
+        self._entries: dict[str, _LocalSandboxEntry] = {}
+
+    @property
+    def active_count(self) -> int:
+        return len(self._entries)
+
+    def _get_entry(self, handle: SandboxHandle) -> _LocalSandboxEntry:
+        entry = self._entries.get(handle.sandbox_id)
+        if entry is None:
+            raise KeyError(f"Sandbox '{handle.sandbox_id}' is not active.")
+        return entry
+
+    @staticmethod
+    def _resolve_safe_path(root: Path, remote_path: str) -> Path:
+        rel = remote_path.lstrip("/")
+        resolved = (root / rel).resolve()
+        root_resolved = root.resolve()
+        if resolved != root_resolved and root_resolved not in resolved.parents:
+            raise ValueError(f"Path '{remote_path}' escapes sandbox root.")
+        return resolved
+
+    async def acquire(self, spec: SandboxSpec, timeout_s: float = 60.0) -> SandboxHandle:
+        del timeout_s
+        if self._base_dir is not None:
+            self._base_dir.mkdir(parents=True, exist_ok=True)
+        root_dir = Path(
+            tempfile.mkdtemp(prefix="lego_sbx_", dir=str(self._base_dir) if self._base_dir else None)
+        )
+        sandbox_id = f"local-{uuid.uuid4().hex[:12]}"
+        handle = SandboxHandle(
+            sandbox_id=sandbox_id,
+            provider="local_subprocess",
+            lease_expires_at=self._clock() + spec.lease_ttl_s,
+            workdir=str(root_dir),
+        )
+        self._entries[sandbox_id] = _LocalSandboxEntry(handle=handle, root_dir=root_dir, spec=spec)
+        return handle
+
+    async def exec(
+        self,
+        handle: SandboxHandle,
+        command: str,
+        *,
+        timeout_s: float = 30.0,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> ExecResult:
+        entry = self._get_entry(handle)
+        exec_cwd = (
+            self._resolve_safe_path(entry.root_dir, cwd) if cwd is not None else entry.root_dir
+        )
+        merged_env = dict(os.environ)
+        merged_env.update(entry.spec.env_vars)
+        if env:
+            merged_env.update(env)
+
+        start = time.monotonic()
+        proc = await asyncio.create_subprocess_shell(
+            command,
+            cwd=str(exec_cwd),
+            env=merged_env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        timed_out = False
+        try:
+            stdout_raw, stderr_raw = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+            exit_code = proc.returncode if proc.returncode is not None else -1
+        except TimeoutError:
+            timed_out = True
+            proc.kill()
+            stdout_raw, stderr_raw = await proc.communicate()
+            exit_code = -1
+
+        duration_ms = (time.monotonic() - start) * 1000.0
+        stdout, out_trunc = truncate_output(stdout_raw, entry.spec.max_output_bytes)
+        stderr, err_trunc = truncate_output(stderr_raw, entry.spec.max_output_bytes)
+        return ExecResult(
+            stdout=stdout,
+            stderr=stderr,
+            exit_code=exit_code,
+            timed_out=timed_out,
+            truncated=out_trunc or err_trunc,
+            duration_ms=duration_ms,
+        )
+
+    async def upload_bytes(self, handle: SandboxHandle, remote_path: str, data: bytes) -> None:
+        entry = self._get_entry(handle)
+        target = self._resolve_safe_path(entry.root_dir, remote_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+    async def download_bytes(self, handle: SandboxHandle, remote_path: str) -> bytes:
+        entry = self._get_entry(handle)
+        target = self._resolve_safe_path(entry.root_dir, remote_path)
+        return target.read_bytes()
+
+    async def release(self, handle: SandboxHandle, *, dirty: bool = True) -> None:
+        del dirty
+        entry = self._entries.pop(handle.sandbox_id, None)
+        if entry is not None:
+            shutil.rmtree(entry.root_dir, ignore_errors=True)
+
+    async def reap_expired(self) -> int:
+        """Destroy any local sandboxes whose lease TTL has elapsed."""
+        now = self._clock()
+        expired = [
+            entry.handle
+            for entry in list(self._entries.values())
+            if entry.handle.lease_expires_at <= now
+        ]
+        for handle in expired:
+            await self.release(handle)
+        return len(expired)

@@ -1,0 +1,51 @@
+"""Zero-fork ``verl`` V1 adapter package (``LegoAgentLoopManager``, ``VerlPolicyClient``, converter)."""
+
+from lego_rl.adapters.verl.converter import (
+    PROMPT_FAILURE,
+    PROMPT_FINISHED,
+    PROMPT_PENDING,
+    PROMPT_RUNNING,
+    SESSION_FAILURE,
+    SESSION_FINISHED,
+    SESSION_RUNNING,
+    VerlTrajectoryConverter,
+    prompt_status_tag,
+    session_key,
+    session_tag,
+    trajectory_key,
+)
+from lego_rl.adapters.verl.llm_client import (
+    VerlContinuousTokenBuilder,
+    VerlPolicyClient,
+)
+from lego_rl.adapters.verl.manager import (
+    InMemoryTransferQueueBackend,
+    LegoAgentLoopManager,
+    LegoRolloutWorker,
+    TransferQueueBackend,
+    VerlTransferQueueBackend,
+    prompt_dict_to_task_spec,
+)
+
+__all__ = [
+    "InMemoryTransferQueueBackend",
+    "LegoAgentLoopManager",
+    "LegoRolloutWorker",
+    "PROMPT_FAILURE",
+    "PROMPT_FINISHED",
+    "PROMPT_PENDING",
+    "PROMPT_RUNNING",
+    "SESSION_FAILURE",
+    "SESSION_FINISHED",
+    "SESSION_RUNNING",
+    "TransferQueueBackend",
+    "VerlContinuousTokenBuilder",
+    "VerlPolicyClient",
+    "VerlTrajectoryConverter",
+    "VerlTransferQueueBackend",
+    "prompt_dict_to_task_spec",
+    "prompt_status_tag",
+    "session_key",
+    "session_tag",
+    "trajectory_key",
+]

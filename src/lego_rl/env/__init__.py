@@ -24,6 +24,7 @@ from lego_rl.env.verifier import (
     Verifier,
     VerifierComponent,
     aggregate_metrics,
+    aggregate_metrics_by_domain,
 )
 
 __all__ = [
@@ -50,5 +51,6 @@ __all__ = [
     "VerifierComponent",
     "VerifyStatus",
     "aggregate_metrics",
+    "aggregate_metrics_by_domain",
     "default_env_registry",
 ]

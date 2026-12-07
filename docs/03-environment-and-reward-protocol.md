@@ -150,7 +150,7 @@ class EnvGroupBuilder(ABC):
 2. **Model-Based Verifier（Judge 验证器）**：
    - 通过独立异步 Judge Endpoint（与训练 Policy 推理池隔离，避免争抢训练 GPU 显存与吞吐）进行 Rubric 打分，支持高并发批处理与缓存。
 3. **Weighted / Gated Composite Verifier（组合打分器）**：
-   - 支持门控逻辑（例如：格式错误直接归零，测试全过再加代码规范分），并将每一项得分写入 `RewardResult.components`，训练日志自动按维度聚合上报（借鉴 NeMo-Gym 的 `aggregate_metrics`）。
+   - 支持门控逻辑（例如：格式错误直接归零，测试全过再加代码规范分），并将每一项得分写入 `RewardResult.components`，训练日志自动按维度及按任务域（`aggregate_metrics_by_domain`，借鉴 NeMo-Gym 的分域指标聚合）汇总上报。
 
 ### 4.1 Verifier 与 Rollout 的解耦及防 Reward Hacking 设计
 
@@ -182,3 +182,10 @@ flowchart LR
 ```
 
 这套流程把“环境 Bug / Reward Hacking”的排查成本从昂贵的数百卡 GPU 训练阶段，彻底前移到了免费的本地 CPU 单测和离线 Eval 阶段。
+
+### 5.1 借鉴 `NeMo-RL + NeMo-Gym` 的克制增强（取其精华、去其冗余）
+
+针对多任务混合训练与离线验证，只吸收 `NeMo-RL + NeMo-Gym` 中最实用的三项轻能力，**绝不引入其 4 层 HTTP 微服务或环境侧 `ModelServer`**：
+1. **按 `task.domain` 自动路由（多任务混合）**：`EnvRegistry.resolve_group_builder(task)` 允许同一训练 batch 混合不同领域任务（Math / Terminal / SWE），调度层自动分发至对应的 `EnvGroupBuilder`。
+2. **分域指标聚合（`aggregate_metrics_by_domain`）**：按 `domain` 自动输出 `domain/<name>/reward/mean`、`success_rate`、`infra_error_rate`，方便多任务 RL 监控各子域收敛。
+3. **独立离线评测器（`lego_rl.bridge.EvalRunner`）**：复用同一个 `GroupRolloutCoordinator`，在上 GPU 集群前即可本地批量验证环境吞吐、`infra_error_rate`、平均轮次与奖励分布。

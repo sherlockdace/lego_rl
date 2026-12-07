@@ -1,0 +1,173 @@
+"""Converter from ``PackedSubTrajectory`` to ``verl`` V1 ``TransferQueue`` (``tq_schema``) payloads."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+
+from lego_rl.bridge.packer import PackedSubTrajectory
+
+# Mirror upstream ``verl.trainer.ppo.v1.tq_schema`` when verl is not installed
+# so contract tests run cleanly on pure CPU.
+try:
+    from verl.trainer.ppo.v1 import tq_schema as _verl_tq_schema  # type: ignore[import-not-found]
+
+    PROMPT_PENDING: str = _verl_tq_schema.PROMPT_PENDING
+    PROMPT_RUNNING: str = _verl_tq_schema.PROMPT_RUNNING
+    PROMPT_FINISHED: str = _verl_tq_schema.PROMPT_FINISHED
+    PROMPT_FAILURE: str = _verl_tq_schema.PROMPT_FAILURE
+    SESSION_RUNNING: str = _verl_tq_schema.SESSION_RUNNING
+    SESSION_FINISHED: str = _verl_tq_schema.SESSION_FINISHED
+    SESSION_FAILURE: str = _verl_tq_schema.SESSION_FAILURE
+    session_key = _verl_tq_schema.session_key
+    trajectory_key = _verl_tq_schema.trajectory_key
+    prompt_status_tag = _verl_tq_schema.prompt_status_tag
+    session_tag = _verl_tq_schema.session_tag
+except ImportError:
+    PROMPT_PENDING = "pending"
+    PROMPT_RUNNING = "running"
+    PROMPT_FINISHED = "finished"
+    PROMPT_FAILURE = "failure"
+    SESSION_RUNNING = "running"
+    SESSION_FINISHED = "finished"
+    SESSION_FAILURE = "failure"
+
+    def session_key(uid: str, session_id: int | str) -> str:
+        return f"{uid}_{session_id}"
+
+    def trajectory_key(uid: str, session_id: int | str, index: int | str) -> str:
+        return f"{uid}_{session_id}_{index}"
+
+    def prompt_status_tag(status: str) -> dict[str, Any]:
+        return {"status": status}
+
+    def session_tag(status: str, session_id: int) -> dict[str, Any]:
+        return {"is_session": True, "status": status, "session_id": session_id}
+
+
+def _maybe_import_torch() -> Any | None:
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        return torch
+    except ImportError:
+        return None
+
+
+def _to_backend_array(arr: np.ndarray, *, torch_mod: Any | None) -> Any:
+    if torch_mod is not None:
+        return torch_mod.from_numpy(np.ascontiguousarray(arr))
+    return arr
+
+
+class VerlTrajectoryConverter:
+    """Converts aligned ``PackedSubTrajectory`` objects into ``verl`` V1 TQ records."""
+
+    def __init__(
+        self,
+        *,
+        use_torch: bool = True,
+        place_step_rewards: bool = False,
+    ) -> None:
+        self._torch = _maybe_import_torch() if use_torch else None
+        self._place_step_rewards = place_step_rewards
+
+    def _build_rm_scores(self, sub: PackedSubTrajectory) -> np.ndarray | None:
+        resp_len = len(sub.response_ids)
+        if resp_len == 0 or sub.reward is None:
+            return None
+
+        rm_scores = np.zeros(resp_len, dtype=np.float32)
+        if self._place_step_rewards and sub.turn_spans:
+            distributed = 0.0
+            for span in sub.turn_spans:
+                if span.end_idx > span.start_idx and span.step_reward != 0.0:
+                    rm_scores[span.end_idx - 1] += np.float32(span.step_reward)
+                    distributed += span.step_reward
+            terminal_residual = float(sub.reward) - distributed
+            rm_scores[-1] += np.float32(terminal_residual)
+        else:
+            rm_scores[-1] = np.float32(sub.reward)
+        return rm_scores
+
+    def to_tq_entry(
+        self,
+        sub: PackedSubTrajectory,
+        *,
+        global_steps: int,
+        prompt_kwargs: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Build ``(field_dict, tag_dict)`` matching ``AgentLoopWorkerTQ`` & ``tq_schema``."""
+        prompts = np.asarray(sub.prompt_ids, dtype=np.int64)
+        responses = np.asarray(sub.response_ids, dtype=np.int64)
+        response_mask = np.asarray(sub.response_mask, dtype=np.int64)
+        loss_mask = response_mask.copy() if sub.trainable else np.zeros_like(response_mask)
+
+        input_ids = np.concatenate([prompts, responses], axis=0)
+        position_ids = np.arange(len(input_ids), dtype=np.int64)
+
+        extra_fields: dict[str, Any] = {
+            "episode_id": sub.episode_id,
+            "group_id": sub.group_id,
+            "task_id": sub.task_id,
+            "role": sub.role.value,
+            "status": sub.status.value,
+            "min_global_steps": sub.min_policy_version,
+            "max_global_steps": sub.max_policy_version,
+            "reward_extra_info": dict(sub.reward_components),
+        }
+        if sub.parent_episode_id is not None:
+            extra_fields["parent_episode_id"] = sub.parent_episode_id
+            extra_fields["branch_turn_index"] = sub.branch_turn_index
+        if sub.provenance_spans:
+            extra_fields["turn_provenance_refs"] = [
+                {
+                    "ref": sp.ref.model_dump(),
+                    "start_idx": sp.start_idx,
+                    "end_idx": sp.end_idx,
+                }
+                for sp in sub.provenance_spans
+            ]
+
+        fields: dict[str, Any] = {}
+        if prompt_kwargs:
+            fields.update(prompt_kwargs)
+
+        fields["prompts"] = _to_backend_array(prompts, torch_mod=self._torch)
+        fields["responses"] = _to_backend_array(responses, torch_mod=self._torch)
+        fields["response_mask"] = _to_backend_array(response_mask, torch_mod=self._torch)
+        fields["loss_mask"] = _to_backend_array(loss_mask, torch_mod=self._torch)
+        fields["input_ids"] = _to_backend_array(input_ids, torch_mod=self._torch)
+        fields["position_ids"] = _to_backend_array(position_ids, torch_mod=self._torch)
+        fields["num_turns"] = sub.num_turns
+
+        if sub.rollout_logprobs is not None:
+            fields["rollout_log_probs"] = _to_backend_array(
+                np.asarray(sub.rollout_logprobs, dtype=np.float32),
+                torch_mod=self._torch,
+            )
+
+        rm_scores = self._build_rm_scores(sub)
+        if rm_scores is not None:
+            fields["rm_scores"] = _to_backend_array(rm_scores, torch_mod=self._torch)
+
+        # Attach registered response-aligned algorithm tensors (e.g. sampling_logprobs,
+        # token_policy_versions) so micro-batching preserves exact token alignment.
+        for name, arr in sub.extra_tensors.items():
+            fields[name] = _to_backend_array(arr, torch_mod=self._torch)
+
+        fields["extra_fields"] = extra_fields
+
+        prompt_len = int(len(prompts))
+        response_len = int(len(responses))
+        tags: dict[str, Any] = {
+            "status": "success",
+            "prompt_len": prompt_len,
+            "response_len": response_len,
+            "seq_len": prompt_len + response_len,
+            "global_steps": int(global_steps),
+            "min_global_steps": sub.min_policy_version,
+            "max_global_steps": sub.max_policy_version,
+        }
+        return fields, tags

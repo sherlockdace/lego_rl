@@ -24,6 +24,16 @@ FORBIDDEN_BY_PACKAGE: dict[str, set[str]] = {
         "lego_rl.bridge",
         "lego_rl.adapters",
     },
+    "sandbox": {
+        "verl",
+        "torch",
+        "ray",
+        "vllm",
+        "sglang",
+        "lego_rl.provenance",
+        "lego_rl.bridge",
+        "lego_rl.adapters",
+    },
     "provenance": {
         "verl",
         "torch",

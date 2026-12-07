@@ -153,3 +153,21 @@ def aggregate_metrics(results: Sequence[RewardResult]) -> dict[str, float]:
         metrics[f"component/{key}/mean"] = sum(values) / len(values)
 
     return metrics
+
+
+def aggregate_metrics_by_domain(
+    domain_results: Sequence[tuple[str, RewardResult]],
+) -> dict[str, float]:
+    """Aggregate global and per-domain rollout reward metrics for multi-task mixtures."""
+    if not domain_results:
+        return {}
+
+    metrics = aggregate_metrics([res for _, res in domain_results])
+    grouped: dict[str, list[RewardResult]] = {}
+    for domain, res in domain_results:
+        grouped.setdefault(domain, []).append(res)
+
+    for domain, items in grouped.items():
+        for key, value in aggregate_metrics(items).items():
+            metrics[f"domain/{domain}/{key}"] = value
+    return metrics

@@ -10,6 +10,8 @@ from lego_rl.bridge.episode import (
     EpisodeRunConfig,
     EpisodeRunner,
 )
+from lego_rl.bridge.eval_runner import EvalReport, EvalRunner
+from lego_rl.bridge.harness_proxy import ChatCompletionRequest, LocalHarnessProxy
 from lego_rl.bridge.packer import (
     PackedSubTrajectory,
     ProvenanceSpan,
@@ -35,12 +37,16 @@ from lego_rl.bridge.token_builder import (
 
 __all__ = [
     "AbstractPolicyClient",
+    "ChatCompletionRequest",
     "ContextCompactor",
     "ConversationTokenBuilder",
     "EpisodeRunConfig",
     "EpisodeRunner",
+    "EvalReport",
+    "EvalRunner",
     "GroupRolloutCoordinator",
     "GroupRolloutResult",
+    "LocalHarnessProxy",
     "MockPolicyClient",
     "MockTurnScript",
     "PackedSubTrajectory",

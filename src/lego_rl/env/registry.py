@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from lego_rl.env.protocol import DefaultEnvGroupBuilder, EnvGroupBuilder, Environment
+from lego_rl.env.protocol import DefaultEnvGroupBuilder, EnvGroupBuilder, Environment, TaskSpec
 
 EnvFactory = Callable[[], Environment]
 GroupBuilderFactory = Callable[[], EnvGroupBuilder]
@@ -54,6 +54,22 @@ class EnvRegistry:
 
     def list_group_builders(self) -> list[str]:
         return sorted(set(self._env_factories) | set(self._group_builders))
+
+    def resolve_group_builder(
+        self,
+        task: TaskSpec,
+        *,
+        default_name: str | None = None,
+    ) -> EnvGroupBuilder:
+        """Resolve a task's ``EnvGroupBuilder`` by ``task.domain`` (falling back to ``default_name``)."""
+        if task.domain in self._group_builders or task.domain in self._env_factories:
+            return self.create_group_builder(task.domain)
+        if default_name is not None:
+            return self.create_group_builder(default_name)
+        raise KeyError(
+            f"No environment or group builder registered for domain '{task.domain}'. "
+            f"Registered: {self.list_group_builders()}"
+        )
 
 
 default_env_registry = EnvRegistry()

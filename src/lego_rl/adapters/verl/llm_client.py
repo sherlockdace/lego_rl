@@ -1,0 +1,233 @@
+"""Thin verl V1 ``LLMServerClient`` and ``ContinuousTokenBuilder`` adapters.
+
+This package (``lego_rl.adapters.verl``) is the ONLY package allowed to depend
+on ``verl``, ``torch``, or ``ray``. All third-party imports remain optional/lazy
+so pure-CPU contract tests run cleanly without GPU dependencies installed.
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any, Literal
+
+from lego_rl.bridge.policy_client import (
+    AbstractPolicyClient,
+    SamplingOutput,
+    SamplingRequest,
+)
+from lego_rl.bridge.token_builder import TurnTokenUpdate
+from lego_rl.env.protocol import ToolSchema
+from lego_rl.provenance.records import TurnSamplingRecord
+from lego_rl.provenance.store import ProvenanceStore
+
+
+def _normalize_stop_reason(raw: str | None) -> Literal["stop", "tool_calls", "length"]:
+    if raw == "length":
+        return "length"
+    if raw == "tool_calls":
+        return "tool_calls"
+    return "stop"
+
+
+def _is_untruncated_sampling(sampling_params: dict[str, Any]) -> bool:
+    top_p = sampling_params.get("top_p", 1.0)
+    top_k = sampling_params.get("top_k", -1)
+    return float(top_p) >= 1.0 and (top_k is None or int(top_k) <= 0)
+
+
+class VerlPolicyClient(AbstractPolicyClient):
+    """Wraps ``verl.workers.rollout.llm_server.LLMServerClient`` for TITO sampling."""
+
+    def __init__(
+        self,
+        llm_client: Any,
+        tokenizer: Any,
+        *,
+        provenance_store: ProvenanceStore | None = None,
+        default_sampling_params: dict[str, Any] | None = None,
+        default_policy_version: int = 0,
+        stability_schema: str = "verl_provenance_v1",
+    ) -> None:
+        self._llm_client = llm_client
+        self._tokenizer = tokenizer
+        self._provenance_store = provenance_store
+        self._default_sampling_params = dict(default_sampling_params or {})
+        self._default_policy_version = default_policy_version
+        self._stability_schema = stability_schema
+
+    async def sample_turn(
+        self,
+        request: SamplingRequest,
+        *,
+        turn_index: int,
+    ) -> SamplingOutput:
+        params = dict(self._default_sampling_params)
+        params.update(request.sampling_params)
+        if request.record_rollout_logprobs:
+            params.setdefault("logprobs", True)
+
+        output = await self._llm_client.generate(
+            request_id=request.request_id,
+            prompt_ids=list(request.prompt_token_ids),
+            sampling_params=params,
+        )
+
+        gen_ids = [int(t) for t in output.token_ids]
+        extra_fields: dict[str, Any] = dict(getattr(output, "extra_fields", None) or {})
+        raw_step = extra_fields.get("global_steps")
+        policy_version = int(raw_step) if raw_step is not None else self._default_policy_version
+
+        rollout_lps = (
+            [float(x) for x in output.log_probs]
+            if getattr(output, "log_probs", None) is not None
+            else None
+        )
+
+        # Prefer engine-provided truncated sampling_log_probs; under untruncated
+        # temperature sampling (top_p=1.0, top_k=-1), rollout_logprobs is exact.
+        sampling_lps: list[float] | None = None
+        if request.record_sampling_logprobs:
+            if "sampling_log_probs" in extra_fields and extra_fields["sampling_log_probs"] is not None:
+                sampling_lps = [float(x) for x in extra_fields["sampling_log_probs"]]
+            elif rollout_lps is not None and _is_untruncated_sampling(params):
+                sampling_lps = list(rollout_lps)
+
+        sequence_id = f"{request.request_id}:t{turn_index}:{uuid.uuid4().hex[:8]}"
+        prov_ref = None
+        if request.record_stability_info and self._provenance_store is not None:
+            heavy_payload: dict[str, Any] = {}
+            if getattr(output, "routed_experts", None) is not None:
+                heavy_payload["routed_experts"] = output.routed_experts
+            for key in ("response_topk_ids", "response_topk_log_probs", "response_support_complete"):
+                if key in extra_fields and extra_fields[key] is not None:
+                    heavy_payload[key] = extra_fields[key]
+            if heavy_payload:
+                prov_ref = await self._provenance_store.put(
+                    sequence_id=sequence_id,
+                    payload=heavy_payload,
+                    schema_name=self._stability_schema,
+                    policy_version=policy_version,
+                )
+
+        stop_reason = _normalize_stop_reason(getattr(output, "stop_reason", None))
+        text = self._decode_tokens(gen_ids)
+        record = TurnSamplingRecord(
+            sequence_id=sequence_id,
+            turn_index=turn_index,
+            policy_version=policy_version,
+            prompt_token_ids=list(request.prompt_token_ids),
+            gen_token_ids=gen_ids,
+            rollout_logprobs=rollout_lps,
+            sampling_logprobs=sampling_lps,
+            provenance_ref=prov_ref,
+            finish_reason=stop_reason,
+        )
+        return SamplingOutput(
+            record=record,
+            text=text,
+            stop_reason=stop_reason,
+        )
+
+    def _decode_tokens(self, token_ids: list[int]) -> str:
+        try:
+            return str(self._tokenizer.decode(token_ids, skip_special_tokens=False))
+        except TypeError:
+            return str(self._tokenizer.decode(token_ids))
+
+
+class VerlContinuousTokenBuilder:
+    """Adapts ``verl``'s ``ContinuousTokenBuilder`` to ``ConversationTokenBuilder``."""
+
+    def __init__(self, verl_builder: Any) -> None:
+        self._builder = verl_builder
+        self._tools: list[dict[str, Any]] | None = None
+
+    @classmethod
+    def from_tokenizer(
+        cls,
+        tokenizer: Any,
+        *,
+        model_family: str = "auto",
+        hf_model_type: str | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
+        processor: Any | None = None,
+    ) -> VerlContinuousTokenBuilder:
+        from verl.utils.tokenizer.continuous_token_wiring import (  # type: ignore[import-not-found]
+            create_continuous_token_builder,
+        )
+
+        builder = create_continuous_token_builder(
+            tokenizer,
+            model_family=model_family,
+            hf_model_type=hf_model_type,
+            chat_template_kwargs=chat_template_kwargs,
+            processor=processor,
+        )
+        return cls(builder)
+
+    @staticmethod
+    def _to_openai_tools(tools: list[ToolSchema] | None) -> list[dict[str, Any]] | None:
+        if not tools:
+            return None
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                },
+            }
+            for t in tools
+        ]
+
+    def encode_messages(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[ToolSchema] | None = None,
+    ) -> list[int]:
+        self._tools = self._to_openai_tools(tools)
+        return [int(t) for t in self._builder.build_initial_tokens(messages, tools=self._tools)]
+
+    def append_turn(
+        self,
+        prev_prompt_ids: list[int],
+        gen_token_ids: list[int],
+        obs_messages: list[dict[str, Any]],
+        *,
+        stop_reason: str = "stop",
+        history_messages: list[dict[str, Any]] | None = None,
+    ) -> TurnTokenUpdate:
+        del stop_reason
+        asst_merge = self._builder.merge_assistant_tokens(list(prev_prompt_ids), list(gen_token_ids))
+        if not obs_messages:
+            return TurnTokenUpdate(obs_token_ids=[], next_prompt_ids=list(asst_merge.token_ids))
+
+        if history_messages is None or len(history_messages) < len(obs_messages):
+            raise ValueError(
+                "VerlContinuousTokenBuilder.append_turn() requires history_messages "
+                "ending with obs_messages."
+            )
+        prev_messages = list(history_messages[: -len(obs_messages)])
+        ctx_merge = self._builder.merge_context_tokens(
+            prev_messages,
+            list(history_messages),
+            list(asst_merge.token_ids),
+            tools=self._tools,
+        )
+        next_ids = [int(t) for t in ctx_merge.token_ids]
+        prefix = list(prev_prompt_ids) + list(gen_token_ids)
+        if next_ids[: len(prefix)] == prefix:
+            obs_ids = next_ids[len(prefix) :]
+        else:
+            # Prefix was rewritten (e.g. template stripped thinking tokens);
+            # TrajectoryPacker will automatically split a new SubTrajectory.
+            obs_ids = []
+        return TurnTokenUpdate(obs_token_ids=obs_ids, next_prompt_ids=next_ids)
+
+    def decode(self, token_ids: list[int]) -> str:
+        tokenizer = self._builder.tokenizer
+        try:
+            return str(tokenizer.decode(token_ids, skip_special_tokens=False))
+        except TypeError:
+            return str(tokenizer.decode(token_ids))

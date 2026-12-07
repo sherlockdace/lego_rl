@@ -26,8 +26,8 @@
 | 新版 `verl` 扩展面 | `lego-rl` 对应实现 | 职责与数据契约 |
 | :--- | :--- | :--- |
 | **`agent_loop_manager_class` + `TransferQueue` (`tq_schema`)** (`verl.trainer.ppo.v1.streaming_dataloader` / `tq_schema`) | `LegoAgentLoopManager` (`lego_rl.adapters.verl.manager`) | 配置 `actor_rollout_ref.rollout.agent.agent_loop_manager_class` 即可零侵入挂载；实现 `create()` 与非阻塞 `generate_sequences(prompts: TensorDict) -> None`，驱动 `GroupRolloutCoordinator` 与 Ray Workers 执行全组调度、Harness 编排与 Partial-Group Fallback，并严格按 `tq_schema`（`{uid}` / `{uid}_{session_id}` / `{uid}_{session_id}_{index}`）向 `TransferQueue` 写入变长 `TensorDict` 与 staleness 标签（`min_global_steps` / `max_global_steps`）。 |
-| **`LLMServerClient` & `TokenOutput`** (`verl.workers.rollout.llm_server` / `replica`) | `VerlPolicyClient` (`lego_rl.adapters.verl.llm_client`) | 封装 `llm_client.generate(request_id, prompt_ids=..., sampling_params=...) -> TokenOutput`，利用 sticky session 共享 KV prefix cache，采集 `response_logprobs`、`sampling_logprobs`、`routed_experts` 及自定义 stability info。 |
-| **`Continuous Token Builder` & `TransferQueue` TensorDict 契约** (`verl.utils.tokenizer.continuous_token_wiring` / `tq_schema`) | `VerlTrajectoryConverter` (`lego_rl.adapters.verl.converter`) | 复用 `verl` 原生 `create_continuous_token_builder` 保障 TITO 连续性；将对齐后的 `Trajectory`（或 Context Compaction 拆分后的多条 `SubTrajectory`）直接打包为符合 `verl` V1 `TransferQueue` 契约的变长 `TensorDict`（`prompts`, `responses`, `response_mask`, `loss_mask`, `input_ids`, `position_ids`, `rollout_log_probs`, `rm_scores`, `extra_fields` + `provenance_refs`）。 |
+| **`LLMServerClient` & `TokenOutput`** (`verl.workers.rollout.llm_server` / `replica`) | `VerlPolicyClient` (`lego_rl.adapters.verl.llm_client`) | 封装 `llm_client.generate(request_id, prompt_ids=..., sampling_params=...) -> TokenOutput`，利用 sticky session 共享 KV prefix cache，从 `TokenOutput.extra_fields["global_steps"]` 精确提取权重版本 `policy_version`，采集 `log_probs`、`routed_experts` 及 top-k/stability 元数据。 |
+| **`Continuous Token Builder` & `TransferQueue` TensorDict 契约** (`verl.utils.tokenizer.continuous_token_wiring` / `tq_schema`) | `VerlContinuousTokenBuilder` & `VerlTrajectoryConverter` (`lego_rl.adapters.verl`) | 封装 `verl` 原生 `ContinuousTokenBuilder`（`build_initial_tokens` / `merge_assistant_tokens` / `merge_context_tokens`）实现 `ConversationTokenBuilder` 协议；将对齐后的 `PackedSubTrajectory` 直接打包为符合 `verl` V1 `TransferQueue` 契约的变长 `TensorDict`（`prompts`, `responses`, `response_mask`, `loss_mask`, `input_ids`, `position_ids`, `rollout_log_probs`, `rm_scores`, `extra_fields` + `provenance_spans`）与 `tq_schema` tags（`min_global_steps` / `max_global_steps`）。 |
 | **Rollout Correction / Score Centering / Custom Loss** | `LossHydrationHook` (`lego_rl.adapters.verl.loss_hooks`) | 原生兼容 `verl` 的 `rollout_is` / `rollout_rs`；由于上游 `verl 0.11.0.dev` 的 `AgentLoopOutput.as_dict()` 目前将 `response_topk_log_probs` 限制为单轮（`num_turns > 2` 抛 `ValueError`），`lego-rl` 在 `LegoAgentLoopManager` + 侧车 `ProvenanceStore(sequence_id)` 路径下天然避开该限制，零改 `verl` 支撑多轮 `StableReinforce` 与 top-k 采样溯源。 |
 
 > **关键依赖兼容性提示（实测发现）**：上游 `verl 0.11.0.dev` 在 `verl/pyproject.toml` 中声明了 `requires-python = ">=3.10,<3.13"`（受 PyTorch / vLLM / SGLang 原生 wheel 栈约束）。`Remote Env Server` 等独立服务可以使用任意 Python 版本（如 3.13+），但 `lego-rl` 包本身需要能装进 `verl` 的 `.venv`（供 `adapters/verl` 被 import），因此 `lego-rl` 已在 `pyproject.toml` 中声明 `requires-python = ">=3.12"`（`.python-version = 3.12`，同时兼容 3.12 与 3.13+）。
@@ -113,11 +113,10 @@ lego_rl:
 ### Phase 1：新版 `verl` V1 适配（`LegoAgentLoopManager`）+ Harbor 沙箱打通（8~64 GPU）
 - **交付物**：
   - `lego_rl.adapters.verl`：
-    - `LegoAgentLoopManager`（对接 `agent_loop_manager_class` 与 `TransferQueue` `tq_schema`，统一覆盖简单单轨、复杂多轮、组级调度、Partial-Group Fallback 与 Harness 生命周期）；
-    - `VerlPolicyClient`（封装 `LLMServerClient`）与 `VerlTrajectoryConverter`（直出 `tq_schema` 变长 `TensorDict`）；
-  - `lego_rl.sandbox`（`SandboxProvider` SPI + `HarborSandboxProvider` + `HarborTaskAdapter`）；
-  - `lego_rl.bridge.harness_proxy`（本地 Token-Tracking Proxy，使 `LegoAgentLoopManager` 可直接驱动外部黑盒 Harness）；
-  - 端到端示例 Recipe：在 `verl` V1 上跑通 Terminal-Bench / Docker/Modal 沙箱 GRPO 多轮训练。
+    - `LegoAgentLoopManager`（对接 `agent_loop_manager_class` 与 `TransferQueue` `tq_schema`，统一覆盖简单单轨、复杂多轮、多任务分域路由、组级调度、Partial-Group Fallback 与 Harness 生命周期）；
+    - `VerlPolicyClient`（封装 `LLMServerClient` + 精确提取 `global_steps`）、`VerlContinuousTokenBuilder`（封装 `verl` `ContinuousTokenBuilder`）与 `VerlTrajectoryConverter`（直出 `tq_schema` 变长 `TensorDict`）；
+  - `lego_rl.sandbox`（`SandboxProvider` SPI + `LocalSubprocessSandboxProvider` + `HarborSandboxProvider` + `HarborTaskAdapter` 防作弊 Post-Rollout Test Injection）；
+  - `lego_rl.bridge.eval_runner`（离线批量 Eval 与分域指标汇总）与 `lego_rl.bridge.harness_proxy`（本地 Token-Tracking Proxy，借鉴 `uni-agent` 精华，使 `LegoAgentLoopManager` 可直接驱动外部黑盒 Harness）。
 - **验收标准**：
   - `LegoAgentLoopManager` 零侵入挂载新版 `verl` V1 管线，TITO 100% 对齐无 retokenization mismatch；
   - `rollout_logprobs` 与 `verl` 侧 `rollout_is` 指标正常输出且 KL 散度符合预期；
