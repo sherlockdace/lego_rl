@@ -147,8 +147,9 @@ src/lego_rl/
 ├── bridge/               # [编排桥接层] 独立于具体 trainer，依赖 env + provenance
 │   ├── episode.py        # EpisodeRunner（单条轨迹异步多轮执行、超时重试、Provenance 防泄漏）
 │   ├── coordinator.py    # GroupRolloutCoordinator（组级协程并发调度、早停、故障与陈旧度治理）
-│   ├── policy_client.py  # AbstractPolicyClient（TITO 采样抽象）
-│   ├── packer.py         # TrajectoryPacker（mask 构造、截断、多子轨迹拆分）
+│   ├── policy_client.py  # AbstractPolicyClient（TITO 采样抽象）与 ToolParser 解耦协议
+│   ├── token_builder.py  # ConversationTokenBuilder（只追加新观察 delta token，绝不重分词历史生成）
+│   ├── packer.py         # TrajectoryPacker（mask 对齐、TurnSpan、多子轨迹拆分）
 │   └── harness_proxy.py  # 可选：黑盒外部 Agent Harness 的本地 Token-Tracking Proxy
 └── adapters/             # [框架适配层] 唯一允许 import verl / torch / ray 的目录
     └── verl/
@@ -186,15 +187,16 @@ src/lego_rl/
 | `COMPLETED` | 正常完成（模型主动结束或达成目标） | 正常参与训练 |
 | `TRUNCATED_LENGTH` | 超过 `max_response_tokens` | 按算法配置决定：参与训练（带截断惩罚）或 `loss_mask=0` |
 | `TRUNCATED_TURNS` | 超过 `max_turns` | 正常打分并参与训练 |
+| `TRUNCATED_TIMEOUT` | 达到 `episode_timeout_s` 软截止时间或沙箱内命令执行超时（`StepStatus.TIMEOUT`） | **属于模型/任务耗时问题（非基础设施故障）**：正常执行 `verify()` 打分，按算法配置决定参与训练或单独掩码，**严禁当作 `INFRA_ERROR` 重试丢弃** |
 | `ENV_TASK_ERROR` | 模型发出非法命令/语法错误导致环境报错 | **属于模型能力问题**，正常返回观察或低分参与训练 |
-| `INFRA_ERROR` | 沙箱创建失败、网络断连、Verifier 服务 5xx、宿主机 OOM | **严禁当作 0 分训练！** 先按策略自动重试（如最多 2 次）；若仍失败则标记 `is_valid=False`，在组打包时剔除或整体丢弃该样本并上报监控告警 |
+| `INFRA_ERROR` | 沙箱创建失败、网络断连、控制面 RPC 挂死、Verifier 服务 5xx、宿主机 OOM | **严禁当作 0 分训练！** 先按策略自动重试（如最多 2 次）；若仍失败则标记 `is_valid=False`，在组打包时剔除或整体丢弃该样本并上报监控告警 |
 
 ### 5.2 组级拖尾治理（Group Straggler Control）
 
 GRPO 类算法要求同一题目采样 $G$ 条轨迹（如 $G=8$ 或 $16$）。在长尾环境下（例如 7 条轨迹 30 秒完成，第 8 条在沙箱里编译 C++ 卡了 10 分钟），整组都会被拖死。协调器提供三种可配置策略：
-1. **单步超时 + 单轨迹硬超时**（`step_timeout_s`、`episode_timeout_s`）：防止单个卡死命令阻塞沙箱。
-2. **Oversampling + Early Group Cutoff（超采早停）**：例如目标组大小 $G=8$，可发起 $G_{\text{launch}}=10$ 个并发轨迹，最先合法完成的 8 条立即成组提交，其余 2 条立即 cancel 并释放沙箱（需记录截断偏差指标，或配合无偏配置使用）。
-3. **Partial-Group Fallback**：当某组因 `INFRA_ERROR` 损失少量轨迹但仍满足 `valid_count >= min_group_size`（如 $G=8$ 至少成活 6 条）时，允许以有效子集计算组内 baseline，避免浪费其余 6 条已完成轨迹的昂贵 GPU 算力。
+1. **单步超时 + 单轨迹软截止时间 + 兜底看门狗**（`step_timeout_s`、`episode_timeout_s`）：区分“模型命令执行超时（`StepStatus.TIMEOUT` -> `TRUNCATED_TIMEOUT`，仍执行 `verify()`）”与“控制面挂死（`INFRA_ERROR`）”。
+2. **Partial-Group Fallback（推荐默认）**：当某组因 `INFRA_ERROR` 损失少量轨迹但仍满足 `valid_count >= min_group_size`（如 $G=8$ 至少成活 6 条）时，允许以有效子集计算组内 baseline，避免浪费其余 6 条已完成轨迹的昂贵 GPU 算力，且不引入完成速度偏差。
+3. **Oversampling + Early Group Cutoff（可选，默认关闭）**：例如目标组大小 $G=8$，可发起 $G_{\text{launch}}=10$ 个并发轨迹，最先合法完成的 8 条立即成组提交，其余 2 条立即 cancel 并释放沙箱。**注意**：在长短推理耗时差异大的任务中，按完成速度早停会系统性淘汰认真多步思考的慢轨迹（Length/Selection Bias），因此仅建议在耗时同质场景谨慎开启并持续监控 `straggler_cancelled_count`。
 
 ### 5.3 同步与半异步（Staleness-Bounded Async）演进
 

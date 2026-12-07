@@ -8,6 +8,7 @@ in :mod:`lego_rl.bridge.coordinator`.
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -16,7 +17,12 @@ from typing import Any
 from lego_rl.bridge.policy_client import (
     AbstractPolicyClient,
     SamplingRequest,
+    ToolParser,
+)
+from lego_rl.bridge.token_builder import (
+    ConversationTokenBuilder,
     TokenizerProtocol,
+    ensure_token_builder,
 )
 from lego_rl.env.protocol import (
     Environment,
@@ -48,10 +54,12 @@ class EpisodeRunConfig:
     """Execution parameters for a single multi-turn episode."""
 
     max_turns: int = 16
+    reset_timeout_s: float = 60.0
     step_timeout_s: float = 30.0
     verify_timeout_s: float = 120.0
     episode_timeout_s: float = 300.0
     infra_error_retries: int = 2
+    infra_retry_backoff_s: float = 0.0
     record_rollout_logprobs: bool = True
     record_sampling_logprobs: bool = True
     record_stability_info: bool = False
@@ -64,15 +72,19 @@ class EpisodeRunner:
     def __init__(
         self,
         policy_client: AbstractPolicyClient,
-        tokenizer: TokenizerProtocol,
+        tokenizer: ConversationTokenBuilder | TokenizerProtocol,
         *,
         provenance_store: ProvenanceStore | None = None,
         context_compactor: ContextCompactor | None = None,
+        tool_parser: ToolParser | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._policy_client = policy_client
-        self._tokenizer = tokenizer
+        self._token_builder = ensure_token_builder(tokenizer)
         self._provenance_store = provenance_store
         self._context_compactor = context_compactor
+        self._tool_parser = tool_parser
+        self._clock = clock
 
     async def cleanup_provenance(self, trajectory: Trajectory) -> None:
         """Delete all sidecar provenance records referenced by ``trajectory``."""
@@ -98,7 +110,16 @@ class EpisodeRunner:
         last_result: tuple[Trajectory, TrajectorySummary, RewardResult | None] | None = None
         max_attempts = 1 + config.infra_error_retries
 
+        hard_watchdog_s = (
+            config.reset_timeout_s
+            + config.episode_timeout_s
+            + config.verify_timeout_s
+            + config.step_timeout_s
+        )
+
         for attempt in range(max_attempts):
+            if attempt > 0 and config.infra_retry_backoff_s > 0:
+                await asyncio.sleep(config.infra_retry_backoff_s * (2 ** (attempt - 1)))
             env = initial_env if attempt == 0 else await retry_env_supplier()
             try:
                 traj, summary, reward_res = await asyncio.wait_for(
@@ -111,7 +132,7 @@ class EpisodeRunner:
                         role=role,
                         trainable=trainable,
                     ),
-                    timeout=config.episode_timeout_s,
+                    timeout=hard_watchdog_s,
                 )
             except TimeoutError:
                 traj, summary, reward_res = self._make_infra_result(
@@ -120,7 +141,7 @@ class EpisodeRunner:
                     task_id=task.task_id,
                     role=role,
                     trainable=trainable,
-                    detail=f"Episode timed out after {config.episode_timeout_s}s",
+                    detail=f"Episode watchdog timed out after {hard_watchdog_s:.1f}s",
                 )
             except asyncio.CancelledError:
                 raise
@@ -184,19 +205,25 @@ class EpisodeRunner:
         try:
             init_obs, tools = await asyncio.wait_for(
                 env.reset(task, seed=seed),
-                timeout=config.step_timeout_s,
+                timeout=config.reset_timeout_s,
             )
         except Exception as exc:
             return _infra(f"Environment reset failed: {exc}")
 
         messages.extend(init_obs.messages)
-        prompt_token_ids = self._tokenizer.encode_messages(messages, tools=tools)
+        prompt_token_ids = self._token_builder.encode_messages(messages, tools=tools)
 
+        deadline = self._clock() + config.episode_timeout_s
         status = TrajectoryStatus.TRUNCATED_TURNS
         saw_task_error = False
+        saw_step_timeout = False
 
         try:
             for turn_index in range(config.max_turns):
+                if turn_index > 0 and self._clock() >= deadline:
+                    status = TrajectoryStatus.TRUNCATED_TIMEOUT
+                    break
+
                 if self._context_compactor is not None:
                     prompt_token_ids, messages = self._context_compactor(prompt_token_ids, messages)
 
@@ -212,9 +239,18 @@ class EpisodeRunner:
                 if sample_out.record.provenance_ref is not None:
                     allocated_sequence_ids.append(sample_out.record.provenance_ref.sequence_id)
                 final_text = sample_out.text
-                messages.append({"role": "assistant", "content": sample_out.text})
 
-                action = self._policy_client.to_action(sample_out)
+                action = self._policy_client.to_action(sample_out, tool_parser=self._tool_parser)
+                assistant_msg: dict[str, Any] = {"role": "assistant", "content": sample_out.text}
+                if action.tool_calls:
+                    assistant_msg["tool_calls"] = [tc.model_dump() for tc in action.tool_calls]
+                messages.append(assistant_msg)
+
+                if sample_out.stop_reason == "length":
+                    turns.append(TurnEvent(sampling=sample_out.record, done=True))
+                    status = TrajectoryStatus.TRUNCATED_LENGTH
+                    break
+
                 try:
                     step_res = await asyncio.wait_for(
                         env.step(action),
@@ -222,7 +258,7 @@ class EpisodeRunner:
                     )
                 except TimeoutError:
                     turns.append(TurnEvent(sampling=sample_out.record, done=True))
-                    return _infra(f"Step {turn_index} timed out after {config.step_timeout_s}s")
+                    return _infra(f"Step {turn_index} RPC timed out after {config.step_timeout_s}s")
                 except Exception as exc:
                     turns.append(TurnEvent(sampling=sample_out.record, done=True))
                     return _infra(f"Step {turn_index} raised error: {exc}")
@@ -235,35 +271,45 @@ class EpisodeRunner:
 
                 if step_res.status == StepStatus.TASK_ERROR:
                     saw_task_error = True
+                elif step_res.status == StepStatus.TIMEOUT:
+                    saw_step_timeout = True
 
                 obs_messages = step_res.observation.messages
-                obs_token_ids = self._tokenizer.encode_observation(obs_messages)
                 messages.extend(obs_messages)
+                token_update = self._token_builder.append_turn(
+                    sample_out.record.prompt_token_ids,
+                    sample_out.record.gen_token_ids,
+                    obs_messages,
+                    stop_reason=sample_out.stop_reason,
+                    history_messages=messages,
+                )
                 step_rewards.append(step_res.step_reward)
 
                 turns.append(
                     TurnEvent(
                         sampling=sample_out.record,
-                        obs_token_ids=obs_token_ids,
+                        obs_token_ids=token_update.obs_token_ids,
                         step_reward=step_res.step_reward,
                         done=step_res.done,
                         step_metrics=dict(step_res.metrics),
                     )
                 )
 
-                prompt_token_ids = (
-                    sample_out.record.prompt_token_ids
-                    + sample_out.record.gen_token_ids
-                    + obs_token_ids
-                )
+                prompt_token_ids = token_update.next_prompt_ids
 
                 if step_res.done:
                     if sample_out.stop_reason == "length":
                         status = TrajectoryStatus.TRUNCATED_LENGTH
+                    elif saw_step_timeout:
+                        status = TrajectoryStatus.TRUNCATED_TIMEOUT
                     elif saw_task_error:
                         status = TrajectoryStatus.ENV_TASK_ERROR
                     else:
                         status = TrajectoryStatus.COMPLETED
+                    break
+
+                if self._clock() >= deadline:
+                    status = TrajectoryStatus.TRUNCATED_TIMEOUT
                     break
 
             summary = TrajectorySummary(

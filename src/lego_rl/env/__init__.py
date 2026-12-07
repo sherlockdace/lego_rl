@@ -17,7 +17,7 @@ from lego_rl.env.protocol import (
     VerifyStatus,
 )
 from lego_rl.env.registry import EnvRegistry, default_env_registry
-from lego_rl.env.server import RemoteEnvClient, RemoteEnvServer
+from lego_rl.env.server import RemoteEnvClient, RemoteEnvGroupBuilder, RemoteEnvServer
 from lego_rl.env.verifier import (
     CallableVerifier,
     CompositeVerifier,
@@ -37,6 +37,7 @@ __all__ = [
     "Environment",
     "Observation",
     "RemoteEnvClient",
+    "RemoteEnvGroupBuilder",
     "RemoteEnvServer",
     "RewardResult",
     "StepResult",

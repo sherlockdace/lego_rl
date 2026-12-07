@@ -66,10 +66,16 @@ class Action(BaseModel):
 
 
 class StepStatus(str, Enum):
-    """Outcome classification of a single environment step."""
+    """Outcome classification of a single environment step.
+
+    ``TIMEOUT`` represents an in-sandbox command/tool execution timeout caused
+    by the model's action (e.g. an infinite loop), which is a model/task
+    outcome rather than an infrastructure failure (``INFRA_ERROR``).
+    """
 
     OK = "ok"
     TASK_ERROR = "task_error"
+    TIMEOUT = "timeout"
     INFRA_ERROR = "infra_error"
 
 

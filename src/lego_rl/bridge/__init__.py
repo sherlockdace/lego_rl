@@ -14,6 +14,7 @@ from lego_rl.bridge.packer import (
     PackedSubTrajectory,
     ProvenanceSpan,
     TrajectoryPacker,
+    TurnSpan,
 )
 from lego_rl.bridge.policy_client import (
     AbstractPolicyClient,
@@ -21,13 +22,21 @@ from lego_rl.bridge.policy_client import (
     MockTurnScript,
     SamplingOutput,
     SamplingRequest,
+    ToolParser,
+)
+from lego_rl.bridge.token_builder import (
+    ConversationTokenBuilder,
+    SimpleUTF8TokenBuilder,
     SimpleUTF8Tokenizer,
     TokenizerProtocol,
+    TurnTokenUpdate,
+    ensure_token_builder,
 )
 
 __all__ = [
     "AbstractPolicyClient",
     "ContextCompactor",
+    "ConversationTokenBuilder",
     "EpisodeRunConfig",
     "EpisodeRunner",
     "GroupRolloutCoordinator",
@@ -39,7 +48,12 @@ __all__ = [
     "RolloutConfig",
     "SamplingOutput",
     "SamplingRequest",
+    "SimpleUTF8TokenBuilder",
     "SimpleUTF8Tokenizer",
     "TokenizerProtocol",
+    "ToolParser",
     "TrajectoryPacker",
+    "TurnSpan",
+    "TurnTokenUpdate",
+    "ensure_token_builder",
 ]

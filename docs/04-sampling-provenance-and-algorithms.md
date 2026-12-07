@@ -86,8 +86,9 @@ class TurnSamplingRecord(BaseModel):
 
 #### 第二层：重型张量侧车 — `ProvenanceStore`（基于 `sequence_id` 引用）
 借鉴 Tinker 的 `record_stability_info=True` 机制（session-scoped + TTL 过期），但在自建 `verl` 集群中实现为插拔式 **`ProvenanceStore`**：
-- **默认生产实现：`RayObjectStoreProvenanceStore` / `TransferQueueProvenanceStore`**
-  - 将重型张量（如 `stability_info`、top-k logits/logprobs `[L, K]`、定制 `routed_experts`）直接 `ray.put()` 写入本机/分布式 Plasma 共享内存对象存储，或直接推入 `verl` 的 `TransferQueue` 数据面。
+- **默认生产实现：`TransferQueue` 专属列（首选）或带显式 Owner 的分片 Sidecar Store**
+  - 在 `verl` V1 路径下，优先将重张量直接写入 `TransferQueue` 零拷贝数据面专属字段、由 Trainer 按需拉取，避免绕开 Ray `ObjectRef` 的 Ownership/GC 模型导致 `ObjectLostError`；
+  - 若确需跨 step 独立侧车存储，由常驻分片 Ray Actor 或外部 KV Store 显式持有对象生命周期；`ProvenanceRef.expires_at_ts` 统一采用 **UTC Unix 时间戳（`time.time()`）**，确保跨节点可比。
   - 控制面只传递一个几十字节的引用对象：
     ```python
     class ProvenanceRef(BaseModel):
@@ -154,10 +155,10 @@ class TurnSamplingRecord(BaseModel):
 在长程 Coding/Terminal Agent 中，对话很容易触及 32k/64k 上下文上限，触发上下文压缩（Summarization / 丢弃早期工具输出）。
 - **常见错误**：强行把压缩前后的 token 拼在同一条 `response_ids` 里——这会导致压缩后的 token 在训练前向传播时看到的 prefix 与采样时的 prefix 完全不同，**重要性采样数学前提彻底崩塌**！
 - **`lego-rl` 强制规则**：
-  1. `TrajectoryBuilder` 在每轮采样前校验 `new_prompt_ids` 是否严格以 `prev_prompt_ids + prev_gen_ids` 为前缀（Prefix Continuity Check）。
-  2. 一旦检测到 prefix 断裂（发生了 Context Compaction 或历史改写），**立即切分为一条新的 `SubTrajectory`**！
-  3. 同一 episode 产生的多条 `SubTrajectory` 共享同一个 `episode_id` 和最终 `reward`（或按 discount/credit assignment 分配），按 `tq_schema.trajectory_key(uid, session_id, i)` 批量写入 `TransferQueue`（`verl` V1 原生支持单 session 下挂载多条子轨迹）。
-  4. 当触发长度截断时，`TrajectoryPacker` 对 `response_ids`、`response_mask`、`response_logprobs`、`routed_experts` 及所有 `align="response"` 的扩展张量执行**原子同步切片**，并在出口执行强制长度断言，彻底根治 shape mismatch bug。
+  1. `ConversationTokenBuilder.append_turn()` 始终保留历史精确 `token_ids`（绝不对过去模型输出做二次重分词），仅对新到达的环境观察做增量 delta 编码；如果模型自身模板（如剥离旧 `<think>`）或 `ContextCompactor` 改写了历史前缀，则返回更新后的 `next_prompt_ids`。
+  2. `TrajectoryPacker` 在打包前校验 `new_prompt_ids` 是否严格等于 `prev_prompt_ids + prev_gen_ids + prev_obs_ids`（Prefix Continuity Check）；一旦检测到 prefix 断裂，**立即切分为一条新的 `SubTrajectory`**！
+  3. 同一 episode 产生的多条 `SubTrajectory` 共享同一个 `episode_id`，按 `tq_schema.trajectory_key(uid, session_id, i)` 批量写入 `TransferQueue`（`verl` V1 原生支持单 session 下挂载多条子轨迹）。**关键防偏差约束**：在 GRPO/RLOO 组内归一化时，Advantage **必须先按 `episode_id` 去重在 Episode 级计算一次**，再广播到同一 episode 下的各 `SubTrajectory`，防止被拆分为多段的轨迹在组内 baseline 中被重复加权。
+  4. `PackedSubTrajectory` 保留每轮的 `TurnSpan(turn_index, start_idx, end_idx, step_reward)` 与 `parent_episode_id` / `branch_turn_index`，当触发长度截断时对所有 `align="response"` 张量、`provenance_spans` 与 `turn_spans` 执行**原子同步切片**并强制断言长度一致。
 
 ### 4.2 场景 B：额外采样（Extra Sampling / Baseline Probes / Tree Branching）
 某些算法除了正常参与梯度更新的主轨迹外，还需要在同一状态或同一题目下做**额外采样**（例如：为了估计更低方差的 baseline 额外采 $K$ 条短轨迹、在关键工具步骤分叉进行 MCTS/Tree-GRPO 搜索、或者为校准采样分布做辅助探测）：
@@ -182,4 +183,6 @@ class TrajectoryMeta(BaseModel):
 - **传导方式**：
   1. 额外的 `BASELINE_PROBE` 轨迹与 `PRIMARY` 轨迹在同一个 `TrajectoryGroup` 中完成 reward 收集与组级统计（如计算更精准的 baseline $b$ 或方差 $\sigma$）；
   2. 在进入 `verl` Trainer 前，可选择：**模式 A**（在 Bridge/Advantage 预处理阶段算完 baseline 后直接过滤掉 `trainable=False` 的轨迹，节省训练前向/反向 GPU 算力）；或 **模式 B**（保留入 batch 供 Trainer 内部自定义 `AdvantageEstimator` 消费，但将其 `response_mask` 整体置 0 以免污染梯度）。
-  3. 若需要从某一步分叉采样（Tree Search / Step-level GRPO），底层仅需依赖 `SandboxProvider.snapshot()`（可选能力），对上层完全透明。
+  3. **Tree-Structured Rollout（树状分叉采样）与 `verl` 训练边界说明**：
+     - **Rollout 与 Token 层面**：每个根节点到叶节点的路径天然是一条合法的 TITO token 序列（共享完全一致的 `prefix_token_ids`），推理侧借助 vLLM/SGLang Prefix Caching（RadixAttention）可自动零成本复用共享前缀 KV Cache；环境状态分叉依赖可选的 `SandboxProvider.snapshot()`，血缘通过 `parent_episode_id` / `branch_turn_index` 与 `TurnSpan` 记录。
+     - **`verl` 训练支持边界**：上游 `verl` V1（`TransferQueue` + varlen FlashAttention sequence packing）原生支持**展平后的根-叶轨迹（Flattened Leaf Trajectories）**，因此可以在 Bridge / Advantage 层按树节点计算 Tree-GRPO / step-level advantage，并对共享前缀 token 做**去重掩码或按叶数 $1/k$ 降权**（防止共享前缀在策略梯度中被重复放大）后直接交给 `verl` 训练；但上游 `verl` 目前**不原生支持单次前向的 2D Tree-Attention Mask 压缩计算**（展平后各叶子会分别前向计算共享前缀）。

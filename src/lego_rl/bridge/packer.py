@@ -40,6 +40,24 @@ class ProvenanceSpan(BaseModel):
     end_idx: int
 
 
+class TurnSpan(BaseModel):
+    """Maps a single model turn to its ``[start_idx, end_idx)`` response span and step reward.
+
+    Enables per-turn PRM reward placement and tree-structured credit assignment.
+    """
+
+    turn_index: int
+    start_idx: int
+    end_idx: int
+    step_reward: float = 0.0
+
+
+def _clip_span_bounds(start_idx: int, end_idx: int, limit: int) -> tuple[int, int] | None:
+    if start_idx >= limit:
+        return None
+    return start_idx, min(end_idx, limit)
+
+
 class PackedSubTrajectory(BaseModel):
     """Strictly aligned, variable-length packed trajectory ready for ``verl`` V1."""
 
@@ -50,6 +68,8 @@ class PackedSubTrajectory(BaseModel):
     task_id: str
     sub_trajectory_index: int = 0
     role: TrajectoryRole = TrajectoryRole.PRIMARY
+    parent_episode_id: str | None = None
+    branch_turn_index: int | None = None
     trainable: bool = True
     status: TrajectoryStatus = TrajectoryStatus.COMPLETED
 
@@ -59,6 +79,7 @@ class PackedSubTrajectory(BaseModel):
     rollout_logprobs: np.ndarray | None = None
     extra_tensors: dict[str, np.ndarray] = Field(default_factory=dict)
     provenance_spans: list[ProvenanceSpan] = Field(default_factory=list)
+    turn_spans: list[TurnSpan] = Field(default_factory=list)
 
     reward: float | None = None
     reward_components: dict[str, float] = Field(default_factory=dict)
@@ -180,12 +201,21 @@ class TrajectoryPacker:
                 extra_buffers[spec.name] = []
 
         provenance_spans: list[ProvenanceSpan] = []
+        turn_spans: list[TurnSpan] = []
 
         for turn in segment:
             gen_ids = turn.sampling.gen_token_ids
             obs_ids = turn.obs_token_ids
             start_idx = len(response_ids_list)
             end_idx = start_idx + len(gen_ids)
+            turn_spans.append(
+                TurnSpan(
+                    turn_index=turn.sampling.turn_index,
+                    start_idx=start_idx,
+                    end_idx=end_idx,
+                    step_reward=turn.step_reward,
+                )
+            )
 
             response_ids_list.extend(gen_ids)
             response_mask_list.extend([1] * len(gen_ids))
@@ -235,18 +265,29 @@ class TrajectoryPacker:
             if rollout_logprobs is not None:
                 rollout_logprobs = rollout_logprobs[:limit]
             extra_tensors = {name: arr[:limit] for name, arr in extra_tensors.items()}
-            clipped_spans: list[ProvenanceSpan] = []
+            clipped_prov: list[ProvenanceSpan] = []
             for span in provenance_spans:
-                if span.start_idx >= limit:
-                    continue
-                clipped_spans.append(
-                    ProvenanceSpan(
-                        ref=span.ref,
-                        start_idx=span.start_idx,
-                        end_idx=min(span.end_idx, limit),
+                bounds = _clip_span_bounds(span.start_idx, span.end_idx, limit)
+                if bounds is not None:
+                    clipped_prov.append(
+                        ProvenanceSpan(ref=span.ref, start_idx=bounds[0], end_idx=bounds[1])
                     )
-                )
-            provenance_spans = clipped_spans
+            provenance_spans = clipped_prov
+
+            clipped_turns: list[TurnSpan] = []
+            for tspan in turn_spans:
+                bounds = _clip_span_bounds(tspan.start_idx, tspan.end_idx, limit)
+                if bounds is not None:
+                    clipped_turns.append(
+                        TurnSpan(
+                            turn_index=tspan.turn_index,
+                            start_idx=bounds[0],
+                            end_idx=bounds[1],
+                            step_reward=tspan.step_reward,
+                        )
+                    )
+            turn_spans = clipped_turns
+
             if status == TrajectoryStatus.COMPLETED:
                 status = TrajectoryStatus.TRUNCATED_LENGTH
 
@@ -286,6 +327,8 @@ class TrajectoryPacker:
             task_id=trajectory.meta.task_id,
             sub_trajectory_index=sub_index,
             role=trajectory.meta.role,
+            parent_episode_id=trajectory.meta.parent_episode_id,
+            branch_turn_index=trajectory.meta.branch_turn_index,
             trainable=trajectory.meta.trainable,
             status=status,
             prompt_ids=prompt_ids,
@@ -294,6 +337,7 @@ class TrajectoryPacker:
             rollout_logprobs=rollout_logprobs,
             extra_tensors=extra_tensors,
             provenance_spans=provenance_spans,
+            turn_spans=turn_spans,
             reward=trajectory.reward,
             reward_components=dict(trajectory.reward_components),
             min_policy_version=min_ver,

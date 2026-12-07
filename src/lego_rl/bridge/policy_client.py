@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -11,48 +10,21 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
-from lego_rl.env.protocol import Action, ToolCall, ToolSchema
+from lego_rl.bridge.token_builder import (
+    ConversationTokenBuilder,
+    SimpleUTF8TokenBuilder,
+    SimpleUTF8Tokenizer,
+    TokenizerProtocol,
+)
+from lego_rl.env.protocol import Action, ToolCall
 from lego_rl.provenance.records import TurnSamplingRecord
 from lego_rl.provenance.store import ProvenanceStore
 
 
-class TokenizerProtocol(Protocol):
-    """Minimal tokenizer contract used by the bridge layer."""
+class ToolParser(Protocol):
+    """Decoupled model-family parser extracting ``ToolCall`` items from raw text."""
 
-    def encode_messages(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[ToolSchema] | None = None,
-    ) -> list[int]: ...
-
-    def encode_observation(self, messages: list[dict[str, Any]]) -> list[int]: ...
-
-    def decode(self, token_ids: list[int]) -> str: ...
-
-
-class SimpleUTF8Tokenizer:
-    """Lossless, pure-CPU byte-level tokenizer for local tests and dry runs."""
-
-    def encode_text(self, text: str) -> list[int]:
-        return list(text.encode("utf-8"))
-
-    def encode_messages(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[ToolSchema] | None = None,
-    ) -> list[int]:
-        payload: dict[str, Any] = {"messages": messages}
-        if tools:
-            payload["tools"] = [t.model_dump() for t in tools]
-        return self.encode_text(json.dumps(payload, sort_keys=True, ensure_ascii=False))
-
-    def encode_observation(self, messages: list[dict[str, Any]]) -> list[int]:
-        if not messages:
-            return []
-        return self.encode_text("\n<obs>" + json.dumps(messages, sort_keys=True, ensure_ascii=False) + "</obs>")
-
-    def decode(self, token_ids: list[int]) -> str:
-        return bytes(tok % 256 for tok in token_ids).decode("utf-8", errors="replace")
+    def parse(self, raw_text: str) -> list[ToolCall]: ...
 
 
 class SamplingRequest(BaseModel):
@@ -87,11 +59,21 @@ class AbstractPolicyClient(ABC):
     ) -> SamplingOutput:
         """Generate one turn from ``prompt_token_ids`` and record provenance."""
 
-    def to_action(self, output: SamplingOutput) -> Action:
+    def to_action(
+        self,
+        output: SamplingOutput,
+        *,
+        tool_parser: ToolParser | None = None,
+    ) -> Action:
         """Convert a ``SamplingOutput`` to a pure semantic ``Action`` for ``Environment``."""
+        tool_calls = (
+            list(output.tool_calls)
+            if output.tool_calls
+            else (tool_parser.parse(output.text) if tool_parser is not None else [])
+        )
         return Action(
             raw_text=output.text,
-            tool_calls=list(output.tool_calls),
+            tool_calls=tool_calls,
             stop_reason=output.stop_reason,
         )
 

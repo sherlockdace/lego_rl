@@ -106,3 +106,12 @@ def test_plugin_tensor_registry_defaults_and_extension() -> None:
     assert reg.get("token_entropy") is not None
     with pytest.raises(ValueError):
         reg.register(FieldSpec(name="token_entropy"))
+
+
+async def test_memory_provenance_store_default_clock_uses_utc_wall_clock() -> None:
+    import time
+
+    before = time.time()
+    store = MemoryProvenanceStore(default_ttl_s=120.0)
+    ref = await store.put("seq-wall", {"k": 1}, schema_name="v1", policy_version=1)
+    assert ref.expires_at_ts >= before + 115.0

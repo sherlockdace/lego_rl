@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from typing import Any
+from collections.abc import Iterable
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
 from lego_rl.bridge.episode import ContextCompactor, EpisodeRunConfig, EpisodeRunner
-from lego_rl.bridge.policy_client import AbstractPolicyClient, TokenizerProtocol
+from lego_rl.bridge.policy_client import AbstractPolicyClient, ToolParser
+from lego_rl.bridge.token_builder import ConversationTokenBuilder, TokenizerProtocol
 from lego_rl.env.protocol import EnvGroupBuilder, Environment, RewardResult, TaskSpec, TrajectorySummary
 from lego_rl.env.verifier import aggregate_metrics
 from lego_rl.provenance.records import (
@@ -37,10 +39,12 @@ class RolloutConfig(BaseModel):
     min_group_size: int | None = None
     baseline_probe_count: int = Field(default=0, ge=0)
     max_turns: int = 16
+    reset_timeout_s: float = Field(default=60.0, gt=0)
     step_timeout_s: float = Field(default=30.0, gt=0)
     verify_timeout_s: float = Field(default=120.0, gt=0)
     episode_timeout_s: float = Field(default=300.0, gt=0)
     infra_error_retries: int = Field(default=2, ge=0)
+    infra_retry_backoff_s: float = Field(default=0.0, ge=0)
     max_staleness: int | None = Field(default=None, ge=0)
     record_rollout_logprobs: bool = True
     record_sampling_logprobs: bool = True
@@ -71,10 +75,12 @@ class RolloutConfig(BaseModel):
     def to_episode_config(self) -> EpisodeRunConfig:
         return EpisodeRunConfig(
             max_turns=self.max_turns,
+            reset_timeout_s=self.reset_timeout_s,
             step_timeout_s=self.step_timeout_s,
             verify_timeout_s=self.verify_timeout_s,
             episode_timeout_s=self.episode_timeout_s,
             infra_error_retries=self.infra_error_retries,
+            infra_retry_backoff_s=self.infra_retry_backoff_s,
             record_rollout_logprobs=self.record_rollout_logprobs,
             record_sampling_logprobs=self.record_sampling_logprobs,
             record_stability_info=self.record_stability_info,
@@ -99,10 +105,11 @@ class GroupRolloutCoordinator:
     def __init__(
         self,
         policy_client: AbstractPolicyClient,
-        tokenizer: TokenizerProtocol,
+        tokenizer: ConversationTokenBuilder | TokenizerProtocol,
         *,
         provenance_store: ProvenanceStore | None = None,
         context_compactor: ContextCompactor | None = None,
+        tool_parser: ToolParser | None = None,
         episode_runner: EpisodeRunner | None = None,
     ) -> None:
         self._runner = episode_runner or EpisodeRunner(
@@ -110,6 +117,7 @@ class GroupRolloutCoordinator:
             tokenizer=tokenizer,
             provenance_store=provenance_store,
             context_compactor=context_compactor,
+            tool_parser=tool_parser,
         )
 
     async def run_group(
@@ -175,18 +183,23 @@ class GroupRolloutCoordinator:
             current_step=current_step,
         )
 
+        is_valid_group = len(completed_primary) >= config.effective_min_group_size
         completed_probes: list[_EpisodeOutcome] = []
         if probe_tasks:
-            for outcome in await asyncio.gather(*probe_tasks):
-                traj = outcome[0]
-                if traj.meta.status == TrajectoryStatus.INFRA_ERROR:
-                    dropped_infra += 1
-                    await self._runner.cleanup_provenance(traj)
-                elif self._is_stale(traj, config=config, current_step=current_step):
-                    dropped_stale += 1
-                    await self._runner.cleanup_provenance(traj)
-                else:
-                    completed_probes.append(outcome)
+            if not is_valid_group:
+                # Avoid wasting compute waiting on baseline probes for an already invalid group.
+                await self._cancel_tasks(probe_tasks)
+            else:
+                for outcome in await asyncio.gather(*probe_tasks):
+                    verdict = await self._classify_outcome(
+                        outcome, config=config, current_step=current_step
+                    )
+                    if verdict == "infra":
+                        dropped_infra += 1
+                    elif verdict == "stale":
+                        dropped_stale += 1
+                    else:
+                        completed_probes.append(outcome)
 
         valid_pairs = [(t, s, r) for t, s, r in completed_primary if r is not None]
         if valid_pairs:
@@ -196,19 +209,21 @@ class GroupRolloutCoordinator:
                 [s for _, s, _ in valid_pairs],
             )
             for (traj, _, _), adj in zip(valid_pairs, adjusted, strict=True):
-                traj.reward = adj.reward
+                # Preserve accumulated step_rewards alongside terminal/group-adjusted reward.
+                traj.reward = adj.reward + traj.total_step_reward
                 traj.reward_components = dict(adj.components)
                 traj.success = adj.success
                 traj.diagnostics = dict(adj.diagnostics)
 
         group_metrics = aggregate_metrics([r for _, _, r in completed_primary if r is not None])
+        if cancelled > 0:
+            group_metrics["straggler_cancelled_count"] = float(cancelled)
         probe_rewards = [t.reward for t, _, _ in completed_probes if t.reward is not None]
         baseline_reward_mean = sum(probe_rewards) / len(probe_rewards) if probe_rewards else None
         if baseline_reward_mean is not None:
             group_metrics["baseline_probe/reward_mean"] = baseline_reward_mean
 
         all_trajectories = [t for t, _, _ in completed_primary] + [t for t, _, _ in completed_probes]
-        is_valid_group = len(completed_primary) >= config.effective_min_group_size
 
         if not is_valid_group:
             for traj in all_trajectories:
@@ -248,27 +263,52 @@ class GroupRolloutCoordinator:
             done_set, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
             for finished in done_set:
                 outcome = finished.result()
-                traj = outcome[0]
-                if traj.meta.status == TrajectoryStatus.INFRA_ERROR:
+                verdict = await self._classify_outcome(
+                    outcome, config=config, current_step=current_step
+                )
+                if verdict == "infra":
                     dropped_infra += 1
-                    await self._runner.cleanup_provenance(traj)
-                elif self._is_stale(traj, config=config, current_step=current_step):
+                elif verdict == "stale":
                     dropped_stale += 1
-                    await self._runner.cleanup_provenance(traj)
                 else:
                     completed.append(outcome)
 
             if len(completed) >= config.group_size and pending:
-                for straggler in pending:
-                    straggler.cancel()
-                    cancelled += 1
-                for res in await asyncio.gather(*pending, return_exceptions=True):
-                    if isinstance(res, tuple):
-                        await self._runner.cleanup_provenance(res[0])
+                cancelled += await self._cancel_tasks(pending)
                 pending.clear()
                 break
 
         return completed[: config.group_size], dropped_infra, dropped_stale, cancelled
+
+    async def _classify_outcome(
+        self,
+        outcome: _EpisodeOutcome,
+        *,
+        config: RolloutConfig,
+        current_step: int | None,
+    ) -> Literal["ok", "infra", "stale"]:
+        """Classify an episode outcome and immediately release provenance if dropped."""
+        traj = outcome[0]
+        if traj.meta.status == TrajectoryStatus.INFRA_ERROR:
+            await self._runner.cleanup_provenance(traj)
+            return "infra"
+        if self._is_stale(traj, config=config, current_step=current_step):
+            await self._runner.cleanup_provenance(traj)
+            return "stale"
+        return "ok"
+
+    async def _cancel_tasks(
+        self,
+        tasks: Iterable[asyncio.Task[_EpisodeOutcome]],
+    ) -> int:
+        """Cancel pending episode tasks and clean up any provenance they allocated."""
+        task_list = list(tasks)
+        for task in task_list:
+            task.cancel()
+        for res in await asyncio.gather(*task_list, return_exceptions=True):
+            if isinstance(res, tuple):
+                await self._runner.cleanup_provenance(res[0])
+        return len(task_list)
 
     @staticmethod
     def _is_stale(

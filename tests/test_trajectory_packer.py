@@ -195,6 +195,58 @@ def test_atomic_truncation_slices_all_tensors_and_clips_provenance_spans() -> No
         ("s0", 0, 2),
         ("s1", 4, 6),  # clipped from 8 -> 6!
     ]
+    assert [(ts.turn_index, ts.start_idx, ts.end_idx) for ts in sub.turn_spans] == [
+        (0, 0, 2),
+        (1, 4, 6),
+    ]
+
+
+def test_packer_preserves_tree_branch_lineage_and_turn_rewards() -> None:
+    packer = TrajectoryPacker()
+    t0 = TurnEvent(
+        sampling=TurnSamplingRecord(
+            sequence_id="sb0",
+            turn_index=0,
+            policy_version=2,
+            prompt_token_ids=[1, 2],
+            gen_token_ids=[10, 11],
+            rollout_logprobs=[-0.1, -0.2],
+            sampling_logprobs=[-0.1, -0.2],
+        ),
+        obs_token_ids=[99],
+        step_reward=0.4,
+    )
+    t1 = TurnEvent(
+        sampling=TurnSamplingRecord(
+            sequence_id="sb1",
+            turn_index=1,
+            policy_version=2,
+            prompt_token_ids=[1, 2, 10, 11, 99],
+            gen_token_ids=[20],
+            rollout_logprobs=[-0.3],
+            sampling_logprobs=[-0.3],
+        ),
+        step_reward=0.6,
+        done=True,
+    )
+    traj = Trajectory(
+        meta=TrajectoryMeta(
+            episode_id="child-1",
+            group_id="g1",
+            task_id="tree-task",
+            parent_episode_id="parent-0",
+            branch_turn_index=1,
+        ),
+        turns=[t0, t1],
+        reward=1.0,
+    )
+    sub = packer.pack_trajectory(traj)[0]
+    assert sub.parent_episode_id == "parent-0"
+    assert sub.branch_turn_index == 1
+    assert [(ts.turn_index, ts.start_idx, ts.end_idx, ts.step_reward) for ts in sub.turn_spans] == [
+        (0, 0, 2, 0.4),
+        (1, 3, 4, 0.6),
+    ]
 
 
 def test_packer_rejects_and_excludes_infra_error_trajectories() -> None:

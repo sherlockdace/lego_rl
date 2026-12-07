@@ -62,6 +62,7 @@ class TrajectoryStatus(str, Enum):
     COMPLETED = "completed"
     TRUNCATED_LENGTH = "truncated_length"
     TRUNCATED_TURNS = "truncated_turns"
+    TRUNCATED_TIMEOUT = "truncated_timeout"
     ENV_TASK_ERROR = "env_task_error"
     INFRA_ERROR = "infra_error"
 
@@ -124,6 +125,10 @@ class Trajectory(BaseModel):
         if not self.turns:
             return None
         return max(turn.sampling.policy_version for turn in self.turns)
+
+    @property
+    def total_step_reward(self) -> float:
+        return sum(turn.step_reward for turn in self.turns)
 
     @property
     def provenance_refs(self) -> list[ProvenanceRef]:

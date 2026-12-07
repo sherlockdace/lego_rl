@@ -56,7 +56,7 @@ class MemoryProvenanceStore(ProvenanceStore):
         self,
         *,
         default_ttl_s: float = 1800.0,
-        clock: Callable[[], float] = time.monotonic,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         if default_ttl_s <= 0:
             raise ValueError(f"default_ttl_s must be positive, got {default_ttl_s}")
