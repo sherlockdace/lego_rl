@@ -21,21 +21,21 @@ async def test_memory_provenance_store_ttl_and_step_gc() -> None:
     ref1 = await store.put(
         "seq-1",
         {"topk_ids": np.array([[1, 2], [3, 4]], dtype=np.int32)},
-        schema_name="stable_reinforce_v1",
+        schema_name="rollout_provenance_v1",
         policy_version=1,
         ttl_s=30.0,
     )
     ref2 = await store.put(
         "seq-2",
         {"topk_ids": np.array([[5, 6]], dtype=np.int32)},
-        schema_name="stable_reinforce_v1",
+        schema_name="rollout_provenance_v1",
         policy_version=5,
         ttl_s=120.0,
     )
     ref3 = await store.put(
         "seq-3",
         {"topk_ids": np.array([[7, 8]], dtype=np.int32)},
-        schema_name="stable_reinforce_v1",
+        schema_name="rollout_provenance_v1",
         policy_version=10,
         ttl_s=120.0,
     )

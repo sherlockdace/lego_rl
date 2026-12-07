@@ -10,13 +10,15 @@ This document defines the architectural invariants, package boundaries, and engi
 
 - **In Scope**:
   - Framework-agnostic `Environment`, `EnvGroupBuilder`, `Verifier`, and `Remote Env Server` protocol (`lego_rl.env`).
-  - Unified `SandboxProvider` SPI with pluggable backends: Harbor (Stage 1), lightweight code execution pools (Tier 1), and K8s WarmPool Brokers (large scale) (`lego_rl.sandbox`).
-  - Sampling provenance storage and propagation for algorithms such as `StableReinforce`, Rollout IS/RS, MoE Router Replay, and extra/probe sampling (`lego_rl.provenance`).
-  - Rollout orchestration, Token-In-Token-Out (TITO) trajectory packing, group straggler control, and fault isolation (`lego_rl.bridge`).
-  - Thin, zero-fork adapter for the latest `verl` V1 (`LegoAgentLoopManager` plugged via `agent_loop_manager_class` + `TransferQueue`/`tq_schema` as the single unified integration path covering simple envs, complex multi-turn/group orchestration, external harnesses, straggler fallback, and extra sampling; plus `LLMServerClient` and custom loss hydration hooks) (`lego_rl.adapters.verl`).
+  - Unified `SandboxProvider` SPI with pluggable backends: local subprocess, Harbor (Stage 1), lightweight code execution pools (Tier 1), and K8s WarmPool Brokers (large scale) (`lego_rl.sandbox`).
+  - Algorithm-agnostic sampling provenance records, alignment schema, and lossless rollout data-channel passthrough (`lego_rl.provenance`).
+  - Rollout orchestration, Token-In-Token-Out (TITO) trajectory packing, group straggler control, fault isolation, offline eval, and optional local harness proxy (`lego_rl.bridge`).
+  - Thin, zero-fork data-plane adapter for the latest `verl` V1 (`LegoAgentLoopManager` plugged via `agent_loop_manager_class` + `VerlPolicyClient` + `VerlContinuousTokenBuilder` + `VerlTrajectoryConverter` + default worker `factory`, publishing directly to `TransferQueue`/`tq_schema`) (`lego_rl.adapters.verl`).
 - **Out of Scope (Do Not Build)**:
+  - **RL training algorithms, loss functions, advantage estimators, or IS/RS math** (PPO, GRPO, RLOO, StableReinforce, Score Centering, Rollout IS/RS, etc.). All training-side algorithms belong strictly in upstream `verl` (`core_algos.py`, `rollout_corr_helper.py`, `score_centering.py`)—`lego-rl` MUST NEVER implement `loss_hooks` or training loss/advantage calculations.
   - Custom distributed training engines (FSDP / Megatron-LM / weight sync live in `verl`).
   - Custom forks of vLLM or SGLang.
+  - Redundant distributed sidecar object stores competing with `verl`'s `TransferQueue` for native `verl` rollout tensors (`routed_experts`, `rollout_topk_ids`, `rollout_topk_log_probs`, `rollout_support_complete`).
   - Multi-tenant SaaS training API platforms or bare-metal GPU cluster schedulers.
 
 ---
@@ -28,7 +30,7 @@ Before designing or implementing any component, read the corresponding design do
 1. [`docs/01-research-and-landscape.md`](docs/01-research-and-landscape.md) — Landscape analysis (`verl`, `uni-agent`, `NeMo-Gym`, `Tinker`, `MAI-2 Rocket`, `Harbor`) & Borrow-vs-Skip boundaries.
 2. [`docs/02-system-architecture.md`](docs/02-system-architecture.md) — Three-plane separation, end-to-end sequence flow, package layout, straggler control, and fault isolation.
 3. [`docs/03-environment-and-reward-protocol.md`](docs/03-environment-and-reward-protocol.md) — `Environment`, `EnvGroupBuilder`, `Remote Env Server`, and composable `Verifier` contracts.
-4. [`docs/04-sampling-provenance-and-algorithms.md`](docs/04-sampling-provenance-and-algorithms.md) — `StableReinforce`, extra sampling, `TurnSamplingRecord`, `ProvenanceStore(sequence_id)`, TITO alignment, and Context Compaction splitting.
+4. [`docs/04-sampling-provenance-and-algorithms.md`](docs/04-sampling-provenance-and-algorithms.md) — Lossless sampling provenance passthrough (`TurnSamplingRecord`, `TransferQueue` native tensor alignment, optional `ProvenanceStore`), TITO alignment, and Context Compaction splitting.
 5. [`docs/05-sandbox-management.md`](docs/05-sandbox-management.md) — Tier 0/1/2 execution model, `SandboxProvider` SPI, Harbor integration, and large-scale K8s WarmPool / security governance.
 6. [`docs/06-verl-integration-and-roadmap.md`](docs/06-verl-integration-and-roadmap.md) — Exact `verl` extension points, optional external harness proxy, and Phase 0–3 roadmap.
 
@@ -48,9 +50,10 @@ Every PR and implementation MUST uphold the following invariants:
    - LLM sampling control MUST stay on the training/bridge side (TITO via `verl`'s `LLMServerClient`), never inverted behind an environment HTTP proxy.
 3. **Never Treat `INFRA_ERROR` as `reward = 0.0`**:
    - Sandbox OOMs, image pull failures, network timeouts, and verifier 5xx errors MUST be classified as `INFRA_ERROR`, retried according to policy, and excluded from gradient updates if still failing—never converted into a zero reward.
-4. **Tiered Provenance Storage & Mandatory Cleanup**:
-   - Lightweight per-token scalars (`rollout_logprobs`, `sampling_logprobs`, `token_policy_versions`) may travel inline in `TurnSamplingRecord` / `TransferQueue` `TensorDict` (`extra_fields`).
-   - Heavy multi-dimensional tensors (`stability_info`, top-k distributions, heavy MoE routing buffers) MUST be written to `ProvenanceStore` and passed only as `ProvenanceRef(sequence_id)` with explicit TTL and step-based garbage collection.
+4. **Lossless Rollout Data Passthrough & No Algorithm Creep ("什么活归什么模块")**:
+   - Keep strict module responsibility: `lego_rl` owns environment interaction, sandbox isolation, rollout orchestration, TITO alignment, and lossless data forwarding; **upstream `verl` owns all RL algorithms, advantage estimators, policy losses, Rollout IS/RS, and Score Centering**.
+   - Never add algorithm-specific loss hooks, custom advantage estimators, or training-side math into `lego_rl`.
+   - Native `verl` rollout tensors (`rollout_log_probs`, `routed_experts`, `rollout_topk_ids`, `rollout_topk_log_probs`, `rollout_support_complete`) MUST flow directly into `verl`'s zero-copy `TransferQueue` `TensorDict` in `verl`'s native aligned format. The optional `ProvenanceStore` sidecar (with explicit TTL and cleanup) is reserved strictly for non-`verl` or custom external blobs outside `TransferQueue`.
 5. **Strict Token Alignment & Prefix Continuity**:
    - All `align="response"` tensors MUST match `len(response_ids)` exactly, with `response_mask == 0` protecting environment observation tokens.
    - Any context compaction or history rewrite that breaks token prefix continuity MUST split into a new `SubTrajectory` rather than concatenating mismatched prefixes.
@@ -76,11 +79,11 @@ lego_rl/
 └── src/
     └── lego_rl/
         ├── env/               # Pure Environment, EnvGroupBuilder, Verifier, Remote Env Server
-        ├── sandbox/           # SandboxProvider SPI, Harbor, CodePool, K8s WarmPool adapters
-        ├── provenance/        # TurnSamplingRecord, ProvenanceStore, PluginTensorRegistry
-        ├── bridge/            # GroupRolloutCoordinator, PolicyClient, TrajectoryPacker
+        ├── sandbox/           # SandboxProvider SPI, LocalSubprocess, Harbor, CodePool, K8s WarmPool
+        ├── provenance/        # TurnSamplingRecord, PluginTensorRegistry, optional ProvenanceStore
+        ├── bridge/            # EpisodeRunner, GroupRolloutCoordinator, TokenBuilder, Packer, EvalRunner, HarnessProxy
         └── adapters/
-            └── verl/          # Thin, zero-fork verl integration
+            └── verl/          # Thin, zero-fork verl V1 data-plane adapter (manager, llm_client, converter, factory)
 ```
 
 ---

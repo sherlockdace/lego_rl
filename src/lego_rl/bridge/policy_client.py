@@ -153,12 +153,12 @@ class MockPolicyClient(AbstractPolicyClient):
         *,
         tokenizer: SimpleUTF8Tokenizer | None = None,
         provenance_store: ProvenanceStore | None = None,
-        stability_schema: str = "stable_reinforce_v1",
+        provenance_schema: str = "rollout_provenance_v1",
     ) -> None:
         self._responder = responder
         self._tokenizer = tokenizer or SimpleUTF8Tokenizer()
         self._provenance_store = provenance_store
-        self._stability_schema = stability_schema
+        self._provenance_schema = provenance_schema
 
     async def sample_turn(
         self,
@@ -190,7 +190,7 @@ class MockPolicyClient(AbstractPolicyClient):
             prov_ref = await self._provenance_store.put(
                 sequence_id=sequence_id,
                 payload=payload,
-                schema_name=self._stability_schema,
+                schema_name=self._provenance_schema,
                 policy_version=script.policy_version,
             )
 

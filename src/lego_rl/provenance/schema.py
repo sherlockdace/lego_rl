@@ -8,14 +8,13 @@ from pydantic import BaseModel
 
 
 class FieldSpec(BaseModel):
-    """Alignment and padding specification for an algorithmic extra field."""
+    """Alignment and padding specification for a rollout provenance extra field."""
 
     name: str
     align: Literal["response", "total", "non_tensor"] = "response"
     dtype: str = "float32"
     pad_value: float | int = 0.0
     mask_zero_fill: float | int = 0.0
-    hydrate_in_loss: bool = False
 
 
 class PluginTensorRegistry:
@@ -40,7 +39,7 @@ class PluginTensorRegistry:
 
 
 def create_default_registry() -> PluginTensorRegistry:
-    """Create a registry pre-populated with standard StableReinforce & async RL fields."""
+    """Create a registry pre-populated with standard rollout provenance fields."""
     registry = PluginTensorRegistry()
     registry.register(
         FieldSpec(
@@ -64,7 +63,6 @@ def create_default_registry() -> PluginTensorRegistry:
         FieldSpec(
             name="turn_provenance_refs",
             align="non_tensor",
-            hydrate_in_loss=True,
         )
     )
     return registry

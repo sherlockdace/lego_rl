@@ -24,7 +24,7 @@ def _make_ref(seq_id: str, version: int) -> ProvenanceRef:
         sequence_id=seq_id,
         backend="memory",
         object_key=seq_id,
-        schema_name="stable_reinforce_v1",
+        schema_name="rollout_provenance_v1",
         policy_version=version,
         expires_at_ts=999999.0,
     )

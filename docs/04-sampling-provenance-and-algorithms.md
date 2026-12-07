@@ -2,7 +2,9 @@
 
 本文档专门解答大规模 RL 中最容易踩坑、但对算法正确性生死攸关的问题：
 
-> **对于 `StableReinforce`、Rollout Importance Sampling (IS/RS)、MoE Router Replay、On-Policy Distillation 或需要额外采样（Extra Sampling / Probe Rollouts）的算法，这些额外的采样数据与概率信息应该保存在哪里？如何在保持“环境与训练完全解耦”的前提下，无损、高效地传导至 `verl` Trainer？**
+> **核心职责分工红线（什么活归什么模块）**：
+> - **所有 RL 训练算法**（PPO / GRPO / RLOO / Rollout IS & RS / Score Centering / `StableReinforce` / Advantage 与 Loss 计算）**100% 归属上游 `verl`**（`core_algos.py`、`rollout_corr_helper.py`、`score_centering.py`）。`lego-rl` **严禁**实现任何算法 Loss 或 Advantage 计算逻辑。
+> - **`lego-rl` 只负责“无损数据管道（Lossless Passthrough）”**：在保持环境对采样零感知的前提下，精确采集推理引擎 `TokenOutput` 输出的采样元数据，按多轮 `response_mask` 严格对齐后直通写入 `verl` V1 的 `TransferQueue` `TensorDict`。
 
 ---
 
@@ -39,32 +41,22 @@
 
 ```mermaid
 flowchart LR
-    subgraph S1["Stage 1: 采样瞬间 (PolicySamplingClient)"]
-        Gen["vLLM / SGLang generate()\nTITO + logprobs + extra"]
-        Rec["TurnSamplingRecord\n(内存中保存轻量标量 + sequence_id)"]
-        Sidecar[("ProvenanceStore Sidecar\n(Ray ObjectStore / TQ / Plasma)\n存重张量: stability_info / routed_experts / topk")]
+    subgraph S1["Stage 1: 采样瞬间 (VerlPolicyClient)"]
+        Gen["vLLM / SGLang generate()\nTokenOutput (ids, logprobs, routed_experts, topk, global_steps)"]
+        Rec["TurnSamplingRecord\n(保留精确 token_ids + 采样元数据)"]
     end
 
-    subgraph S2["Stage 2: 轨迹打包 (TrajectoryPacker)"]
-        Pack["对齐拼接多轮 Turns\nEnv tokens: mask=0, prob=0.0\nModel tokens: mask=1, 填精确值"]
-        Out["verl V1 TransferQueue TensorDict (tq_schema)\n- prompts / responses / response_mask / loss_mask\n- rollout_log_probs / routed_experts / rm_scores\n- extra_fields (轻量扩展张量 + provenance_refs)"]
+    subgraph S2["Stage 2: 轨迹对齐打包 (TrajectoryPacker + VerlTrajectoryConverter)"]
+        Pack["对齐拼接多轮 Turns\nEnv tokens: mask=0, 填安全哨兵值\nModel tokens: mask=1, 填精确采样值"]
+        Out["verl V1 TransferQueue TensorDict (tq_schema)\n- prompts / responses / response_mask / loss_mask\n- rollout_log_probs / routed_experts / rollout_topk_* / rm_scores\n- extra_fields + min_global_steps / max_global_steps tags"]
     end
 
-    subgraph S3["Stage 3: 训练消费 (verl Trainer / Loss Worker)"]
+    subgraph S3["Stage 3: 算法训练消费（完全归属上游 verl）"]
         DP["TransferQueue -> Trainer Batch"]
-        Hydrate["Loss Hydration Hook\n按 sequence_id 批量拉取重张量\n计算 StableReinforce / IS / Distillation Loss"]
-        GC["Step 完成或 TTL 到期\n自动 GC 释放 Sidecar 内存"]
+        Algo["verl 原生算法引擎\n(core_algos / rollout_corr_helper / score_centering)"]
     end
 
-    Gen -->|"Inline: token_ids, rollout_logprobs,\nsampling_logprobs, policy_version"| Rec
-    Gen -->|"Heavy Tensors (by ref)"| Sidecar
-    Sidecar -->|"返回轻量 ProvenanceRef(sequence_id)"| Rec
-    Rec --> Pack
-    Pack --> Out
-    Out --> DP
-    DP --> Hydrate
-    Sidecar -.->|"按需零拷贝读取"| Hydrate
-    Hydrate --> GC
+    Gen --> Rec --> Pack --> Out --> DP --> Algo
 ```
 
 #### 第一层：Rollout 内存态 — `TurnSamplingRecord`（位于 `lego_rl.provenance`）
@@ -84,24 +76,12 @@ class TurnSamplingRecord(BaseModel):
     finish_reason: str
 ```
 
-#### 第二层：重型张量侧车 — `ProvenanceStore`（基于 `sequence_id` 引用）
-借鉴 Tinker 的 `record_stability_info=True` 机制（session-scoped + TTL 过期），但在自建 `verl` 集群中实现为插拔式 **`ProvenanceStore`**：
-- **默认生产实现：`TransferQueue` 专属列（首选）或带显式 Owner 的分片 Sidecar Store**
-  - 在 `verl` V1 路径下，优先将重张量直接写入 `TransferQueue` 零拷贝数据面专属字段、由 Trainer 按需拉取，避免绕开 Ray `ObjectRef` 的 Ownership/GC 模型导致 `ObjectLostError`；
-  - 若确需跨 step 独立侧车存储，由常驻分片 Ray Actor 或外部 KV Store 显式持有对象生命周期；`ProvenanceRef.expires_at_ts` 统一采用 **UTC Unix 时间戳（`time.time()`）**，确保跨节点可比。
-  - 控制面只传递一个几十字节的引用对象：
-    ```python
-    class ProvenanceRef(BaseModel):
-        sequence_id: str
-        backend: str              # "ray_obj" | "transfer_queue" | "memory"
-        object_key: str           # 序列化后的 ObjectRef ID 或 TQ Slot Key
-        schema_name: str          # 如 "stable_reinforce_v1" / "topk_logprobs_k16"
-        policy_version: int
-        expires_at_ts: float      # TTL 时间戳，防止丢弃轨迹导致内存泄漏
-    ```
-- **防泄漏机制（极关键）**：
-  - 如果某条轨迹在执行中因 `INFRA_ERROR` 或超时被丢弃，`GroupRolloutCoordinator` 立即调用 `provenance_store.delete(sequence_ids)`；
-  - 即使 Worker 进程意外崩溃，每个 `ProvenanceRef` 也有明确的 `ttl_s`（或按 `current_step - policy_version > max_staleness + 2` 批量淘汰），彻底杜绝长周期训练下的内存缓慢泄漏。
+#### 第二层：`verl` 原生零拷贝数据面（`TransferQueue`）与可选 `ProvenanceStore`
+- **默认生产路径（首选）：直通写入 `verl` V1 `TransferQueue` 专属列**
+  - 上游 `verl` V1 的 `TransferQueue` 本身即为分布式零拷贝数据面，且上游训练器（`rollout_corr_helper.py`、`score_centering.py`、MoE Router Replay）直接从 `TransferQueue` `TensorDict` 读取 `rollout_log_probs`、`routed_experts`、`rollout_topk_ids`、`rollout_topk_log_probs`、`rollout_support_complete`。
+  - 因此 `lego-rl` 不应再另起一套自定义 Ray ObjectStore Sidecar 与 `TransferQueue` 竞争，而是由 `VerlTrajectoryConverter` 将多轮张量按 `verl` 原生格式直接对齐写入 `TransferQueue`。
+- **可选侧车：`ProvenanceStore`（仅用于非 `verl` / 用户自定义外部大对象）**
+  - 当离线分析、自定义实验或非 `verl` 消费者需要在 `TransferQueue` 之外暂存自定义大对象时，可使用可选的 `ProvenanceStore`（带 UTC `time.time()` TTL 与显式 `delete` / `gc_expired` / `gc_older_than` 回收机制，彻底防内存泄漏）。
 
 #### 第三层：进入 `verl` V1 Trainer — `TransferQueue` (`tq_schema` TensorDict) 与 Plugin Tensor Registry
 当一条轨迹结束后，`TrajectoryPacker` 将所有轮次的 `TurnSamplingRecord` 与环境返回的 observation tokens 合并打包，`VerlTrajectoryConverter` 直接将其转换为符合 `verl` V1 `tq_schema` 契约的变长 `TensorDict` 写入 `TransferQueue`：
@@ -113,39 +93,26 @@ class TurnSamplingRecord(BaseModel):
    - `routed_experts` ← 若开启 MoE Router Replay 且走原生路径，则按总序列长度对齐透传
    - `rm_scores` ← 奖励分值张量（与 `responses` 等长，默认落于末位有效 token）
 2. **声明式扩展字段注册表（`PluginTensorRegistry`）**：
-   - 任何新算法只需注册其扩展字段的元数据规则，无需修改 `TrajectoryPacker` 核心代码：
+   - 任何需要随响应逐 token 对齐的轻量扩展字段只需注册 `FieldSpec`，无需修改 `TrajectoryPacker` 核心代码：
      ```python
-     # 示例：为 StableReinforce 注册扩展字段
      FieldSpec(name="sampling_logprobs", align="response", dtype="float32", pad_value=0.0, mask_zero_fill=0.0)
      FieldSpec(name="token_policy_versions", align="response", dtype="int32", pad_value=-1, mask_zero_fill=-1)
-     FieldSpec(name="turn_provenance_refs", align="non_tensor", hydrate_in_loss=True)
      ```
-   - 轻量逐 token 扩展张量直接作为 `TensorDict` 字段写入 `TransferQueue`（随训练 batch 自动对齐切分 micro-batch）；
-   - `turn_provenance_refs` 与 staleness 标签（`min_global_steps` / `max_global_steps`）写入 `extra_fields` / `tq_schema` tags；在 `verl` Trainer 真正运行自定义 Loss（例如 `compute_stable_reinforce_loss`）时，通过 `LossHydrationHook` 按 `sequence_id` 就近从本地/分布式 `ProvenanceStore` 拉取重张量，计算完毕立即释放引用！
+   - 轻量逐 token 扩展张量直接作为 `TensorDict` 字段写入 `TransferQueue`（随训练 batch 自动对齐切分 micro-batch）；`min_global_steps` / `max_global_steps` 写入 `tq_schema` tags 供 `verl` 原生陈旧度过滤与算法直接消费。
 
 ---
 
-## 3. 详细传导案例：以 `StableReinforce` 为例
+## 3. 端到端数据透传闭环（`lego-rl` 止步于 `TransferQueue`）
 
-为了验证整套机制的闭环性，我们追踪一条 `StableReinforce` 轨迹的完整数据流：
+为了明确职责边界，下面追踪一条多轮轨迹在 `lego-rl` 与 `verl` 之间的交接点：
 
-1. **采样配置开启**：训练配置指定 `algorithm.loss_fn = "stable_reinforce"`，`provenance.record_stability_info = True`。
-2. **Turn 采样**：`VerlPolicyClient` 调用 `LLMServerClient.generate()` 时透传 `return_logprobs=True` 及所需的截断/稳定性采样参数；获取：
-   - `rollout_logprobs`（原始分布 logprob）
-   - `sampling_logprobs`（若使用 top-p/top-k，计算截断重归一化后的真实行为策略 $\pi_{\text{behavior}}$ 概率，防止 support violation）
-   - 若算法需要额外分布统计（如 top-k 概率质量或自定义 stability tensor），写入 `ProvenanceStore` 并拿到 `ProvenanceRef(sequence_id=...)`。
-3. **环境交互（完全隔离）**：仅将 `decode(gen_token_ids)` 及解析出的 `tool_calls` 封装为 `Action` 发给 `Environment.step()`；环境返回的 `Observation` 在 `Bridge` 层用同一份 Tokenizer 编码为 `obs_token_ids` 追加到上下文。
-4. **轨迹对齐打包**：
+1. **采样采集（`VerlPolicyClient`）**：调用 `LLMServerClient.generate()` 获取 `TokenOutput`，提取 `token_ids`、`log_probs`、`extra_fields["global_steps"]`（精确 `policy_version`）以及可选的 `routed_experts` / `response_topk_*`。
+2. **环境交互（完全隔离）**：仅将语义级 `Action` 发给 `Environment.step()`；环境返回的 `Observation` 由 `ConversationTokenBuilder` 做增量编码追加到上下文，环境全程不接触 token 或概率。
+3. **对齐打包（`TrajectoryPacker` + `VerlTrajectoryConverter`）**：
    - `response_ids = [turn1_gen, turn1_obs, turn2_gen, turn2_obs, ...]`
    - `response_mask = [1...1, 0...0, 1...1, 0...0, ...]`
-   - `sampling_logprobs = [turn1_s_lp, 0...0, turn2_s_lp, 0...0, ...]`
-   - `token_policy_versions = [v1...v1, -1...-1, v2...v2, -1...-1, ...]`
-   - `turn_provenance_refs = [ref_turn1, ref_turn2, ...]`（附带每个 ref 对应的 `[start_idx, end_idx)` token 区间偏移量！）
-5. **Trainer 端消费**：
-   - `verl` 计算当前训练策略 $\log \pi_\theta$；
-   - `StableReinforce` Loss 函数直接读取训练 batch 中的 `sampling_logprobs`（及必要时按 `turn_provenance_refs` 水合出的 stability tensors），在 `float32` 下计算安全裁剪后的重要性采样比：
-     $$\rho_t = \exp\Big(\text{clamp}(\log \pi_\theta(y_t) - \log \pi_{\text{behavior}}(y_t), -C, C)\Big)$$
-   - 对 `response_mask == 0` 的环境观察 token 自动掩码归零；对超过 `max_staleness` 或越出 trust-region 边界的 token 应用掩码过滤。
+   - `rollout_log_probs` / `sampling_logprobs` / `token_policy_versions` 及 `verl` 原生 `routed_experts` / `rollout_topk_*` 严格对齐后直接写入 `TransferQueue`。
+4. **交由 `verl` 消费**：后续的 Advantage 估计、PPO / GRPO / Rollout IS & RS / Score Centering / 自定义 Loss 全部由上游 `verl` Trainer 独立完成，`lego-rl` 不介入任何训练期算法计算。
 
 ---
 

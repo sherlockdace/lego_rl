@@ -69,7 +69,7 @@ class VerlPolicyClient(AbstractPolicyClient):
         provenance_store: ProvenanceStore | None = None,
         default_sampling_params: dict[str, Any] | None = None,
         default_policy_version: int = 0,
-        stability_schema: str = "verl_provenance_v1",
+        provenance_schema: str = "verl_provenance_v1",
     ) -> None:
         self._llm_client = llm_client
         self._tokenizer = tokenizer
@@ -77,7 +77,7 @@ class VerlPolicyClient(AbstractPolicyClient):
         self._provenance_store = provenance_store
         self._default_sampling_params = dict(default_sampling_params or {})
         self._default_policy_version = default_policy_version
-        self._stability_schema = stability_schema
+        self._provenance_schema = provenance_schema
 
     async def sample_turn(
         self,
@@ -129,7 +129,7 @@ class VerlPolicyClient(AbstractPolicyClient):
                 prov_ref = await self._provenance_store.put(
                     sequence_id=sequence_id,
                     payload=heavy_payload,
-                    schema_name=self._stability_schema,
+                    schema_name=self._provenance_schema,
                     policy_version=policy_version,
                 )
 

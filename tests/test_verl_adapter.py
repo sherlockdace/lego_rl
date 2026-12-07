@@ -266,6 +266,7 @@ async def test_lego_agent_loop_manager_e2e_tq_schema_and_partial_group_fallback(
         assert len(f["input_ids"]) == len(f["prompts"]) + len(f["responses"])
         assert len(f["rollout_log_probs"]) == len(f["responses"])
         assert len(f["sampling_logprobs"]) == len(f["responses"])
+        assert f["extra_fields"]["sub_trajectory_index"] == 0
         assert pytest.approx(float(f["rm_scores"][-1])) == 1.0
 
     # Verify probe trajectory carries loss_mask == 0 while primary carries loss_mask == response_mask!

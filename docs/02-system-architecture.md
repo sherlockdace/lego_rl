@@ -28,7 +28,7 @@
 ```mermaid
 flowchart TB
     subgraph VERL["verl Training & Serving Runtime (Upstream, Unmodified)"]
-        Trainer["RL Trainer V1 (PPO / GRPO / StableReinforce)"]
+        Trainer["RL Trainer V1 (All RL Algos: PPO / GRPO / IS / Score Centering)"]
         TQ["TransferQueue (tq_schema)"]
         LLM["LLMServerClient (vLLM / SGLang Fleet)"]
         Loader["StreamingDataLoader"]
@@ -37,9 +37,8 @@ flowchart TB
     subgraph BRIDGE["lego-rl Bridge & Provenance Plane"]
         Adapter["LegoAgentLoopManager\n(verl agent_loop_manager_class)"]
         Coord["GroupRolloutCoordinator (EnvGroupBuilder + Straggler Control)"]
-        Policy["PolicySamplingClient (TITO + Provenance Capture)"]
+        Policy["PolicySamplingClient (TITO + Metadata Passthrough)"]
         Packer["TrajectoryPacker (Mask Align + Multi-SubTraj Split)"]
-        ProvStore[("ProvenanceStore Sidecar\n(Ray ObjectStore / TQ / TTL)")]
     end
 
     subgraph ENV["lego-rl Environment & Verifier Plane (Zero verl/torch Deps)"]
@@ -58,7 +57,6 @@ flowchart TB
     Adapter --> Coord
     Coord --> Policy
     Policy <-->|"TITO generate() + logprobs + extra"| LLM
-    Policy -->|"Heavy Tensors -> sequence_id"| ProvStore
     Coord --> EnvLocal
     Coord --> EnvClient
     EnvClient <-->|"reset / step / verify / close"| EnvSrv
@@ -67,9 +65,8 @@ flowchart TB
     EnvSrv --> CodePool
     EnvSrv --> K8sPool
     Coord --> Packer
-    Packer -->|"tq_schema TensorDict + extra_fields + provenance_refs"| TQ
+    Packer -->|"tq_schema TensorDict (native tensors + extra_fields)"| TQ
     TQ --> Trainer
-    Trainer -.->|"Hydrate by sequence_id (when needed)"| ProvStore
 ```
 
 ---
@@ -151,12 +148,12 @@ src/lego_rl/
 │   ├── token_builder.py  # ConversationTokenBuilder（只追加新观察 delta token，绝不重分词历史生成）
 │   ├── packer.py         # TrajectoryPacker（mask 对齐、TurnSpan、多子轨迹拆分）
 │   └── harness_proxy.py  # 可选：黑盒外部 Agent Harness 的本地 Token-Tracking Proxy
-└── adapters/             # [框架适配层] 唯一允许 import verl / torch / ray 的目录
+└── adapters/             # [框架适配层] 唯一允许 import verl / torch / ray 的目录（纯数据面透传，不含 RL 算法）
     └── verl/
         ├── manager.py    # LegoAgentLoopManager（对接 agent_loop_manager_class 与 TransferQueue）
-        ├── llm_client.py # VerlPolicyClient（对接 LLMServerClient）
+        ├── llm_client.py # VerlPolicyClient（对接 LLMServerClient）与 VerlContinuousTokenBuilder
         ├── converter.py  # Trajectory -> TransferQueue(tq_schema) 变长 TensorDict 转换器
-        └── loss_hooks.py # StableReinforce / Rollout IS 等扩展字段水合（Hydration）钩子
+        └── factory.py    # 默认 Hydra Worker 装配器（Ray / Local CPU 双模式）
 ```
 
 ### 依赖隔离铁律（Dependency Rules）

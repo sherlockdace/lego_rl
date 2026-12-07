@@ -109,6 +109,7 @@ class VerlTrajectoryConverter:
 
         extra_fields: dict[str, Any] = {
             "episode_id": sub.episode_id,
+            "sub_trajectory_index": sub.sub_trajectory_index,
             "group_id": sub.group_id,
             "task_id": sub.task_id,
             "role": sub.role.value,

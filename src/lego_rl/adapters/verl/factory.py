@@ -213,7 +213,11 @@ def _create_single_worker(
                     fallback_tool_parser = HermesToolParser()
 
     prov_cfg = _cfg_get(lego_cfg, "provenance")
-    prov_store = MemoryProvenanceStore(default_ttl_s=float(_cfg_get(prov_cfg, "ttl_s", 1800.0)))
+    prov_store = (
+        MemoryProvenanceStore(default_ttl_s=float(_cfg_get(prov_cfg, "ttl_s", 1800.0)))
+        if train_cfg.record_stability_info
+        else None
+    )
     policy_client = VerlPolicyClient(
         llm_client,
         resolved_tokenizer,
