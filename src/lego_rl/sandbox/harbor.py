@@ -7,6 +7,7 @@ WarmPool Broker (Stage 3) requires zero changes to task or rollout logic.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import time
 import tomllib
@@ -21,11 +22,15 @@ from lego_rl.env.protocol import (
     Observation,
     RewardResult,
     StepResult,
-    StepStatus,
     TaskSpec,
     ToolSchema,
     TrajectorySummary,
     VerifyStatus,
+)
+from lego_rl.sandbox.shell import (
+    BASH_TOOL_SCHEMA,
+    execute_bash_tool_calls,
+    upload_hidden_tests,
 )
 from lego_rl.sandbox.spi import (
     ExecResult,
@@ -103,9 +108,17 @@ class HarborSandboxProvider(SandboxProvider):
         )
 
     async def acquire(self, spec: SandboxSpec, timeout_s: float = 60.0) -> SandboxHandle:
-        del timeout_s
-        backend = await self._create_backend(spec)
-        await backend.start(force_build=False)
+        if timeout_s <= 0:
+            raise ValueError(f"timeout_s must be positive, got {timeout_s}")
+        backend = await asyncio.wait_for(self._create_backend(spec), timeout=timeout_s)
+        try:
+            await asyncio.wait_for(backend.start(force_build=False), timeout=timeout_s)
+        except BaseException:
+            try:
+                await backend.stop(delete=True)
+            except Exception:
+                pass
+            raise
         sandbox_id = f"harbor-{self._backend_name}-{uuid.uuid4().hex[:12]}"
         self._instances[sandbox_id] = (backend, spec)
         return SandboxHandle(
@@ -236,105 +249,6 @@ class HarborTaskAdapter:
             sandbox_spec=sandbox_spec.model_dump(),
             metadata={"source": "harbor", "task_dir": str(root)},
         )
-
-
-BASH_TOOL_SCHEMA = ToolSchema(
-    name="bash",
-    description="Execute a shell command in the isolated task sandbox.",
-    parameters={
-        "type": "object",
-        "properties": {"command": {"type": "string"}},
-        "required": ["command"],
-    },
-)
-
-
-async def upload_hidden_tests(
-    provider: SandboxProvider,
-    handle: SandboxHandle,
-    hidden_tests: dict[str, str],
-) -> None:
-    """Upload base64-encoded hidden test files into ``handle`` strictly during verify()."""
-    for rel_path, b64_content in hidden_tests.items():
-        await provider.upload_bytes(
-            handle,
-            rel_path,
-            base64.b64decode(b64_content.encode("ascii")),
-        )
-
-
-async def execute_bash_tool_calls(
-    provider: SandboxProvider,
-    handle: SandboxHandle,
-    action: Action,
-    *,
-    exec_timeout_s: float,
-) -> StepResult:
-    """Shared ``bash`` tool-call executor reused by sandbox-backed environments."""
-    if not action.tool_calls:
-        return StepResult(observation=Observation(messages=[]), done=True, status=StepStatus.OK)
-
-    messages: list[dict[str, Any]] = []
-    status = StepStatus.OK
-    error_detail: str | None = None
-
-    for call in action.tool_calls:
-        if call.name != "bash":
-            if status == StepStatus.OK:
-                status = StepStatus.TASK_ERROR
-            error_detail = f"Unknown tool: {call.name}"
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": call.id,
-                    "name": call.name,
-                    "content": f"Error: {error_detail}",
-                }
-            )
-            continue
-
-        command = str(call.arguments.get("command", ""))
-        try:
-            exec_res = await provider.exec(
-                handle,
-                command,
-                timeout_s=exec_timeout_s,
-            )
-        except Exception as exc:
-            return StepResult(
-                status=StepStatus.INFRA_ERROR,
-                done=True,
-                error_detail=f"Sandbox exec infrastructure failure: {exc}",
-            )
-
-        if exec_res.timed_out:
-            status = StepStatus.TIMEOUT
-            error_detail = f"Command timed out after {exec_timeout_s}s"
-            content = f"{exec_res.stdout}\n{exec_res.stderr}\n[Error: {error_detail}]".strip()
-        else:
-            parts = []
-            if exec_res.stdout:
-                parts.append(exec_res.stdout)
-            if exec_res.stderr:
-                parts.append(f"[stderr]\n{exec_res.stderr}")
-            parts.append(f"[exit_code={exec_res.exit_code}]")
-            content = "\n".join(parts)
-
-        messages.append(
-            {
-                "role": "tool",
-                "tool_call_id": call.id,
-                "name": call.name,
-                "content": content,
-            }
-        )
-
-    return StepResult(
-        observation=Observation(messages=messages),
-        done=False,
-        status=status,
-        error_detail=error_detail,
-    )
 
 
 class HarborTaskEnvironment(Environment):

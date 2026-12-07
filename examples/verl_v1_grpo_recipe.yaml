@@ -6,6 +6,15 @@
 #   - Set actor_rollout_ref.rollout.agent.agent_loop_manager_class to LegoAgentLoopManager
 #   - Configure lego_rl.environment (or multi-domain lego_rl.environments)
 #   - Use sandbox.provider=local on Colab (no Docker daemon), or sandbox.provider=harbor on clusters
+#
+# Hydra struct-mode note:
+#   Because `lego_rl` is a top-level section outside upstream `verl`'s default
+#   Hydra schema, pass CLI overrides with the leading `+` prefix, e.g.:
+#     python3 -m verl.trainer.main_ppo \
+#       actor_rollout_ref.rollout.agent.agent_loop_manager_class=lego_rl.adapters.verl.manager.LegoAgentLoopManager \
+#       +lego_rl.tool_parser=hermes \
+#       +lego_rl.sandbox.provider=local \
+#       +lego_rl.environment.type=calculator_math
 
 actor_rollout_ref:
   model:

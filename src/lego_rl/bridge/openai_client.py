@@ -25,7 +25,7 @@ from lego_rl.bridge.policy_client import (
     SamplingRequest,
 )
 from lego_rl.bridge.token_builder import SimpleUTF8TokenBuilder
-from lego_rl.env.protocol import ToolCall
+from lego_rl.env.protocol import ToolCall, parse_tool_arguments
 from lego_rl.provenance.records import TurnSamplingRecord
 
 _THINK_BLOCK_RE = re.compile(r"^<think>(.*?)</think>\s*(.*)$", re.DOTALL)
@@ -82,15 +82,7 @@ def _parse_openai_tool_calls(raw_calls: Any) -> list[ToolCall]:
         name = str(fn.get("name") or item.get("name") or "")
         if not name:
             continue
-        raw_args = fn.get("arguments", {})
-        if isinstance(raw_args, str):
-            try:
-                args_obj = json.loads(raw_args) if raw_args.strip() else {}
-            except json.JSONDecodeError:
-                args_obj = {"raw": raw_args}
-        else:
-            args_obj = raw_args
-        arguments = args_obj if isinstance(args_obj, dict) else {"value": args_obj}
+        arguments = parse_tool_arguments(fn.get("arguments", {}))
         parsed.append(
             ToolCall(
                 id=str(item.get("id") or f"call_{idx}_{uuid.uuid4().hex[:6]}"),

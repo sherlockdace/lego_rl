@@ -231,11 +231,24 @@ def _create_single_worker(
     fallback_tool_parser = None
 
     if resolved_tokenizer is None:
-        from transformers import AutoTokenizer  # type: ignore[import-not-found]
+        from transformers import AutoConfig, AutoTokenizer  # type: ignore[import-not-found]
 
         model_path = str(_cfg_get(model_cfg, "path"))
         hf_tok = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-        resolved_tokenizer = VerlContinuousTokenBuilder.from_tokenizer(hf_tok)
+        hf_model_type = _cfg_get(model_cfg, "model_type", None)
+        if hf_model_type is None:
+            try:
+                hf_cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+                hf_model_type = getattr(hf_cfg, "model_type", None)
+            except Exception:
+                hf_model_type = None
+        data_cfg = _cfg_get(config, "data")
+        chat_template_kwargs = _cfg_get(data_cfg, "apply_chat_template_kwargs", None)
+        resolved_tokenizer = VerlContinuousTokenBuilder.from_tokenizer(
+            hf_tok,
+            hf_model_type=str(hf_model_type) if hf_model_type is not None else None,
+            chat_template_kwargs=dict(chat_template_kwargs) if isinstance(chat_template_kwargs, dict) else None,
+        )
         parser_name = _cfg_get(lego_cfg, "tool_parser", _cfg_get(_cfg_get(rollout_cfg, "multi_turn"), "format"))
         if parser_name:
             try:

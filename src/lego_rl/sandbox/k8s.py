@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import shlex
 import time
 import uuid
@@ -91,10 +92,12 @@ class _KubernetesClientBackend:
         command: str,
         *,
         timeout_s: float,
+        stdin_data: bytes | None = None,
     ) -> tuple[bytes, bytes, int, bool]:
         loop = asyncio.get_running_loop()
+        deadline = time.monotonic() + timeout_s
 
-        def _run() -> tuple[bytes, bytes, int]:
+        def _run() -> tuple[bytes, bytes, int, bool]:
             ws = self._stream(
                 self._v1.connect_get_namespaced_pod_exec,
                 pod_name,
@@ -102,32 +105,46 @@ class _KubernetesClientBackend:
                 container=self._container_name,
                 command=["/bin/sh", "-c", command],
                 stderr=True,
-                stdin=False,
+                stdin=stdin_data is not None,
                 stdout=True,
                 tty=False,
                 _preload_content=False,
             )
             stdout_chunks: list[str] = []
             stderr_chunks: list[str] = []
-            while ws.is_open():
-                ws.update(timeout=1)
-                if ws.peek_stdout():
-                    stdout_chunks.append(ws.read_stdout())
-                if ws.peek_stderr():
-                    stderr_chunks.append(ws.read_stderr())
-            rc = ws.returncode if ws.returncode is not None else 0
-            ws.close()
+            timed_out = False
+            try:
+                if stdin_data is not None:
+                    text_in = stdin_data.decode("ascii")
+                    for offset in range(0, len(text_in), 32768):
+                        ws.write_stdin(text_in[offset : offset + 32768])
+                    ws.write_stdin("\n")
+                while ws.is_open():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    ws.update(timeout=min(1.0, remaining))
+                    if ws.peek_stdout():
+                        stdout_chunks.append(ws.read_stdout())
+                    if ws.peek_stderr():
+                        stderr_chunks.append(ws.read_stderr())
+                rc = -1 if timed_out else (ws.returncode if ws.returncode is not None else 0)
+            finally:
+                # Always close the WebSocket inside the worker thread so timed-out
+                # exec calls never leak threads in the default executor.
+                try:
+                    ws.close()
+                except Exception:
+                    pass
             return (
                 "".join(stdout_chunks).encode("utf-8", errors="replace"),
                 "".join(stderr_chunks).encode("utf-8", errors="replace"),
                 int(rc),
+                timed_out,
             )
 
-        try:
-            out, err, rc = await asyncio.wait_for(loop.run_in_executor(None, _run), timeout=timeout_s)
-            return out, err, rc, False
-        except TimeoutError:
-            return b"", b"", -1, True
+        return await loop.run_in_executor(None, _run)
 
     async def delete_pod(self, namespace: str, pod_name: str) -> None:
         loop = asyncio.get_running_loop()
@@ -291,10 +308,60 @@ class K8sSandboxProvider(SandboxProvider):
     async def upload_bytes(self, handle: SandboxHandle, remote_path: str, data: bytes) -> None:
         b64 = base64.b64encode(data).decode("ascii")
         quoted_path = shlex.quote(remote_path)
-        cmd = f"mkdir -p \"$(dirname {quoted_path})\" && printf '%s' {shlex.quote(b64)} | base64 -d > {quoted_path}"
-        res = await self.exec(handle, cmd, timeout_s=30.0)
-        if res.exit_code != 0 or res.timed_out:
-            raise RuntimeError(f"Failed to upload '{remote_path}' to pod '{handle.sandbox_id}': {res.stderr}")
+        backend = self._get_backend()
+        exec_params = inspect.signature(backend.exec_in_pod).parameters
+
+        # Prefer streaming over stdin (no Linux ARG_MAX ceiling for large test suites/patches).
+        if "stdin_data" in exec_params and len(b64) > 32768:
+            cmd = f"mkdir -p \"$(dirname {quoted_path})\" && base64 -d > {quoted_path}"
+            _, err_raw, rc, timed_out = await backend.exec_in_pod(
+                self._namespace,
+                handle.sandbox_id,
+                cmd,
+                timeout_s=30.0,
+                stdin_data=b64.encode("ascii"),
+            )
+            if rc != 0 or timed_out:
+                raise RuntimeError(
+                    f"Failed to upload '{remote_path}' to pod '{handle.sandbox_id}': "
+                    f"{err_raw.decode('utf-8', errors='replace')}"
+                )
+            return
+
+        # Small payloads or custom backends without stdin_data: safe <=32KB chunked base64 writes.
+        chunk_size = 32768
+        if len(b64) <= chunk_size:
+            cmd = f"mkdir -p \"$(dirname {quoted_path})\" && printf '%s' {shlex.quote(b64)} | base64 -d > {quoted_path}"
+            res = await self.exec(handle, cmd, timeout_s=30.0)
+            if res.exit_code != 0 or res.timed_out:
+                raise RuntimeError(f"Failed to upload '{remote_path}' to pod '{handle.sandbox_id}': {res.stderr}")
+            return
+
+        tmp_b64_path = f"{remote_path}.lego_b64.tmp"
+        quoted_tmp = shlex.quote(tmp_b64_path)
+        init_res = await self.exec(
+            handle,
+            f"mkdir -p \"$(dirname {quoted_path})\" && : > {quoted_tmp}",
+            timeout_s=30.0,
+        )
+        if init_res.exit_code != 0 or init_res.timed_out:
+            raise RuntimeError(f"Failed to initialize upload '{remote_path}': {init_res.stderr}")
+        for offset in range(0, len(b64), chunk_size):
+            chunk = b64[offset : offset + chunk_size]
+            chunk_res = await self.exec(
+                handle,
+                f"printf '%s' {shlex.quote(chunk)} >> {quoted_tmp}",
+                timeout_s=30.0,
+            )
+            if chunk_res.exit_code != 0 or chunk_res.timed_out:
+                raise RuntimeError(f"Failed to stream chunk for '{remote_path}': {chunk_res.stderr}")
+        fin_res = await self.exec(
+            handle,
+            f"base64 -d < {quoted_tmp} > {quoted_path} && rm -f {quoted_tmp}",
+            timeout_s=30.0,
+        )
+        if fin_res.exit_code != 0 or fin_res.timed_out:
+            raise RuntimeError(f"Failed to decode uploaded '{remote_path}': {fin_res.stderr}")
 
     async def download_bytes(self, handle: SandboxHandle, remote_path: str) -> bytes:
         quoted_path = shlex.quote(remote_path)

@@ -428,8 +428,8 @@ class TrajectoryPacker:
             assert resp_topk_lps.shape == resp_topk_ids.shape
             assert resp_support_complete.shape == (resp_len,)
 
-        min_ver = min(t.sampling.policy_version for t in segment)
-        max_ver = max(t.sampling.policy_version for t in segment)
+        min_ver = min(t.sampling.effective_min_policy_version for t in segment)
+        max_ver = max(t.sampling.effective_max_policy_version for t in segment)
 
         return PackedSubTrajectory(
             episode_id=trajectory.meta.episode_id,

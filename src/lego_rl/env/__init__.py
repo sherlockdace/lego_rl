@@ -16,6 +16,8 @@ from lego_rl.env.protocol import (
     ToolSchema,
     TrajectorySummary,
     VerifyStatus,
+    parse_tool_arguments,
+    tools_to_openai,
 )
 from lego_rl.env.registry import EnvRegistry, default_env_registry
 from lego_rl.env.server import RemoteEnvClient, RemoteEnvGroupBuilder, RemoteEnvServer
@@ -56,4 +58,6 @@ __all__ = [
     "aggregate_metrics",
     "aggregate_metrics_by_domain",
     "default_env_registry",
+    "parse_tool_arguments",
+    "tools_to_openai",
 ]

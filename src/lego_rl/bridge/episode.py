@@ -23,6 +23,7 @@ from lego_rl.bridge.token_builder import (
     ConversationTokenBuilder,
     TokenizerProtocol,
     ensure_token_builder,
+    invoke_append_turn,
 )
 from lego_rl.env.protocol import (
     Environment,
@@ -31,6 +32,7 @@ from lego_rl.env.protocol import (
     TaskSpec,
     TrajectorySummary,
     VerifyStatus,
+    tools_to_openai,
 )
 from lego_rl.provenance.records import (
     Trajectory,
@@ -212,21 +214,7 @@ class EpisodeRunner:
 
         messages.extend(init_obs.messages)
         prompt_token_ids = self._token_builder.encode_messages(messages, tools=tools)
-        openai_tools = (
-            [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.parameters,
-                    },
-                }
-                for t in tools
-            ]
-            if tools
-            else None
-        )
+        openai_tools = tools_to_openai(tools)
 
         deadline = self._clock() + config.episode_timeout_s
         status = TrajectoryStatus.TRUNCATED_TURNS
@@ -293,12 +281,14 @@ class EpisodeRunner:
 
                 obs_messages = step_res.observation.messages
                 messages.extend(obs_messages)
-                token_update = self._token_builder.append_turn(
+                token_update = invoke_append_turn(
+                    self._token_builder,
                     sample_out.record.prompt_token_ids,
                     sample_out.record.gen_token_ids,
                     obs_messages,
                     stop_reason=sample_out.stop_reason,
                     history_messages=messages,
+                    tools=tools,
                 )
                 step_rewards.append(step_res.step_reward)
 

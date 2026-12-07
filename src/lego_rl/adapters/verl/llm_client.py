@@ -7,7 +7,6 @@ so pure-CPU contract tests run cleanly without GPU dependencies installed.
 
 from __future__ import annotations
 
-import json
 import uuid
 from typing import Any, Literal
 
@@ -17,7 +16,7 @@ from lego_rl.bridge.policy_client import (
     SamplingRequest,
 )
 from lego_rl.bridge.token_builder import TurnTokenUpdate
-from lego_rl.env.protocol import ToolCall, ToolSchema
+from lego_rl.env.protocol import ToolCall, ToolSchema, parse_tool_arguments, tools_to_openai
 from lego_rl.provenance.records import TurnSamplingRecord
 from lego_rl.provenance.store import ProvenanceStore
 
@@ -43,15 +42,7 @@ def _convert_verl_function_calls(fn_calls: Any) -> list[ToolCall]:
         name = getattr(fc, "name", None)
         if not name:
             continue
-        raw_args = getattr(fc, "arguments", "{}")
-        if isinstance(raw_args, str):
-            try:
-                parsed = json.loads(raw_args) if raw_args.strip() else {}
-            except json.JSONDecodeError:
-                parsed = {"raw": raw_args}
-        else:
-            parsed = raw_args
-        args = parsed if isinstance(parsed, dict) else {"value": parsed}
+        args = parse_tool_arguments(getattr(fc, "arguments", "{}"))
         call_id = getattr(fc, "tool_call_id", None) or f"call_{idx}_{uuid.uuid4().hex[:6]}"
         calls.append(ToolCall(id=str(call_id), name=str(name), arguments=args))
     return calls
@@ -100,6 +91,10 @@ class VerlPolicyClient(AbstractPolicyClient):
         extra_fields: dict[str, Any] = dict(getattr(output, "extra_fields", None) or {})
         raw_step = extra_fields.get("global_steps")
         policy_version = int(raw_step) if raw_step is not None else self._default_policy_version
+        raw_min_step = extra_fields.get("min_global_steps")
+        raw_max_step = extra_fields.get("max_global_steps")
+        min_policy_version = int(raw_min_step) if raw_min_step is not None else policy_version
+        max_policy_version = int(raw_max_step) if raw_max_step is not None else policy_version
 
         rollout_lps = (
             [float(x) for x in output.log_probs]
@@ -152,6 +147,8 @@ class VerlPolicyClient(AbstractPolicyClient):
             sequence_id=sequence_id,
             turn_index=turn_index,
             policy_version=policy_version,
+            min_policy_version=min_policy_version,
+            max_policy_version=max_policy_version,
             prompt_token_ids=list(request.prompt_token_ids),
             gen_token_ids=gen_ids,
             rollout_logprobs=rollout_lps,
@@ -178,11 +175,15 @@ class VerlPolicyClient(AbstractPolicyClient):
 
 
 class VerlContinuousTokenBuilder:
-    """Adapts ``verl``'s ``ContinuousTokenBuilder`` to ``ConversationTokenBuilder``."""
+    """Stateless adapter wrapping ``verl``'s ``ContinuousTokenBuilder``.
+
+    Concurrency safety: holds no per-episode mutable state (``tools`` is passed
+    explicitly per call) so a single instance can safely serve hundreds of
+    concurrent multi-domain rollout coroutines.
+    """
 
     def __init__(self, verl_builder: Any) -> None:
         self._builder = verl_builder
-        self._tools: list[dict[str, Any]] | None = None
 
     @classmethod
     def from_tokenizer(
@@ -207,29 +208,13 @@ class VerlContinuousTokenBuilder:
         )
         return cls(builder)
 
-    @staticmethod
-    def _to_openai_tools(tools: list[ToolSchema] | None) -> list[dict[str, Any]] | None:
-        if not tools:
-            return None
-        return [
-            {
-                "type": "function",
-                "function": {
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.parameters,
-                },
-            }
-            for t in tools
-        ]
-
     def encode_messages(
         self,
         messages: list[dict[str, Any]],
         tools: list[ToolSchema] | None = None,
     ) -> list[int]:
-        self._tools = self._to_openai_tools(tools)
-        return [int(t) for t in self._builder.build_initial_tokens(messages, tools=self._tools)]
+        openai_tools = tools_to_openai(tools)
+        return [int(t) for t in self._builder.build_initial_tokens(messages, tools=openai_tools)]
 
     def append_turn(
         self,
@@ -239,6 +224,7 @@ class VerlContinuousTokenBuilder:
         *,
         stop_reason: str = "stop",
         history_messages: list[dict[str, Any]] | None = None,
+        tools: list[ToolSchema] | None = None,
     ) -> TurnTokenUpdate:
         del stop_reason
         asst_merge = self._builder.merge_assistant_tokens(list(prev_prompt_ids), list(gen_token_ids))
@@ -255,7 +241,7 @@ class VerlContinuousTokenBuilder:
             prev_messages,
             list(history_messages),
             list(asst_merge.token_ids),
-            tools=self._tools,
+            tools=tools_to_openai(tools),
         )
         next_ids = [int(t) for t in ctx_merge.token_ids]
         prefix = list(prev_prompt_ids) + list(gen_token_ids)

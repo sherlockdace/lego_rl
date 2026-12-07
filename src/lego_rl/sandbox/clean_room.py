@@ -28,7 +28,7 @@ from lego_rl.env.protocol import (
     TrajectorySummary,
     VerifyStatus,
 )
-from lego_rl.sandbox.harbor import (
+from lego_rl.sandbox.shell import (
     BASH_TOOL_SCHEMA,
     execute_bash_tool_calls,
     upload_hidden_tests,

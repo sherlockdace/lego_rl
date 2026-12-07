@@ -6,7 +6,22 @@
 
 `lego-rl` 旨在以**零魔改、薄适配、职责纯净**的方式，将**完全解耦的 RL 环境、多维打分器（Verifier）与大规模沙箱集群**优雅地融合进新版 **`verl`** 训练框架，原生保障 Token-In-Token-Out (TITO) 一致性与采样元数据无损透传，同时把所有 RL 算法（PPO / GRPO / Rollout IS / Score Centering 等）100% 留给上游 `verl`。
 
-> **当前阶段**：Phase 0–3 核心架构与纯 CPU 可验证模块已全部落地（`env`、`provenance`、`bridge`、`sandbox`、`adapters.verl`）。完整设计文档沉淀在 [`docs/`](docs/)，对应路线图见 [`docs/06-verl-integration-and-roadmap.md`](docs/06-verl-integration-and-roadmap.md)。
+> **当前阶段**：Phase 0–3 核心架构与纯 CPU 可验证模块（`env`、`provenance`、`bridge`、`sandbox`、`adapters.verl`）已全部落地并通过契约测试。首次使用请直接阅读 [**快速上手与自定义 Environment 集成指南**](docs/00-quickstart-and-env-guide.md)。
+
+---
+
+## 快速开始
+
+```bash
+git clone https://github.com/sherlockdace/lego_rl.git
+cd lego_rl
+
+uv sync                # 轻量安装核心依赖（无需 torch / verl / ray）
+uv run pytest          # 运行全量纯 CPU 单元与契约测试
+```
+
+按需安装可选扩展：`uv sync --extra harbor` | `uv sync --extra verl` | `uv sync --extra k8s`。  
+完整的自定义 `Environment` 接入（进程内 / 沙箱防作弊 / `RemoteEnvServer`）、离线 API 评测（[`examples/eval_with_deepseek_api.py`](examples/eval_with_deepseek_api.py)）以及 `verl` V1 训练启动步骤（[`examples/verl_v1_grpo_recipe.yaml`](examples/verl_v1_grpo_recipe.yaml)），请直接查阅 [`docs/00-quickstart-and-env-guide.md`](docs/00-quickstart-and-env-guide.md)。
 
 ---
 
@@ -72,6 +87,7 @@ flowchart TB
 
 | 文档 | 内容说明 |
 | :--- | :--- |
+| [`docs/00-quickstart-and-env-guide.md`](docs/00-quickstart-and-env-guide.md) | **新手必读**：5 分钟快速上手、3 种自定义 `Environment` 集成实战、`RemoteEnvServer` 与 `verl` V1 训练接入指南 |
 | [`docs/01-research-and-landscape.md`](docs/01-research-and-landscape.md) | 业界方案深度调研（`verl` / `uni-agent` / `NeMo-Gym` / `Tinker` / `MAI-2 Rocket` / `Harbor`）、原始想法逐条验证与 Borrow-vs-Skip 边界 |
 | [`docs/02-system-architecture.md`](docs/02-system-architecture.md) | 三层解耦总体架构、多轮 Rollout 时序图、包依赖红线、组级拖尾治理与 `infra_error` 隔离 |
 | [`docs/03-environment-and-reward-protocol.md`](docs/03-environment-and-reward-protocol.md) | 完全解耦的 `Environment`、`EnvGroupBuilder`、`Remote Env Server` 协议与可组合 `Verifier` 设计 |

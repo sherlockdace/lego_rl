@@ -18,7 +18,7 @@ from lego_rl.bridge.token_builder import (
     SimpleUTF8Tokenizer,
     TokenizerProtocol,
 )
-from lego_rl.env.protocol import Action, ToolCall
+from lego_rl.env.protocol import Action, ToolCall, parse_tool_arguments
 from lego_rl.provenance.records import TurnSamplingRecord
 from lego_rl.provenance.store import ProvenanceStore
 
@@ -50,13 +50,7 @@ class HermesToolParser:
                 continue
             if not isinstance(payload, dict) or "name" not in payload:
                 continue
-            raw_args = payload.get("arguments", {})
-            if isinstance(raw_args, str):
-                try:
-                    raw_args = json.loads(raw_args)
-                except json.JSONDecodeError:
-                    raw_args = {"raw": raw_args}
-            args = raw_args if isinstance(raw_args, dict) else {"value": raw_args}
+            args = parse_tool_arguments(payload.get("arguments", {}))
             calls.append(
                 ToolCall(
                     id=str(payload.get("id") or f"call_{idx}_{uuid.uuid4().hex[:6]}"),

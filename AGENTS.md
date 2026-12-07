@@ -27,6 +27,7 @@ This document defines the architectural invariants, package boundaries, and engi
 
 Before designing or implementing any component, read the corresponding design document in `docs/`:
 
+0. [`docs/00-quickstart-and-env-guide.md`](docs/00-quickstart-and-env-guide.md) — Beginner quickstart, custom `Environment` / `Verifier` / `RemoteEnvServer` integration recipes, and `verl` V1 launch checklist.
 1. [`docs/01-research-and-landscape.md`](docs/01-research-and-landscape.md) — Landscape analysis (`verl`, `uni-agent`, `NeMo-Gym`, `Tinker`, `MAI-2 Rocket`, `Harbor`) & Borrow-vs-Skip boundaries.
 2. [`docs/02-system-architecture.md`](docs/02-system-architecture.md) — Three-plane separation, end-to-end sequence flow, package layout, straggler control, and fault isolation.
 3. [`docs/03-environment-and-reward-protocol.md`](docs/03-environment-and-reward-protocol.md) — `Environment`, `EnvGroupBuilder`, `Remote Env Server`, and composable `Verifier` contracts.
@@ -78,12 +79,12 @@ lego_rl/
 ├── docs/                      # Architecture RFCs & design specifications
 └── src/
     └── lego_rl/
-        ├── env/               # Pure Environment, EnvGroupBuilder, Verifier, Remote Env Server
-        ├── sandbox/           # SandboxProvider SPI, LocalSubprocess, Harbor, CodePool, K8s WarmPool
+        ├── env/               # Pure Environment, EnvGroupBuilder, Verifier, LLMJudge, RemoteEnvServer
+        ├── sandbox/           # SandboxProvider SPI, shell helpers, Harbor, CleanRoom, CodePool, WarmPool, K8s
         ├── provenance/        # TurnSamplingRecord, PluginTensorRegistry, optional ProvenanceStore
-        ├── bridge/            # EpisodeRunner, GroupRolloutCoordinator, TokenBuilder, Packer, EvalRunner, HarnessProxy
+        ├── bridge/            # EpisodeRunner, GroupRolloutCoordinator, TokenBuilder, Packer, EvalRunner, OpenAIClient, HarnessProxy
         └── adapters/
-            └── verl/          # Thin, zero-fork verl V1 data-plane adapter (manager, llm_client, converter, factory)
+            └── verl/          # Thin, zero-fork verl V1 data-plane adapter (manager, tq_backend, llm_client, converter, factory)
 ```
 
 ---

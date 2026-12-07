@@ -127,32 +127,40 @@ sequenceDiagram
 
 ```text
 src/lego_rl/
-├── env/                  # [纯净层] 零 verl / 零 torch / 零 ray 依赖
+├── env/                  # [纯净层] 零 verl / 零 torch / 零 ray / 零 numpy 依赖
 │   ├── protocol.py       # Environment, EnvGroupBuilder, TaskSpec, Observation, Action, RewardResult
-│   ├── server.py         # Remote Env Server (FastAPI/Starlette/gRPC) 与 RemoteEnvClient
-│   ├── verifier.py       # Verifier 基类、组合式 Rubric、指标聚合
-│   └── registry.py       # 环境与任务注册表
+│   ├── server.py         # RemoteEnvServer (FastAPI) 与 RemoteEnvClient / RemoteEnvGroupBuilder
+│   ├── verifier.py       # Verifier 基类、CompositeVerifier（加权/门控）、指标聚合
+│   ├── judge.py          # 异步 LLMJudgeVerifier（独立 Judge Endpoint）
+│   ├── registry.py       # 环境与任务分域注册表
+│   └── examples.py       # 内置纯 CPU 示例环境（CalculatorMathEnv）
 ├── sandbox/              # [沙箱层] 零 verl / 零 torch 依赖
-│   ├── spi.py            # SandboxProvider SPI, SandboxSpec, SandboxHandle, ExecResult
-│   ├── harbor.py         # HarborSandboxProvider & HarborTaskAdapter (optional extra)
-│   ├── pool_client.py    # Remote WarmPool Broker / SandboxFusion Client
-│   └── k8s.py            # K8sWarmPoolProvider (optional extra)
-├── provenance/           # [算法元数据层] 仅依赖 numpy / 标准库（可选 ray/torch）
+│   ├── spi.py            # SandboxProvider SPI、SandboxSpec/Handle/ExecResult、LocalSubprocessSandboxProvider
+│   ├── shell.py          # 通用 bash 工具执行与隐藏测试上传辅助函数
+│   ├── harbor.py         # HarborSandboxProvider & HarborTaskAdapter / HarborTaskEnvironment
+│   ├── clean_room.py     # CleanRoomArtifactVerifier & CleanRoomCodingEnvironment（洁净室防作弊）
+│   ├── code_pool.py      # StatelessCodePoolProvider（Tier-1 SandboxFusion 协议）
+│   ├── warm_pool.py      # WarmPoolBroker（预热池/限流/Lease Reaper/Prometheus）与 WarmPoolSandboxProvider
+│   └── k8s.py            # 加固型 K8sSandboxProvider（gVisor/Kata + Default-Deny Egress）
+├── provenance/           # [采样元数据层] 仅依赖 pydantic + numpy + 标准库
 │   ├── records.py        # TurnSamplingRecord, Trajectory, TrajectoryGroup, ProvenanceRef
-│   ├── store.py          # ProvenanceStore 接口（Memory / RayObjectStore / TransferQueue）
-│   └── schema.py         # Plugin Tensor Registry（声明对齐与 padding 规则）
+│   ├── store.py          # 可选侧车 ProvenanceStore 与 MemoryProvenanceStore（UTC TTL + step GC）
+│   └── schema.py         # PluginTensorRegistry（声明响应对齐与 padding 规则）
 ├── bridge/               # [编排桥接层] 独立于具体 trainer，依赖 env + provenance
 │   ├── episode.py        # EpisodeRunner（单条轨迹异步多轮执行、超时重试、Provenance 防泄漏）
 │   ├── coordinator.py    # GroupRolloutCoordinator（组级协程并发调度、早停、故障与陈旧度治理）
-│   ├── policy_client.py  # AbstractPolicyClient（TITO 采样抽象）与 ToolParser 解耦协议
+│   ├── policy_client.py  # AbstractPolicyClient、ToolParser（HermesToolParser）、MockPolicyClient
+│   ├── openai_client.py  # OpenAIPolicyClient（DeepSeek / OpenAI / vLLM 离线评测客户端）
 │   ├── token_builder.py  # ConversationTokenBuilder（只追加新观察 delta token，绝不重分词历史生成）
-│   ├── packer.py         # TrajectoryPacker（mask 对齐、TurnSpan、多子轨迹拆分）
-│   └── harness_proxy.py  # 可选：黑盒外部 Agent Harness 的本地 Token-Tracking Proxy
+│   ├── packer.py         # TrajectoryPacker（mask 对齐、routed_experts/topk 对齐、多子轨迹拆分）
+│   ├── eval_runner.py    # EvalRunner（离线批量并发评测与分域指标报告）
+│   └── harness_proxy.py  # LocalHarnessProxy（黑盒外部 Agent 的本地 Token-Tracking Proxy）
 └── adapters/             # [框架适配层] 唯一允许 import verl / torch / ray 的目录（纯数据面透传，不含 RL 算法）
     └── verl/
-        ├── manager.py    # LegoAgentLoopManager（对接 agent_loop_manager_class 与 TransferQueue）
-        ├── llm_client.py # VerlPolicyClient（对接 LLMServerClient）与 VerlContinuousTokenBuilder
-        ├── converter.py  # Trajectory -> TransferQueue(tq_schema) 变长 TensorDict 转换器
+        ├── manager.py    # LegoAgentLoopManager & LegoRolloutWorker（对接 agent_loop_manager_class）
+        ├── tq_backend.py # TransferQueueBackend、VerlTransferQueueBackend 与 InMemoryTransferQueueBackend
+        ├── llm_client.py # VerlPolicyClient（对接 LLMServerClient）与无状态 VerlContinuousTokenBuilder
+        ├── converter.py  # VerlTrajectoryConverter（PackedSubTrajectory -> tq_schema 变长 TensorDict）
         └── factory.py    # 默认 Hydra Worker 装配器（Ray / Local CPU 双模式）
 ```
 

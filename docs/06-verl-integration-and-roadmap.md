@@ -50,33 +50,41 @@
 `lego-rl` 的名字源于其像乐高一样自由组合四个正交维度，互不耦合：
 
 ```yaml
-# 配置结构示意（与 verl Hydra 配置无缝组合）
+# 实际可用的 Hydra 配置结构（对应 src/lego_rl/adapters/verl/factory.py 与 examples/verl_v1_grpo_recipe.yaml）
+# 通过 verl CLI 传入时，顶层新增节点使用 `+lego_rl...` 覆盖语法：
+actor_rollout_ref:
+  rollout:
+    agent:
+      num_workers: 4
+      agent_loop_manager_class: lego_rl.adapters.verl.manager.LegoAgentLoopManager
+
 lego_rl:
+  tool_parser: "hermes"                 # 复用 verl 原生 ToolParser（hermes / qwen / deepseek / ...）
   environment:
-    type: "remote_http"                 # "in_process" | "remote_http" | "harbor_task"
+    type: "remote_http"                 # "calculator_math" | "remote_http" | "harbor_task" | "clean_room_coding" | "custom"
     endpoint: "http://env-server:8080"
-    group_builder: "default_grpo"
+    use_task_id_only: true
   sandbox:
-    provider: "harbor"                  # "none" | "harbor" | "code_pool" | "k8s_warm_pool"
+    provider: "harbor"                  # "local" | "harbor" | "code_pool" | "warm_pool" | "k8s"
     backend: "modal"                    # harbor: docker | modal | daytona
-    lease_ttl_s: 600
-    acquire_timeout_s: 60
   rollout:
     group_size: 8
-    min_group_size: 6                   # Partial-group fallback 阈值
+    min_group_size: 6                   # Partial-Group Fallback 阈值
     max_turns: 30
-    episode_timeout_s: 900
+    reset_timeout_s: 60.0
+    step_timeout_s: 30.0
+    verify_timeout_s: 120.0
+    episode_timeout_s: 900.0
     max_staleness: 4                    # 半异步陈旧度上限
     infra_error_retries: 2              # infra_error 自动重试，严禁当 0 分
   provenance:
     record_rollout_logprobs: true
-    record_sampling_logprobs: true      # 供 StableReinforce / 无偏 IS 使用
-    record_stability_info: true         # 写入 Sidecar ProvenanceStore
-    store_backend: "ray_object_store"   # "memory" | "ray_object_store" | "transfer_queue"
-    ttl_s: 1800
+    record_sampling_logprobs: true
+    record_stability_info: false        # 仅在需要 TransferQueue 之外的外部侧车存储时开启
+    ttl_s: 1800.0
 ```
 
-只要更换配置中的任意一块积木（例如把 `sandbox.provider` 从 `harbor` 换成 `k8s_warm_pool`，或把 `environment.type` 从 `in_process` 换成 `remote_http`），其余三层代码**零修改**。
+只要更换配置中的任意一块积木（例如把 `sandbox.provider` 从 `local` / `harbor` 换成 `warm_pool` / `k8s`，或把 `environment.type` 从 `harbor_task` 换成 `clean_room_coding` / `remote_http`），其余三层代码**零修改**。
 
 ---
 
@@ -117,7 +125,7 @@ lego_rl:
   - `lego_rl.sandbox`（`SandboxProvider` SPI + `LocalSubprocessSandboxProvider` + `HarborSandboxProvider` + `HarborTaskAdapter` 防作弊 Post-Rollout Test Injection）；
   - `lego_rl.bridge.eval_runner`（离线批量 Eval 与分域指标汇总）、`OpenAIPolicyClient`（已实测 DeepSeek 官方 API）与 `LocalHarnessProxy`（本地 Token-Tracking Proxy）。
 
-### Phase 2（核心已完成）：`verl` 原生多轮张量直通与生产级 Verifier（纯本职收口，不越界写算法）
+### Phase 2（已完成）：`verl` 原生多轮张量直通与生产级 Verifier（纯本职收口，不越界写算法）
 - **已交付**：
   - **原生多轮张量直通 `TransferQueue`**：在 `TurnSamplingRecord` / `TrajectoryPacker` / `VerlTrajectoryConverter` 中补齐 `verl` 原生 `routed_experts` 与多轮 `rollout_topk_ids` / `rollout_topk_log_probs` / `rollout_support_complete` 的对齐透传（精确对齐 `prompt_length - 1` 预测位偏移，零算法代码，直接交由上游 `verl` 的 `score_centering.py` 与 Router Replay 消费）；
   - **防作弊模式 2（Clean-Room Artifact Verification）**：[`CleanRoomArtifactVerifier` / `CleanRoomCodingEnvironment`](../src/lego_rl/sandbox/clean_room.py) 提取纯 `git diff` patch 后立刻释放 rollout 沙箱，并在全新洁净室沙箱中运行隐藏测试；

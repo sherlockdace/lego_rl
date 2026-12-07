@@ -24,12 +24,14 @@ from lego_rl.adapters.verl.llm_client import (
     VerlPolicyClient,
 )
 from lego_rl.adapters.verl.manager import (
-    InMemoryTransferQueueBackend,
     LegoAgentLoopManager,
     LegoRolloutWorker,
+    prompt_dict_to_task_spec,
+)
+from lego_rl.adapters.verl.tq_backend import (
+    InMemoryTransferQueueBackend,
     TransferQueueBackend,
     VerlTransferQueueBackend,
-    prompt_dict_to_task_spec,
 )
 
 __all__ = [

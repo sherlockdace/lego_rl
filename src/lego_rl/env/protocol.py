@@ -7,8 +7,9 @@ Architectural invariant: ``lego_rl.env`` MUST NOT import ``verl``, ``torch``,
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from enum import Enum
+import json
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -28,6 +29,39 @@ class ToolSchema(BaseModel):
     name: str
     description: str
     parameters: dict[str, Any] = Field(default_factory=dict)
+
+    def to_openai_dict(self) -> dict[str, Any]:
+        """Serialize this tool schema into OpenAI function-calling wire format."""
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.parameters,
+            },
+        }
+
+
+def tools_to_openai(tools: Sequence[ToolSchema] | None) -> list[dict[str, Any]] | None:
+    """Convert ``ToolSchema`` items into OpenAI ``tools`` list (or ``None`` if empty)."""
+    if not tools:
+        return None
+    return [t.to_openai_dict() for t in tools]
+
+
+def parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
+    """Normalize raw JSON-string or mapping tool arguments into a plain ``dict``."""
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if not stripped:
+            return {}
+        try:
+            parsed: Any = json.loads(stripped)
+        except json.JSONDecodeError:
+            return {"raw": raw_args}
+    else:
+        parsed = raw_args
+    return parsed if isinstance(parsed, dict) else {"value": parsed}
 
 
 class TaskSpec(BaseModel):

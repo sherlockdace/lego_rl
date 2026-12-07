@@ -6,7 +6,28 @@ English | [简体中文](README_CN.md)
 
 `lego-rl` is a lightweight, composable integration layer designed to cleanly fuse **completely decoupled RL environments and large-scale execution sandboxes** with the **latest `verl` training runtime**—without forking `verl`, duplicating RL training algorithms, or sacrificing Token-In-Token-Out (TITO) fidelity.
 
-> **Project Status**: Phases 0–3 core architecture and pure-CPU verifiable modules are implemented (`env`, `provenance`, `bridge`, `sandbox`, `adapters.verl`). Specifications live in [`docs/`](docs/) and follow [`docs/06-verl-integration-and-roadmap.md`](docs/06-verl-integration-and-roadmap.md).
+> **Project Status**: Phases 0–3 core architecture and pure-CPU verifiable modules are implemented (`env`, `provenance`, `bridge`, `sandbox`, `adapters.verl`). New users should start with [`docs/00-quickstart-and-env-guide.md`](docs/00-quickstart-and-env-guide.md).
+
+---
+
+## Quick Start
+
+```bash
+# 1. Install core dependencies (Python >= 3.12, uv-native)
+uv sync
+
+# 2. Run the full pure-CPU unit & contract test suite
+uv run pytest -v
+
+# 3. Install optional extras as needed
+uv sync --extra harbor   # Harbor / Docker / Modal sandbox integration
+uv sync --extra k8s      # Kubernetes Pod / gVisor / Kata sandbox integration
+uv sync --extra verl     # Upstream verl V1 training runtime integration
+```
+
+- **5-Minute Onboarding & Custom Environment Guide**: [`docs/00-quickstart-and-env-guide.md`](docs/00-quickstart-and-env-guide.md)
+- **Offline Evaluation Example (OpenAI-Compatible API)**: [`examples/eval_with_deepseek_api.py`](examples/eval_with_deepseek_api.py)
+- **`verl` V1 Training Recipe Template**: [`examples/verl_v1_grpo_recipe.yaml`](examples/verl_v1_grpo_recipe.yaml)
 
 ---
 
@@ -72,6 +93,7 @@ flowchart TB
 
 | Document | Description |
 | :--- | :--- |
+| [`docs/00-quickstart-and-env-guide.md`](docs/00-quickstart-and-env-guide.md) | **Beginner Onboarding & Custom Environment Guide**: 5-minute quickstart, 3 environment integration patterns (in-process, anti-hacking sandbox, Remote Env Server), and `verl` V1 launch guide |
 | [`docs/01-research-and-landscape.md`](docs/01-research-and-landscape.md) | Research synthesis (`verl`, `uni-agent`, `NeMo-Gym`, `Tinker`, `MAI-2 Rocket`, `Harbor`), hypothesis validation, and Borrow-vs-Skip boundaries |
 | [`docs/02-system-architecture.md`](docs/02-system-architecture.md) | Three-plane architecture, end-to-end sequence flow, package dependency rules, straggler control, and `infra_error` isolation |
 | [`docs/03-environment-and-reward-protocol.md`](docs/03-environment-and-reward-protocol.md) | Decoupled `Environment`, `EnvGroupBuilder`, `Remote Env Server` protocol, and composable `Verifier` / reward design |

@@ -13,6 +13,7 @@ Design invariant:
 
 from __future__ import annotations
 
+import inspect
 import json
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
@@ -65,6 +66,7 @@ class ConversationTokenBuilder(Protocol):
         *,
         stop_reason: str = "stop",
         history_messages: list[dict[str, Any]] | None = None,
+        tools: list[ToolSchema] | None = None,
     ) -> TurnTokenUpdate: ...
 
     def decode(self, token_ids: list[int]) -> str: ...
@@ -91,7 +93,9 @@ class _LegacyTokenizerAdapter:
         *,
         stop_reason: str = "stop",
         history_messages: list[dict[str, Any]] | None = None,
+        tools: list[ToolSchema] | None = None,
     ) -> TurnTokenUpdate:
+        del stop_reason, history_messages, tools
         obs_ids = self._tokenizer.encode_observation(obs_messages)
         return TurnTokenUpdate(
             obs_token_ids=obs_ids,
@@ -109,6 +113,27 @@ def ensure_token_builder(
     if isinstance(tokenizer_or_builder, ConversationTokenBuilder):
         return tokenizer_or_builder
     return _LegacyTokenizerAdapter(tokenizer_or_builder)
+
+
+def invoke_append_turn(
+    builder: ConversationTokenBuilder,
+    prev_prompt_ids: list[int],
+    gen_token_ids: list[int],
+    obs_messages: list[dict[str, Any]],
+    *,
+    stop_reason: str = "stop",
+    history_messages: list[dict[str, Any]] | None = None,
+    tools: list[ToolSchema] | None = None,
+) -> TurnTokenUpdate:
+    """Invoke ``builder.append_turn``, passing ``tools`` when supported by the implementation."""
+    params = inspect.signature(builder.append_turn).parameters
+    kwargs: dict[str, Any] = {
+        "stop_reason": stop_reason,
+        "history_messages": history_messages,
+    }
+    if "tools" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        kwargs["tools"] = tools
+    return builder.append_turn(prev_prompt_ids, gen_token_ids, obs_messages, **kwargs)
 
 
 class SimpleUTF8TokenBuilder:
@@ -140,7 +165,9 @@ class SimpleUTF8TokenBuilder:
         *,
         stop_reason: str = "stop",
         history_messages: list[dict[str, Any]] | None = None,
+        tools: list[ToolSchema] | None = None,
     ) -> TurnTokenUpdate:
+        del stop_reason, history_messages, tools
         obs_ids = self.encode_observation(obs_messages)
         return TurnTokenUpdate(
             obs_token_ids=obs_ids,

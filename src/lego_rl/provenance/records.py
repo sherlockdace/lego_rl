@@ -32,6 +32,8 @@ class TurnSamplingRecord(BaseModel):
     sequence_id: str
     turn_index: int
     policy_version: int
+    min_policy_version: int | None = None
+    max_policy_version: int | None = None
     prompt_token_ids: list[int]
     gen_token_ids: list[int]
     rollout_logprobs: list[float] | None = None
@@ -80,6 +82,14 @@ class TurnSamplingRecord(BaseModel):
                     f"support_complete shape {sc_arr.shape} != ({n},)."
                 )
         return self
+
+    @property
+    def effective_min_policy_version(self) -> int:
+        return self.min_policy_version if self.min_policy_version is not None else self.policy_version
+
+    @property
+    def effective_max_policy_version(self) -> int:
+        return self.max_policy_version if self.max_policy_version is not None else self.policy_version
 
 
 class TrajectoryStatus(str, Enum):
@@ -144,13 +154,13 @@ class Trajectory(BaseModel):
     def min_policy_version(self) -> int | None:
         if not self.turns:
             return None
-        return min(turn.sampling.policy_version for turn in self.turns)
+        return min(turn.sampling.effective_min_policy_version for turn in self.turns)
 
     @property
     def max_policy_version(self) -> int | None:
         if not self.turns:
             return None
-        return max(turn.sampling.policy_version for turn in self.turns)
+        return max(turn.sampling.effective_max_policy_version for turn in self.turns)
 
     @property
     def total_step_reward(self) -> float:

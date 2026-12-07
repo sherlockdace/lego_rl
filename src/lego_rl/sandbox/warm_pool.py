@@ -120,17 +120,22 @@ class WarmPoolBroker:
         max_active_sandboxes: int = 256,
         warm_pool_targets: dict[str, int] | None = None,
         reaper_interval_s: float = 5.0,
+        prewarm_concurrency: int = 8,
         clock: Callable[[], float] = time.time,
     ) -> None:
         if max_active_sandboxes <= 0:
             raise ValueError(f"max_active_sandboxes must be positive, got {max_active_sandboxes}")
+        if prewarm_concurrency <= 0:
+            raise ValueError(f"prewarm_concurrency must be positive, got {prewarm_concurrency}")
         self._backend = backend
         self._max_active = max_active_sandboxes
         self._warm_targets: dict[str, int] = dict(warm_pool_targets or {})
         self._reaper_interval_s = reaper_interval_s
+        self._prewarm_concurrency = prewarm_concurrency
         self._clock = clock
 
         self._active: dict[str, _LeasedSandbox] = {}
+        self._inflight_acquires: int = 0
         self._warm_pools: dict[str, deque[tuple[SandboxHandle, SandboxSpec]]] = {}
         self.metrics = WarmPoolMetrics()
         self.app = self._build_app()
@@ -150,19 +155,26 @@ class WarmPoolBroker:
         *,
         base_spec: SandboxSpec | None = None,
     ) -> int:
-        """Pre-provision standby sandboxes for ``image`` up to ``count``."""
+        """Pre-provision standby sandboxes for ``image`` up to ``count`` concurrently."""
         pool = self._warm_pools.setdefault(image, deque())
-        created = 0
+        needed = max(0, count - len(pool))
+        if needed == 0:
+            return 0
         spec = (
             base_spec.model_copy(update={"image": image})
             if base_spec is not None
             else SandboxSpec(image=image, network_mode="none")
         )
-        while len(pool) < count:
-            handle = await self._backend.acquire(spec)
+        sem = asyncio.Semaphore(self._prewarm_concurrency)
+
+        async def _acquire_one() -> SandboxHandle:
+            async with sem:
+                return await self._backend.acquire(spec)
+
+        handles = await asyncio.gather(*(_acquire_one() for _ in range(needed)))
+        for handle in handles:
             pool.append((handle, spec))
-            created += 1
-        return created
+        return len(handles)
 
     async def prefetch_images(self, images: Sequence[str], *, count_per_image: int = 1) -> int:
         """Warm standby sandboxes for an upcoming batch's images."""
@@ -239,38 +251,43 @@ class WarmPoolBroker:
         @app.post("/v1/sandboxes/acquire", response_model=SandboxHandle)
         async def acquire(req: AcquireSandboxRequest) -> SandboxHandle:
             await self.reap_expired()
-            if len(self._active) >= self._max_active:
+            if len(self._active) + self._inflight_acquires >= self._max_active:
                 self.metrics.infra_errors += 1
                 raise HTTPException(
                     status_code=503,
                     detail=f"WarmPoolBroker backpressure: {self._max_active} active sandboxes.",
                 )
 
+            # Reserve capacity slot BEFORE any await to prevent concurrent cold-start overshoot.
+            self._inflight_acquires += 1
             start = time.monotonic()
-            pool = self._warm_pools.get(req.spec.image)
             try:
+                pool = self._warm_pools.get(req.spec.image)
                 if pool:
                     backend_handle, _ = pool.popleft()
                     self.metrics.warm_pool_hits += 1
                 else:
                     backend_handle = await self._backend.acquire(req.spec, timeout_s=req.timeout_s)
                     self.metrics.warm_pool_misses += 1
+
+                elapsed_ms = (time.monotonic() - start) * 1000.0
+                self.metrics.acquire_total += 1
+                self.metrics.total_acquire_latency_ms += elapsed_ms
+
+                broker_id = f"wp-{uuid.uuid4().hex[:12]}"
+                expires_at = self._clock() + req.spec.lease_ttl_s
+                self._active[broker_id] = _LeasedSandbox(
+                    broker_id=broker_id,
+                    backend_handle=backend_handle,
+                    spec=req.spec,
+                    expires_at=expires_at,
+                )
             except Exception as exc:
                 self.metrics.infra_errors += 1
                 raise HTTPException(status_code=500, detail=f"Sandbox acquire failed: {exc}") from exc
+            finally:
+                self._inflight_acquires -= 1
 
-            elapsed_ms = (time.monotonic() - start) * 1000.0
-            self.metrics.acquire_total += 1
-            self.metrics.total_acquire_latency_ms += elapsed_ms
-
-            broker_id = f"wp-{uuid.uuid4().hex[:12]}"
-            expires_at = self._clock() + req.spec.lease_ttl_s
-            self._active[broker_id] = _LeasedSandbox(
-                broker_id=broker_id,
-                backend_handle=backend_handle,
-                spec=req.spec,
-                expires_at=expires_at,
-            )
             return SandboxHandle(
                 sandbox_id=broker_id,
                 provider="warm_pool",
