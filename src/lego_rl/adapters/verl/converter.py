@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -59,6 +60,42 @@ def _to_backend_array(arr: np.ndarray, *, torch_mod: Any | None) -> Any:
     if torch_mod is not None:
         return torch_mod.from_numpy(np.ascontiguousarray(arr))
     return arr
+
+
+def _pad_rollout_topk_for_verl(
+    response_topk_ids: np.ndarray,
+    response_topk_logprobs: np.ndarray,
+    response_support_complete: np.ndarray | None,
+    *,
+    prompt_length: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pad response top-k sampler heads to exact ``verl.trainer.ppo.score_centering`` layout.
+
+    Response token ``r`` is predicted by logits row ``prompt_length - 1 + r``;
+    all other rows (prompt prefix, trailing row, and env-obs rows) carry the
+    uniform dummy head with ``support_complete=True``.
+    """
+    ids = np.asarray(response_topk_ids, dtype=np.int32)
+    lps = np.asarray(response_topk_logprobs, dtype=np.float32)
+    response_length, k = ids.shape
+    total_length = prompt_length + response_length
+
+    full_ids = np.broadcast_to(np.arange(k, dtype=np.int32), (total_length, k)).copy()
+    full_lps = np.full((total_length, k), -math.log(k), dtype=np.float32)
+    full_complete = np.ones(total_length, dtype=np.bool_)
+
+    if prompt_length > 0 and response_length > 0:
+        start = prompt_length - 1
+        full_ids[start : start + response_length] = ids
+        full_lps[start : start + response_length] = lps
+        if response_support_complete is not None:
+            full_complete[start : start + response_length] = np.asarray(
+                response_support_complete, dtype=np.bool_
+            )
+        else:
+            full_complete[start : start + response_length] = False
+
+    return full_ids, full_lps, full_complete
 
 
 class VerlTrajectoryConverter:
@@ -148,6 +185,23 @@ class VerlTrajectoryConverter:
                 np.asarray(sub.rollout_logprobs, dtype=np.float32),
                 torch_mod=self._torch,
             )
+
+        if sub.routed_experts is not None:
+            fields["routed_experts"] = _to_backend_array(
+                np.asarray(sub.routed_experts, dtype=np.int16),
+                torch_mod=self._torch,
+            )
+
+        if sub.response_topk_ids is not None and sub.response_topk_logprobs is not None:
+            full_ids, full_lps, full_complete = _pad_rollout_topk_for_verl(
+                sub.response_topk_ids,
+                sub.response_topk_logprobs,
+                sub.response_support_complete,
+                prompt_length=len(prompts),
+            )
+            fields["rollout_topk_ids"] = _to_backend_array(full_ids, torch_mod=self._torch)
+            fields["rollout_topk_log_probs"] = _to_backend_array(full_lps, torch_mod=self._torch)
+            fields["rollout_support_complete"] = _to_backend_array(full_complete, torch_mod=self._torch)
 
         rm_scores = self._build_rm_scores(sub)
         if rm_scores is not None:

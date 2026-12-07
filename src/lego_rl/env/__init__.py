@@ -1,6 +1,7 @@
 """Pure, framework-agnostic RL environment, verifier, and remote server package."""
 
 from lego_rl.env.examples import CalculatorMathEnv
+from lego_rl.env.judge import JudgePromptBuilder, LLMJudgeVerifier
 from lego_rl.env.protocol import (
     Action,
     DefaultEnvGroupBuilder,
@@ -36,6 +37,8 @@ __all__ = [
     "EnvGroupBuilder",
     "EnvRegistry",
     "Environment",
+    "JudgePromptBuilder",
+    "LLMJudgeVerifier",
     "Observation",
     "RemoteEnvClient",
     "RemoteEnvGroupBuilder",

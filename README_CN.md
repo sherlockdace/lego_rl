@@ -86,5 +86,5 @@ flowchart TB
 
 - **Phase 0（已完成）— 纯 CPU 契约与核心桥接层**：落地 `lego_rl.env`、`lego_rl.provenance`、`lego_rl.bridge`，通过纯 CPU 单测与包依赖边界校验。
 - **Phase 1（已完成）— 新版 `verl` V1 适配、Harbor 与离线评测**：落地 `LegoAgentLoopManager`（`TransferQueue`/`tq_schema`）、`VerlPolicyClient` (TITO)、`VerlContinuousTokenBuilder`、`HarborSandboxProvider`、`LocalHarnessProxy`、`EvalRunner` 与 `OpenAIPolicyClient`。
-- **Phase 2（规划中）— 原生多轮张量直通与生产级 Verifier**：补齐 `routed_experts` 与多轮 `rollout_topk_*` 对齐直通 `TransferQueue`（零算法代码）、Clean-Room 洁净室产物验证与异步 `LLMJudgeVerifier`。
+- **Phase 2（已完成）— 原生多轮张量直通与生产级 Verifier**：补齐 `routed_experts` 与多轮 `rollout_topk_*` 对齐直通 `TransferQueue`（零算法代码）、`CleanRoomCodingEnvironment` 洁净室产物验证与异步 `LLMJudgeVerifier`。
 - **Phase 3（规划中）— 生产级大规模沙箱集群**：接入 Tier-1 无状态代码池（SandboxFusion）与 `K8sWarmPoolProvider`（gVisor/Kata、默认断网、Lease Reaper、Prometheus 监控）。

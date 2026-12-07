@@ -117,16 +117,12 @@ lego_rl:
   - `lego_rl.sandbox`（`SandboxProvider` SPI + `LocalSubprocessSandboxProvider` + `HarborSandboxProvider` + `HarborTaskAdapter` 防作弊 Post-Rollout Test Injection）；
   - `lego_rl.bridge.eval_runner`（离线批量 Eval 与分域指标汇总）、`OpenAIPolicyClient`（已实测 DeepSeek 官方 API）与 `LocalHarnessProxy`（本地 Token-Tracking Proxy）。
 
-### Phase 2（待实施）：`verl` 原生多轮张量直通与生产级 Verifier（纯本职收口，不越界写算法）
-- **交付物**：
-  - **原生多轮张量直通 `TransferQueue`**：在 `TurnSamplingRecord` / `TrajectoryPacker` / `VerlTrajectoryConverter` 中补齐 `verl` 原生 `routed_experts` 与多轮 `rollout_topk_ids` / `rollout_topk_log_probs` / `rollout_support_complete` 的对齐透传（零算法代码，直接交由上游 `verl` 的 `score_centering.py` 与 Router Replay 消费）；
-  - **防作弊模式 2（Clean-Room Artifact Verification）**：针对 Coding / SWE 任务从 rollout 沙箱提取纯 `git diff` patch 后立刻释放 rollout 沙箱，并在全新只读洁净室沙箱中运行隐藏测试；
-  - **异步 Model-Based Judge Verifier**：提供可与 `CompositeVerifier` 自由组合的异步 `LLMJudgeVerifier`（独立 Judge Endpoint，不争抢训练推理池）；
-  - **可选：`TreeRolloutCoordinator`**：纯 rollout 侧的树状分叉采样调度器（复用 `SandboxProvider.snapshot()` 并在 `extra_fields` 透传父子血缘，具体树状 Advantage 仍留给 `verl`）。
-- **验收标准**：
-  - `routed_experts` 与多轮 `rollout_topk_*` 对齐格式 100% 匹配上游 `verl` 期望的 `TensorDict` 契约；
-  - Clean-Room 验证器确保模型在 rollout 沙箱内篡改环境/测试工具无法影响洁净室打分；
-  - 异步 Judge Verifier 通过真实 API 集成测试与 `INFRA_ERROR` 故障隔离测试。
+### Phase 2（核心已完成）：`verl` 原生多轮张量直通与生产级 Verifier（纯本职收口，不越界写算法）
+- **已交付**：
+  - **原生多轮张量直通 `TransferQueue`**：在 `TurnSamplingRecord` / `TrajectoryPacker` / `VerlTrajectoryConverter` 中补齐 `verl` 原生 `routed_experts` 与多轮 `rollout_topk_ids` / `rollout_topk_log_probs` / `rollout_support_complete` 的对齐透传（精确对齐 `prompt_length - 1` 预测位偏移，零算法代码，直接交由上游 `verl` 的 `score_centering.py` 与 Router Replay 消费）；
+  - **防作弊模式 2（Clean-Room Artifact Verification）**：[`CleanRoomArtifactVerifier` / `CleanRoomCodingEnvironment`](../src/lego_rl/sandbox/clean_room.py) 提取纯 `git diff` patch 后立刻释放 rollout 沙箱，并在全新洁净室沙箱中运行隐藏测试；
+  - **异步 Model-Based Judge Verifier**：[`LLMJudgeVerifier`](../src/lego_rl/env/judge.py)（独立异步 Judge Endpoint，与 `CompositeVerifier` 无缝组合并严格隔离 `INFRA_ERROR`）。
+- **按需可选项**：`TreeRolloutCoordinator`（纯 rollout 侧树状分叉调度器，按实际算法需求再实现）。
 
 ### Phase 3（待实施）：超大规模沙箱治理（千级~万级并发生产级）
 - **交付物**：

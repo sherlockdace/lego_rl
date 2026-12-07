@@ -86,5 +86,5 @@ flowchart TB
 
 - **Phase 0 (Done) — Pure-CPU Contracts & Core Bridge**: `lego_rl.env`, `lego_rl.provenance`, `lego_rl.bridge`, mock policy/env tests, and import-boundary checks.
 - **Phase 1 (Done) — `verl` V1 Adapter, Harbor & Offline Eval**: `LegoAgentLoopManager` (`TransferQueue`/`tq_schema`), `VerlPolicyClient` (TITO), `VerlContinuousTokenBuilder`, `HarborSandboxProvider`, `LocalHarnessProxy`, `EvalRunner`, and `OpenAIPolicyClient`.
-- **Phase 2 (Planned) — Native Multi-Turn Tensor Passthrough & Production Verifiers**: Aligned passthrough of `verl` native `routed_experts` and multi-turn `rollout_topk_*` tensors into `TransferQueue` (zero algorithm code), Clean-Room Artifact Verification (SWE patch extraction), and async `LLMJudgeVerifier`.
+- **Phase 2 (Done) — Native Multi-Turn Tensor Passthrough & Production Verifiers**: Aligned passthrough of `verl` native `routed_experts` and multi-turn `rollout_topk_*` tensors into `TransferQueue` (zero algorithm code), `CleanRoomCodingEnvironment` / `CleanRoomArtifactVerifier`, and async `LLMJudgeVerifier`.
 - **Phase 3 (Planned) — Production-Scale Sandbox Fleet**: Tier-1 code pool integration (SandboxFusion) and dedicated K8s WarmPool Provider (gVisor/Kata, default-deny egress, lease reaper, Prometheus telemetry).

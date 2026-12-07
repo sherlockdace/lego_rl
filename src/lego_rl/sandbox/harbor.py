@@ -238,6 +238,105 @@ class HarborTaskAdapter:
         )
 
 
+BASH_TOOL_SCHEMA = ToolSchema(
+    name="bash",
+    description="Execute a shell command in the isolated task sandbox.",
+    parameters={
+        "type": "object",
+        "properties": {"command": {"type": "string"}},
+        "required": ["command"],
+    },
+)
+
+
+async def upload_hidden_tests(
+    provider: SandboxProvider,
+    handle: SandboxHandle,
+    hidden_tests: dict[str, str],
+) -> None:
+    """Upload base64-encoded hidden test files into ``handle`` strictly during verify()."""
+    for rel_path, b64_content in hidden_tests.items():
+        await provider.upload_bytes(
+            handle,
+            rel_path,
+            base64.b64decode(b64_content.encode("ascii")),
+        )
+
+
+async def execute_bash_tool_calls(
+    provider: SandboxProvider,
+    handle: SandboxHandle,
+    action: Action,
+    *,
+    exec_timeout_s: float,
+) -> StepResult:
+    """Shared ``bash`` tool-call executor reused by sandbox-backed environments."""
+    if not action.tool_calls:
+        return StepResult(observation=Observation(messages=[]), done=True, status=StepStatus.OK)
+
+    messages: list[dict[str, Any]] = []
+    status = StepStatus.OK
+    error_detail: str | None = None
+
+    for call in action.tool_calls:
+        if call.name != "bash":
+            if status == StepStatus.OK:
+                status = StepStatus.TASK_ERROR
+            error_detail = f"Unknown tool: {call.name}"
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "name": call.name,
+                    "content": f"Error: {error_detail}",
+                }
+            )
+            continue
+
+        command = str(call.arguments.get("command", ""))
+        try:
+            exec_res = await provider.exec(
+                handle,
+                command,
+                timeout_s=exec_timeout_s,
+            )
+        except Exception as exc:
+            return StepResult(
+                status=StepStatus.INFRA_ERROR,
+                done=True,
+                error_detail=f"Sandbox exec infrastructure failure: {exc}",
+            )
+
+        if exec_res.timed_out:
+            status = StepStatus.TIMEOUT
+            error_detail = f"Command timed out after {exec_timeout_s}s"
+            content = f"{exec_res.stdout}\n{exec_res.stderr}\n[Error: {error_detail}]".strip()
+        else:
+            parts = []
+            if exec_res.stdout:
+                parts.append(exec_res.stdout)
+            if exec_res.stderr:
+                parts.append(f"[stderr]\n{exec_res.stderr}")
+            parts.append(f"[exit_code={exec_res.exit_code}]")
+            content = "\n".join(parts)
+
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": call.id,
+                "name": call.name,
+                "content": content,
+            }
+        )
+
+    return StepResult(
+        observation=Observation(messages=messages),
+        done=False,
+        status=status,
+        error_detail=error_detail,
+    )
+
+
 class HarborTaskEnvironment(Environment):
     """Sandbox-backed terminal environment enforcing Post-Rollout Test Injection.
 
@@ -276,90 +375,20 @@ class HarborTaskEnvironment(Environment):
         spec = SandboxSpec.model_validate(task.sandbox_spec) if task.sandbox_spec else SandboxSpec()
         self._handle = await self._provider.acquire(spec)
 
-        tools = [
-            ToolSchema(
-                name="bash",
-                description="Execute a shell command in the isolated task sandbox.",
-                parameters={
-                    "type": "object",
-                    "properties": {"command": {"type": "string"}},
-                    "required": ["command"],
-                },
-            )
-        ]
         obs = Observation(
             messages=list(task.prompt),
             info={"seed": seed, "sandbox_id": self._handle.sandbox_id},
         )
-        return obs, tools
+        return obs, [BASH_TOOL_SCHEMA]
 
     async def step(self, action: Action) -> StepResult:
         if self._handle is None:
             raise RuntimeError("HarborTaskEnvironment.reset() must be called before step().")
-
-        if not action.tool_calls:
-            return StepResult(observation=Observation(messages=[]), done=True, status=StepStatus.OK)
-
-        messages: list[dict[str, Any]] = []
-        status = StepStatus.OK
-        error_detail: str | None = None
-
-        for call in action.tool_calls:
-            if call.name != "bash":
-                if status == StepStatus.OK:
-                    status = StepStatus.TASK_ERROR
-                error_detail = f"Unknown tool: {call.name}"
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call.id,
-                        "name": call.name,
-                        "content": f"Error: {error_detail}",
-                    }
-                )
-                continue
-
-            command = str(call.arguments.get("command", ""))
-            try:
-                exec_res = await self._provider.exec(
-                    self._handle,
-                    command,
-                    timeout_s=self._exec_timeout_s,
-                )
-            except Exception as exc:
-                return StepResult(
-                    status=StepStatus.INFRA_ERROR,
-                    done=True,
-                    error_detail=f"Sandbox exec infrastructure failure: {exc}",
-                )
-
-            if exec_res.timed_out:
-                status = StepStatus.TIMEOUT
-                error_detail = f"Command timed out after {self._exec_timeout_s}s"
-                content = f"{exec_res.stdout}\n{exec_res.stderr}\n[Error: {error_detail}]".strip()
-            else:
-                parts = []
-                if exec_res.stdout:
-                    parts.append(exec_res.stdout)
-                if exec_res.stderr:
-                    parts.append(f"[stderr]\n{exec_res.stderr}")
-                parts.append(f"[exit_code={exec_res.exit_code}]")
-                content = "\n".join(parts)
-
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": call.id,
-                    "name": call.name,
-                    "content": content,
-                }
-            )
-
-        return StepResult(
-            observation=Observation(messages=messages),
-            done=False,
-            status=status,
-            error_detail=error_detail,
+        return await execute_bash_tool_calls(
+            self._provider,
+            self._handle,
+            action,
+            exec_timeout_s=self._exec_timeout_s,
         )
 
     async def verify(self, trajectory_summary: TrajectorySummary) -> RewardResult:
@@ -376,12 +405,7 @@ class HarborTaskEnvironment(Environment):
 
         try:
             # Post-Rollout Test Injection: upload hidden tests strictly AFTER step() finishes!
-            for rel_path, b64_content in hidden_tests.items():
-                await self._provider.upload_bytes(
-                    self._handle,
-                    rel_path,
-                    base64.b64decode(b64_content.encode("ascii")),
-                )
+            await upload_hidden_tests(self._provider, self._handle, hidden_tests)
 
             exec_res = await self._provider.exec(
                 self._handle,

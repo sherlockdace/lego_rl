@@ -116,12 +116,17 @@ class VerlPolicyClient(AbstractPolicyClient):
             elif rollout_lps is not None and _is_untruncated_sampling(params):
                 sampling_lps = list(rollout_lps)
 
+        routed_experts = getattr(output, "routed_experts", None)
+        topk_ids = extra_fields.get("response_topk_ids")
+        topk_logprobs = extra_fields.get("response_topk_log_probs")
+        support_complete = extra_fields.get("response_support_complete")
+
         sequence_id = f"{request.request_id}:t{turn_index}:{uuid.uuid4().hex[:8]}"
         prov_ref = None
         if request.record_stability_info and self._provenance_store is not None:
             heavy_payload: dict[str, Any] = {}
-            if getattr(output, "routed_experts", None) is not None:
-                heavy_payload["routed_experts"] = output.routed_experts
+            if routed_experts is not None:
+                heavy_payload["routed_experts"] = routed_experts
             for key in ("response_topk_ids", "response_topk_log_probs", "response_support_complete"):
                 if key in extra_fields and extra_fields[key] is not None:
                     heavy_payload[key] = extra_fields[key]
@@ -151,6 +156,10 @@ class VerlPolicyClient(AbstractPolicyClient):
             gen_token_ids=gen_ids,
             rollout_logprobs=rollout_lps,
             sampling_logprobs=sampling_lps,
+            routed_experts=routed_experts,
+            topk_ids=topk_ids,
+            topk_logprobs=topk_logprobs,
+            support_complete=support_complete,
             provenance_ref=prov_ref,
             finish_reason=stop_reason,
         )

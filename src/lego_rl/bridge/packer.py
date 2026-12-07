@@ -12,6 +12,7 @@ Architectural invariants upheld here:
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -77,6 +78,10 @@ class PackedSubTrajectory(BaseModel):
     response_ids: np.ndarray
     response_mask: np.ndarray
     rollout_logprobs: np.ndarray | None = None
+    routed_experts: np.ndarray | None = None
+    response_topk_ids: np.ndarray | None = None
+    response_topk_logprobs: np.ndarray | None = None
+    response_support_complete: np.ndarray | None = None
     extra_tensors: dict[str, np.ndarray] = Field(default_factory=dict)
     provenance_spans: list[ProvenanceSpan] = Field(default_factory=list)
     turn_spans: list[TurnSpan] = Field(default_factory=list)
@@ -90,6 +95,90 @@ class PackedSubTrajectory(BaseModel):
 
 def _np_dtype(dtype_name: str) -> np.dtype[Any]:
     return np.dtype(dtype_name)
+
+
+def _pack_routed_experts(
+    segment: list[TurnEvent],
+    turn_spans: list[TurnSpan],
+    prompt_len: int,
+    response_len: int,
+) -> np.ndarray | None:
+    """Align per-turn MoE ``routed_experts`` onto ``(prompt_len + response_len, *tail)``."""
+    present = [(turn, span) for turn, span in zip(segment, turn_spans, strict=True) if turn.sampling.routed_experts is not None]
+    if not present:
+        return None
+
+    first_arr = np.asarray(present[0][0].sampling.routed_experts, dtype=np.int16)
+    tail_shape = first_arr.shape[1:]
+    total_len = prompt_len + response_len
+    aligned = np.zeros((total_len, *tail_shape), dtype=np.int16)
+
+    for idx, (turn, span) in enumerate(present):
+        arr = np.asarray(turn.sampling.routed_experts, dtype=np.int16)
+        n_gen = len(turn.sampling.gen_token_ids)
+        turn_prompt_len = len(turn.sampling.prompt_token_ids)
+        if arr.shape[0] == turn_prompt_len + n_gen:
+            # Full-prefix engine output (vLLM/SGLang): copy prompt/observation rows up to
+            # this turn's start on the first available turn or whenever new obs preceded it,
+            # and place this turn's generated tokens at exact absolute offset.
+            if idx == 0:
+                copy_prefix = min(prompt_len, arr.shape[0], total_len)
+                aligned[:copy_prefix] = arr[:copy_prefix]
+            abs_start = prompt_len + span.start_idx
+            abs_end = min(prompt_len + span.end_idx, total_len)
+            if idx > 0:
+                prev_end = prompt_len + present[idx - 1][1].end_idx
+                if abs_start > prev_end and abs_start <= arr.shape[0]:
+                    aligned[prev_end:abs_start] = arr[prev_end:abs_start]
+            if abs_end > abs_start:
+                aligned[abs_start:abs_end] = arr[turn_prompt_len : turn_prompt_len + (abs_end - abs_start)]
+        elif arr.shape[0] == n_gen:
+            abs_start = prompt_len + span.start_idx
+            abs_end = min(prompt_len + span.end_idx, total_len)
+            if abs_end > abs_start:
+                aligned[abs_start:abs_end] = arr[: abs_end - abs_start]
+        else:
+            # Fallback matching upstream verl AgentLoopOutput.as_dict() prefix alignment.
+            num_rows = min(arr.shape[0], total_len)
+            aligned[:num_rows] = arr[:num_rows]
+
+    return aligned
+
+
+def _pack_response_topk(
+    segment: list[TurnEvent],
+    turn_spans: list[TurnSpan],
+    response_len: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | tuple[None, None, None]:
+    """Align multi-turn sampler top-k heads onto ``(response_len, k)`` with uniform dummy obs rows."""
+    if not all(t.sampling.topk_ids is not None and t.sampling.topk_logprobs is not None for t in segment):
+        return None, None, None
+
+    first_ids = np.asarray(segment[0].sampling.topk_ids, dtype=np.int32)
+    k = int(first_ids.shape[1])
+    dummy_ids = np.arange(k, dtype=np.int32)
+    dummy_lp = np.full(k, -math.log(k), dtype=np.float32)
+
+    topk_ids = np.broadcast_to(dummy_ids, (response_len, k)).copy()
+    topk_lps = np.broadcast_to(dummy_lp, (response_len, k)).copy()
+    # Dummy observation positions are complete by construction (matching verl score_centering).
+    support_complete = np.ones(response_len, dtype=np.bool_)
+
+    for turn, span in zip(segment, turn_spans, strict=True):
+        t_ids = np.asarray(turn.sampling.topk_ids, dtype=np.int32)
+        t_lps = np.asarray(turn.sampling.topk_logprobs, dtype=np.float32)
+        if t_ids.shape[1] != k:
+            raise ValueError(f"Inconsistent top-k width across turns: expected {k}, got {t_ids.shape[1]}.")
+        topk_ids[span.start_idx : span.end_idx] = t_ids
+        topk_lps[span.start_idx : span.end_idx] = t_lps
+        if turn.sampling.support_complete is not None:
+            support_complete[span.start_idx : span.end_idx] = np.asarray(
+                turn.sampling.support_complete, dtype=np.bool_
+            )
+        else:
+            support_complete[span.start_idx : span.end_idx] = False
+
+    return topk_ids, topk_lps, support_complete
 
 
 class TrajectoryPacker:
@@ -257,6 +346,11 @@ class TrajectoryPacker:
             for spec in active_specs
         }
 
+        routed_experts = _pack_routed_experts(segment, turn_spans, len(prompt_ids), len(response_ids))
+        resp_topk_ids, resp_topk_lps, resp_support_complete = _pack_response_topk(
+            segment, turn_spans, len(response_ids)
+        )
+
         status = trajectory.meta.status
         if self._max_response_tokens is not None and len(response_ids) > self._max_response_tokens:
             limit = self._max_response_tokens
@@ -264,6 +358,12 @@ class TrajectoryPacker:
             response_mask = response_mask[:limit]
             if rollout_logprobs is not None:
                 rollout_logprobs = rollout_logprobs[:limit]
+            if routed_experts is not None:
+                routed_experts = routed_experts[: len(prompt_ids) + limit]
+            if resp_topk_ids is not None and resp_topk_lps is not None and resp_support_complete is not None:
+                resp_topk_ids = resp_topk_ids[:limit]
+                resp_topk_lps = resp_topk_lps[:limit]
+                resp_support_complete = resp_support_complete[:limit]
             extra_tensors = {name: arr[:limit] for name, arr in extra_tensors.items()}
             clipped_prov: list[ProvenanceSpan] = []
             for span in provenance_spans:
@@ -318,6 +418,16 @@ class TrajectoryPacker:
                     f"Extra tensor '{spec.name}' violated mask_zero_fill on response_mask == 0 positions."
                 )
 
+        if routed_experts is not None:
+            assert routed_experts.shape[0] == len(prompt_ids) + resp_len, (
+                f"routed_experts rows {routed_experts.shape[0]} != total length {len(prompt_ids) + resp_len}"
+            )
+        if resp_topk_ids is not None:
+            assert resp_topk_lps is not None and resp_support_complete is not None
+            assert resp_topk_ids.shape[0] == resp_len
+            assert resp_topk_lps.shape == resp_topk_ids.shape
+            assert resp_support_complete.shape == (resp_len,)
+
         min_ver = min(t.sampling.policy_version for t in segment)
         max_ver = max(t.sampling.policy_version for t in segment)
 
@@ -335,6 +445,10 @@ class TrajectoryPacker:
             response_ids=response_ids,
             response_mask=response_mask,
             rollout_logprobs=rollout_logprobs,
+            routed_experts=routed_experts,
+            response_topk_ids=resp_topk_ids,
+            response_topk_logprobs=resp_topk_lps,
+            response_support_complete=resp_support_complete,
             extra_tensors=extra_tensors,
             provenance_spans=provenance_spans,
             turn_spans=turn_spans,

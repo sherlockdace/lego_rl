@@ -9,7 +9,8 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field, model_validator
+import numpy as np
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ProvenanceRef(BaseModel):
@@ -26,6 +27,8 @@ class ProvenanceRef(BaseModel):
 class TurnSamplingRecord(BaseModel):
     """Sampling-side metadata captured on a single LLM generation turn."""
 
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
     sequence_id: str
     turn_index: int
     policy_version: int
@@ -34,6 +37,10 @@ class TurnSamplingRecord(BaseModel):
     rollout_logprobs: list[float] | None = None
     sampling_logprobs: list[float] | None = None
     scalar_extras: dict[str, list[float]] = Field(default_factory=dict)
+    routed_experts: Any | None = None
+    topk_ids: Any | None = None
+    topk_logprobs: Any | None = None
+    support_complete: Any | None = None
     provenance_ref: ProvenanceRef | None = None
     finish_reason: str = "stop"
 
@@ -52,6 +59,25 @@ class TurnSamplingRecord(BaseModel):
             if len(values) != n:
                 raise ValueError(
                     f"scalar_extras['{name}'] length ({len(values)}) != gen_token_ids length ({n})."
+                )
+        if (self.topk_ids is None) != (self.topk_logprobs is None):
+            raise ValueError("topk_ids and topk_logprobs must either both be provided or both be None.")
+        if self.topk_ids is not None and self.topk_logprobs is not None:
+            ids_arr = np.asarray(self.topk_ids)
+            lp_arr = np.asarray(self.topk_logprobs)
+            if ids_arr.ndim != 2 or ids_arr.shape != lp_arr.shape:
+                raise ValueError(
+                    f"topk_ids shape {ids_arr.shape} and topk_logprobs shape {lp_arr.shape} must be equal 2D arrays."
+                )
+            if ids_arr.shape[0] != n:
+                raise ValueError(
+                    f"topk_ids rows ({ids_arr.shape[0]}) != gen_token_ids length ({n})."
+                )
+        if self.support_complete is not None:
+            sc_arr = np.asarray(self.support_complete)
+            if sc_arr.shape != (n,):
+                raise ValueError(
+                    f"support_complete shape {sc_arr.shape} != ({n},)."
                 )
         return self
 
