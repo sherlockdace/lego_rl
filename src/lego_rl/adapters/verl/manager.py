@@ -132,6 +132,13 @@ class InMemoryTransferQueueBackend:
             await self.async_kv_put(key=key, partition_id=partition_id, tag=tag_dict, fields=field_dict)
 
 
+def _unwrap_value(value: Any) -> Any:
+    """Unwrap ``tensordict`` ``NonTensorData`` wrappers without importing ``tensordict``."""
+    if type(value).__name__ == "NonTensorData" and hasattr(value, "data"):
+        return value.data
+    return value
+
+
 def _extract_prompt_items(batch: Any) -> tuple[list[dict[str, Any]], bool]:
     """Unpack a ``verl`` ``TensorDict`` or plain list of prompt dicts."""
     if isinstance(batch, Sequence) and not isinstance(batch, (str, bytes)):
@@ -139,7 +146,7 @@ def _extract_prompt_items(batch: Any) -> tuple[list[dict[str, Any]], bool]:
         validate = bool(items[0].pop("validate", False)) if items else False
         return items, validate
 
-    validate = bool(batch["validate"]) if "validate" in batch else False
+    validate = bool(_unwrap_value(batch["validate"])) if "validate" in batch else False
     if "validate" in batch:
         batch.pop("validate", None)
 
@@ -148,11 +155,13 @@ def _extract_prompt_items(batch: Any) -> tuple[list[dict[str, Any]], bool]:
     for i in range(n):
         row: dict[str, Any] = {}
         for k, v in batch.items():
-            if hasattr(v, "data") and not hasattr(v, "__len__"):
+            v_type = type(v).__name__
+            if v_type == "NonTensorData":
                 row[k] = v.data
+            elif v_type == "NonTensorStack":
+                row[k] = _unwrap_value(v[i])
             else:
-                elem = v[i]
-                row[k] = elem.data if hasattr(elem, "data") and not hasattr(elem, "shape") else elem
+                row[k] = _unwrap_value(v[i])
         items.append(row)
     return items, validate
 
@@ -205,6 +214,7 @@ class LegoRolloutWorker:
         tokenizer: ConversationTokenBuilder | TokenizerProtocol,
         tq_backend: TransferQueueBackend,
         rollout_config: RolloutConfig,
+        val_rollout_config: RolloutConfig | None = None,
         env_registry: EnvRegistry | None = None,
         default_group_builder: EnvGroupBuilder | None = None,
         default_env_name: str | None = None,
@@ -219,6 +229,7 @@ class LegoRolloutWorker:
             raise ValueError("Provide either env_registry or default_group_builder.")
         self._tq = tq_backend
         self._rollout_config = rollout_config
+        self._val_rollout_config = val_rollout_config
         self._registry = env_registry
         self._default_builder = default_group_builder
         self._default_env_name = default_env_name
@@ -256,6 +267,11 @@ class LegoRolloutWorker:
 
     async def _run_prompt_group(self, prompt: dict[str, Any], *, partition_id: str) -> None:
         uid = str(prompt["uid"])
+        if "_" in uid:
+            raise ValueError(
+                f"verl tq_schema forbids '_' in prompt uid (got {uid!r}); "
+                "tq_schema.uid_of() splits on the first '_'."
+            )
         global_steps = int(prompt.get("global_steps", 0))
         await self._tq.async_kv_put(
             key=uid,
@@ -266,7 +282,11 @@ class LegoRolloutWorker:
         try:
             task = self._task_spec_converter(prompt)
             builder = self._resolve_builder(task)
-            cfg = self._rollout_config
+            cfg = (
+                self._val_rollout_config
+                if partition_id == "val" and self._val_rollout_config is not None
+                else self._rollout_config
+            )
             if "__rollout_n__" in prompt:
                 n = int(prompt["__rollout_n__"])
                 cfg = cfg.model_copy(
@@ -387,15 +407,45 @@ class LegoAgentLoopManager:
         teacher_client: Any = None,
         reward_loop_worker_handles: Any = None,
         workers: list[Any] | None = None,
+        worker_factory: Callable[[Any, Any], list[Any]] | None = None,
     ) -> LegoAgentLoopManager:
-        """Factory matching ``verl`` V1 ``StreamingDataloader.init_agent_loop_manager``."""
+        """Factory matching ``verl`` V1 ``StreamingDataloader.init_agent_loop_manager``.
+
+        When invoked by ``verl`` V1 (without explicit ``workers``), resolves
+        workers via ``worker_factory`` or ``config.lego_rl.worker_factory`` (FQN),
+        keeping Ray / environment wiring cleanly decoupled from the manager shell.
+        """
+        resolved_workers = list(workers) if workers is not None else []
+        if not resolved_workers and worker_factory is not None:
+            resolved_workers = list(worker_factory(config, llm_client))
+        elif not resolved_workers and config is not None:
+            resolved_workers = cls._build_workers_from_config(config, llm_client)
         return cls(
             config=config,
             llm_client=llm_client,
             teacher_client=teacher_client,
             reward_loop_worker_handles=reward_loop_worker_handles,
-            workers=workers,
+            workers=resolved_workers,
         )
+
+    @staticmethod
+    def _build_workers_from_config(config: Any, llm_client: Any) -> list[Any]:
+        """Optional Hydra-config bootstrap hook for ``verl`` V1 ``agent_loop_manager_class``."""
+        import importlib
+
+        lego_cfg = config.get("lego_rl", None) if hasattr(config, "get") else getattr(config, "lego_rl", None)
+        if lego_cfg is None:
+            return []
+        factory_fqn = (
+            lego_cfg.get("worker_factory", None)
+            if hasattr(lego_cfg, "get")
+            else getattr(lego_cfg, "worker_factory", None)
+        )
+        if not factory_fqn:
+            return []
+        module_path, attr_name = str(factory_fqn).rsplit(".", 1)
+        factory = getattr(importlib.import_module(module_path), attr_name)
+        return list(factory(config, llm_client))
 
     def _split_chunks(self, prompts: Any) -> list[Any]:
         num_workers = len(self.workers)

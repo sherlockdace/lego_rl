@@ -122,6 +122,9 @@ async def test_local_harness_proxy_captures_tito_and_splits_on_history_rewrite()
         )
         assert r1.status_code == 200
         asst1 = r1.json()["choices"][0]["message"]
+        # OpenAI spec requires function.arguments to be a JSON-encoded string!
+        assert isinstance(asst1["tool_calls"][0]["function"]["arguments"], str)
+        assert '"command": "ls"' in asst1["tool_calls"][0]["function"]["arguments"]
 
         msgs_turn2 = msgs + [asst1, {"role": "tool", "tool_call_id": "tc1", "content": "README.md"}]
         r2 = await http.post(

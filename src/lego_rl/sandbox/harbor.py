@@ -306,7 +306,8 @@ class HarborTaskEnvironment(Environment):
 
         for call in action.tool_calls:
             if call.name != "bash":
-                status = StepStatus.TASK_ERROR
+                if status == StepStatus.OK:
+                    status = StepStatus.TASK_ERROR
                 error_detail = f"Unknown tool: {call.name}"
                 messages.append(
                     {

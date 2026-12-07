@@ -13,6 +13,7 @@ Borrows the lightweight gateway pattern from ``uni-agent`` while upholding
 
 from __future__ import annotations
 
+import json
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -220,7 +221,10 @@ class LocalHarnessProxy:
                     {
                         "id": tc.id,
                         "type": "function",
-                        "function": {"name": tc.name, "arguments": tc.arguments},
+                        "function": {
+                            "name": tc.name,
+                            "arguments": json.dumps(tc.arguments, ensure_ascii=False),
+                        },
                     }
                     for tc in action.tool_calls
                 ]

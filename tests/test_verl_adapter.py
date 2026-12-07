@@ -313,3 +313,75 @@ async def test_lego_agent_loop_manager_publishes_prompt_failure_below_min_group_
 
     assert tq_backend.tags["train"]["uid-dead"]["status"] == PROMPT_FAILURE
     assert trajectory_key("uid-dead", 0, 0) not in tq_backend.fields.get("train", {})
+
+
+async def test_verl_adapter_nontensor_unwrap_val_override_uid_guard_and_factory() -> None:
+    tokenizer = SimpleUTF8TokenBuilder()
+    tq_backend = InMemoryTransferQueueBackend()
+    fake_llm = _FakeLLMServerClient(tokenizer, global_steps=9)
+    policy = VerlPolicyClient(fake_llm, tokenizer)
+
+    class NonTensorData:
+        """Mimics tensordict.NonTensorData (which has both .data AND .shape!)."""
+
+        def __init__(self, data: Any) -> None:
+            self.data = data
+            self.shape = ()
+
+    class NonTensorStack:
+        def __init__(self, items: list[Any]) -> None:
+            self._items = [NonTensorData(x) for x in items]
+
+        def __getitem__(self, idx: int) -> NonTensorData:
+            return self._items[idx]
+
+    class _FakeTensorDict(dict):
+        def __len__(self) -> int:
+            return 1
+
+        def chunk(self, n: int) -> list[_FakeTensorDict]:
+            return [self]
+
+    def build_workers(_cfg: Any, _llm: Any) -> list[LegoRolloutWorker]:
+        return [
+            LegoRolloutWorker(
+                policy_client=policy,
+                tokenizer=tokenizer,
+                tq_backend=tq_backend,
+                rollout_config=RolloutConfig(group_size=4, min_group_size=4),
+                val_rollout_config=RolloutConfig(group_size=1, min_group_size=1),
+                default_group_builder=DefaultEnvGroupBuilder(CalculatorMathEnv),
+                converter=VerlTrajectoryConverter(use_torch=False),
+            )
+        ]
+
+    # Manager created with worker_factory (mirrors StreamingDataloader.init_agent_loop_manager)
+    manager = LegoAgentLoopManager.create(
+        config={"lego_rl": {}},
+        llm_client=fake_llm,
+        worker_factory=build_workers,
+    )
+
+    val_batch = _FakeTensorDict(
+        {
+            "validate": NonTensorData(True),
+            "uid": NonTensorStack(["val-uid-1"]),
+            "global_steps": NonTensorStack([9]),
+            "raw_prompt": NonTensorStack([[{"role": "user", "content": "6+6"}]]),
+            "reward_model": NonTensorStack([{"ground_truth": {"answer": 12}}]),
+        }
+    )
+    manager.generate_sequences(val_batch)
+    await manager.wait_all()
+
+    # Validation batch wrote to 'val' partition with val_rollout_config group_size=1!
+    assert tq_backend.tags["val"]["val-uid-1"]["status"] == PROMPT_FINISHED
+    assert session_key("val-uid-1", 0) in tq_backend.tags["val"]
+    assert session_key("val-uid-1", 1) not in tq_backend.tags["val"]
+
+    # Underscore in uid violates verl tq_schema.uid_of() and MUST be rejected cleanly.
+    with pytest.raises(ValueError, match="forbids '_'"):
+        await manager.workers[0]._run_prompt_group(
+            {"uid": "bad_uid", "raw_prompt": [{"role": "user", "content": "x"}]},
+            partition_id="train",
+        )
