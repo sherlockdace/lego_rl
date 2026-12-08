@@ -158,3 +158,51 @@ flowchart TB
    - 当沙箱池水位达到 90% 时，Broker 返回可重试的限流信号或短暂排队；超过 `acquire_timeout_s` 快速返回 `INFRA_ERROR` 供上层调度器处理，绝不无限堆积协程导致 OOM。
 6. **核心可观测性指标（Prometheus / OpenTelemetry）**：
    - 必须监控：`sandbox_acquire_latency_p50/p95/p99`、`warm_pool_hit_rate`、`active_sandboxes`、`sandbox_infra_error_rate`、`reaper_killed_orphan_total`、`exec_timeout_rate`。
+
+---
+
+## 6. 各沙箱后端实操部署速查
+
+> 完整 Hydra 参数表见 [`docs/guides/configuration-reference.md`](../guides/configuration-reference.md#23-沙箱配置lego_rlsandbox)。
+
+### 6.1 Tier-1 无状态代码池（SandboxFusion）
+
+适合算法刷题 / 单文件单测（如 [`examples/environments/deepcoder/`](../../examples/environments/deepcoder/)）：
+
+```bash
+# 1. 启动 SandboxFusion 服务（以官方镜像为例）
+docker run -d --name sandboxfusion -p 8080:8080 volcengine/sandbox-fusion:server-20250609
+
+# 2. 训练侧一行切换（环境代码零修改）
+SANDBOX_PROVIDER=code_pool SANDBOX_ENDPOINT=http://127.0.0.1:8080 \
+  bash examples/environments/deepcoder/train.sh
+```
+
+### 6.2 Tier-2 独立 `WarmPoolBroker` + 加固 K8s Pod
+
+将 `WarmPoolBroker` 部署在独立 CPU 管理节点，后端接 `K8sSandboxProvider(runtime_class_name="gvisor")`：
+
+```python
+# run_warm_pool_broker.py
+import uvicorn
+from lego_rl.sandbox import K8sSandboxProvider, WarmPoolBroker
+
+backend = K8sSandboxProvider(
+    namespace="lego-rl-sandboxes",
+    runtime_class_name="gvisor",  # 或 "kata"
+    in_cluster=True,              # 集群外本地 kubeconfig 改为 False
+)
+broker = WarmPoolBroker(
+    backend,
+    max_active_sandboxes=512,
+    warm_pool_targets={"python:3.12-slim": 32},
+    prewarm_concurrency=8,
+    reaper_interval_s=5.0,
+)
+
+if __name__ == "__main__":
+    # 暴露 REST API + Prometheus /metrics 指标
+    uvicorn.run(broker.app, host="0.0.0.0", port=8090)
+```
+
+训练侧只需配置 `lego_rl.sandbox.provider=warm_pool` + `lego_rl.sandbox.endpoint=http://warm-pool-broker:8090`；`WarmPoolBroker` 内部会自动校验 `image`/`cpu_cores`/`memory_mb`/`network_mode`/`env_vars` 兼容性，不会把不匹配的预热容器误发给请求方。

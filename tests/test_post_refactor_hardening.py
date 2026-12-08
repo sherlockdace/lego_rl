@@ -384,3 +384,87 @@ async def test_harness_proxy_reap_and_afinish_respect_inflight_turn_lock() -> No
         traj = await finish_task
         assert len(traj.turns) == 1
         assert traj.reward == 1.0
+
+
+@pytest.mark.asyncio
+async def test_verl_manager_strips_prompt_only_attention_mask_and_sets_multimodal_inputs() -> None:
+    """Prompt-only RLHFDataset tensors (e.g. attention_mask) must not leak into TQ outputs."""
+    from lego_rl.adapters.verl.manager import LegoRolloutWorker
+    from lego_rl.adapters.verl.tq_backend import InMemoryTransferQueueBackend
+    from lego_rl.bridge.coordinator import RolloutConfig
+    from lego_rl.env.examples import CalculatorMathEnv
+    from lego_rl.env.protocol import DefaultEnvGroupBuilder
+
+    tokenizer = SimpleUTF8TokenBuilder()
+    policy = MockPolicyClient(lambda _r, _t: MockTurnScript(text="ANSWER: 4"), tokenizer=tokenizer)
+    tq = InMemoryTransferQueueBackend()
+    worker = LegoRolloutWorker(
+        policy_client=policy,
+        tokenizer=tokenizer,
+        tq_backend=tq,
+        rollout_config=RolloutConfig(group_size=1, min_group_size=1, max_turns=1),
+        default_group_builder=DefaultEnvGroupBuilder(CalculatorMathEnv),
+    )
+
+    await worker.generate_sequences(
+        [
+            {
+                "uid": "prompt-attn-1",
+                "raw_prompt": [{"role": "user", "content": "2+2?"}],
+                "reward_model": {"ground_truth": {"answer": 4}},
+                "data_source": "math",
+                "attention_mask": [1, 1, 1],
+                "raw_prompt_ids": [1, 2, 3],
+                "global_steps": 0,
+            }
+        ]
+    )
+    await worker.wait_all()
+    fields = tq.fields["train"]["prompt-attn-1_0_0"]
+    assert "attention_mask" not in fields
+    assert "raw_prompt_ids" not in fields
+    assert fields["multi_modal_inputs"] == {}
+    assert fields["data_source"] == "math"
+
+
+@pytest.mark.asyncio
+async def test_verl_policy_client_strips_special_tokens_by_default() -> None:
+    """VerlPolicyClient strips special tokens like <|im_end|> unless explicitly disabled."""
+    from types import SimpleNamespace
+
+    from lego_rl.adapters.verl.llm_client import VerlPolicyClient
+    from lego_rl.bridge.policy_client import SamplingRequest
+
+    class _FakeLLM:
+        async def generate(self, **kwargs):
+            del kwargs
+            return SimpleNamespace(
+                token_ids=[1, 2],
+                log_probs=[-0.1, -0.2],
+                stop_reason="stop",
+                extra_fields={"global_steps": 1},
+            )
+
+    class _FakeTok:
+        def decode(self, token_ids, skip_special_tokens: bool = True) -> str:
+            del token_ids
+            return "ANSWER: 42" if skip_special_tokens else "ANSWER: 42<|im_end|>"
+
+    req = SamplingRequest(request_id="r1", prompt_token_ids=[10, 11])
+    default_client = VerlPolicyClient(_FakeLLM(), _FakeTok())
+    out_default = await default_client.sample_turn(req, turn_index=0)
+    assert out_default.text == "ANSWER: 42"
+
+    raw_client = VerlPolicyClient(_FakeLLM(), _FakeTok(), skip_special_tokens=False)
+    out_raw = await raw_client.sample_turn(req, turn_index=0)
+    assert out_raw.text == "ANSWER: 42<|im_end|>"
+
+
+def test_ray_worker_actor_impl_is_module_level_and_train_sh_forwards_pythonpath() -> None:
+    from lego_rl.adapters.verl import factory
+
+    assert hasattr(factory, "_RayLegoRolloutWorkerImpl")
+    assert factory._RayLegoRolloutWorkerImpl.__qualname__ == "_RayLegoRolloutWorkerImpl"
+    train_sh = Path("examples/environments/deepcoder/train.sh").read_text(encoding="utf-8")
+    assert "+ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH=" in train_sh
+

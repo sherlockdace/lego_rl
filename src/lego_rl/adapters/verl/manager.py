@@ -236,11 +236,21 @@ class LegoRolloutWorker:
                 else result.group.trainable_trajectories()
             )
             # Preserve verl V1 trainer/validation required columns (`reward_model`,
-            # `data_source`, `raw_prompt`) while stripping internal-only lego-rl keys.
+            # `data_source`, `raw_prompt`) while stripping internal-only lego-rl keys
+            # and prompt-only dataset tensors whose lengths would mismatch packed outputs.
             prompt_meta = {
                 k: v
                 for k, v in prompt.items()
-                if k not in {"prompt", "ground_truth", "sandbox_spec"}
+                if k
+                not in {
+                    "prompt",
+                    "ground_truth",
+                    "sandbox_spec",
+                    "attention_mask",
+                    "input_ids",
+                    "position_ids",
+                    "raw_prompt_ids",
+                }
             }
             prompt_meta.setdefault("data_source", task.domain)
             prompt_meta.setdefault("reward_model", {})

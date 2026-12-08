@@ -15,7 +15,7 @@
 2. **Rollout Bridge & Provenance Plane（`lego-rl` 融合桥接面）**：
    - 整个 `lego-rl` 包的核心所在，通过 `verl` V1 官方 `agent_loop_manager_class` 扩展口挂载为 `LegoAgentLoopManager`（及其 Ray Rollout Workers）。
    - **掌控采样权**：直接调用 `verl` 的 `LLMServerClient`（TITO），确保零重分词漂移。
-   - **掌控算法元数据**：每次采样生成唯一 `sequence_id`，将轻量标量 inline 保存、将重型张量写入侧车 `ProvenanceStore`，环境层全程无感知。
+   - **掌控算法元数据**：每次采样生成唯一 `sequence_id`，将 `verl` 原生张量（`rollout_log_probs`、`routed_experts`、`rollout_topk_ids`、`rollout_topk_log_probs`、`rollout_support_complete`）对齐后直通写入 `TransferQueue`；仅在需要额外非 `verl` 自定义侧车数据时才使用可选的 `ProvenanceStore`，环境层全程无感知。
    - **掌控组级调度**：通过 `EnvGroupBuilder` 并行驱动 $G$ 个环境实例，实施组超时、拖尾淘汰、Partial-Group Fallback 与基础设施异常隔离，直接按 `tq_schema` 协议写入 `TransferQueue`。
 3. **Sandbox Execution Plane（沙箱执行面）**：
    - 通过极简 `SandboxProvider` SPI 隐藏底层运行时差异（Harbor / Docker / Modal / SandboxFusion / K8s WarmPool）。
@@ -192,7 +192,7 @@ src/lego_rl/
 | `COMPLETED` | 正常完成（模型主动结束或达成目标） | 正常参与训练 |
 | `TRUNCATED_LENGTH` | 超过 `max_response_tokens` | 按算法配置决定：参与训练（带截断惩罚）或 `loss_mask=0` |
 | `TRUNCATED_TURNS` | 超过 `max_turns` | 正常打分并参与训练 |
-| `TRUNCATED_TIMEOUT` | 达到 `episode_timeout_s` 软截止时间或沙箱内命令执行超时（`StepStatus.TIMEOUT`） | **属于模型/任务耗时问题（非基础设施故障）**：正常执行 `verify()` 打分，按算法配置决定参与训练或单独掩码，**严禁当作 `INFRA_ERROR` 重试丢弃** |
+| `TRUNCATED_TIMEOUT` | 达到 `episode_timeout_s` 软截止时间或沙箱内命令执行超时（`StepStatus.TIMEOUT`） | **属于模型/任务耗时问题（非基础设施故障）**：正常执行 `verify()` 打分（注：Coding 环境下隐藏测试因模型死循环超时也直接记 `reward=0.0, VerifyStatus.OK`，防止丢弃差轨迹导致幸存者偏差），**严禁当作 `INFRA_ERROR` 重试丢弃** |
 | `ENV_TASK_ERROR` | 模型发出非法命令/语法错误导致环境报错 | **属于模型能力问题**，正常返回观察或低分参与训练 |
 | `INFRA_ERROR` | 沙箱创建失败、网络断连、控制面 RPC 挂死、Verifier 服务 5xx、宿主机 OOM | **严禁当作 0 分训练！** 先按策略自动重试（如最多 2 次）；若仍失败则标记 `is_valid=False`，在组打包时剔除或整体丢弃该样本并上报监控告警 |
 

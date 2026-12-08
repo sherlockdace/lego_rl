@@ -38,10 +38,23 @@
 
 虽然 `lego-rl` 的主力范式是 **“通用解耦 Environment + Bridge 掌控 TITO 采样”**，但实际业务中偶尔仍需要接入黑盒外部 Agent（如 Claude Code / SWE-agent / OpenHands CLI，它们内部自己写死了多轮逻辑，只认 OpenAI/Anthropic HTTP API）。
 
-`lego-rl` 通过一个极薄的可选模块 **`bridge/harness_proxy.py`** 兼容该需求，同时保住我们核心架构的三大底线：
-1. **紧贴训练侧启动本地回环代理**：Harness Proxy 运行在 `LegoRolloutWorker` 本机，收到黑盒 Agent 的 HTTP 请求后，**直接转发给 `VerlPolicyClient`（走 `LLMServerClient` TITO）**，而不是另起独立的 Model Server。
-2. **拦截并记录全量 Provenance**：Proxy 在本地拦截每一轮生成的精确 `token_ids`、`rollout_logprobs`、`sampling_logprobs` 与 `sequence_id`，写入同一个 `TrajectoryBuilder` 与 `ProvenanceStore`。
-3. **Prefix 断裂自动切分**：如果黑盒 Agent 在内部私自改写/压缩了聊天历史，Proxy 的 Prefix Continuity Check 会自动切分 `SubTrajectory`，确保训练梯度依然数学合法。
+`lego-rl` 通过一个极薄的可选模块 **[`bridge/harness_proxy.py`](../../src/lego_rl/bridge/harness_proxy.py)**（`LocalHarnessProxy`）兼容该需求，同时保住我们核心架构的三大底线：
+1. **紧贴训练侧启动本地回环代理**：Harness Proxy 运行在 `LegoRolloutWorker` 本机，收到黑盒 Agent 的 `/v1/chat/completions` 请求后，**直接转发给 `VerlPolicyClient`（走 `LLMServerClient` TITO）**，而不是另起独立的 Model Server。
+2. **拦截并记录全量 Provenance**：Proxy 在本地拦截每一轮生成的精确 `token_ids`、`rollout_logprobs`、`sampling_logprobs`、`rollout_topk_*` 与 `sequence_id`，并内置每 session 并发锁与 `lifespan` 后台超时 reaper。
+3. **Prefix 断裂自动切分**：如果黑盒 Agent 在内部私自改写/压缩了聊天历史，Proxy 的 Prefix Continuity Check 会自动标记并由 `TrajectoryPacker` 切分 `SubTrajectory`，确保训练梯度依然数学合法。
+
+最小接入方式示意（当前 `LocalHarnessProxy` 已完整实现并通过单测；以 `lego_rl.environment.type: harness` 形式直接嵌入 `factory.py` 的自动编排适配器将在后续按需补齐）：
+
+```python
+proxy = LocalHarnessProxy(policy_client, tokenizer, session_ttl_s=1800.0)
+# 1. 开启追踪会话
+sid = proxy.open_session(task_id="swe-1", group_id="grp-1")
+# 2. 启动外部 Harness，将其 OPENAI_BASE_URL 指向 proxy，请求头附带 X-Lego-Session-Id: sid
+#    ... await run_external_harness(base_url=..., session_id=sid) ...
+# 3. 验证打分并回收完整 TITO 轨迹（安全等待在途 turn 锁释放）
+trajectory = await proxy.afinish_session(sid, reward=reward_res.reward, success=reward_res.success)
+packed_subs = packer.pack_trajectory(trajectory)
+```
 
 ---
 
@@ -84,7 +97,7 @@ lego_rl:
     ttl_s: 1800.0
 ```
 
-只要更换配置中的任意一块积木（例如把 `sandbox.provider` 从 `local` / `harbor` 换成 `warm_pool` / `k8s`，或把 `environment.type` 从 `harbor_task` 换成 `clean_room_coding` / `remote_http`），其余三层代码**零修改**。
+只要更换配置中的任意一块积木（例如把 `sandbox.provider` 从 `local` / `harbor` 换成 `warm_pool` / `k8s`，或把 `environment.type` 从 `harbor_task` 换成 `clean_room_coding` / `remote_http`），其余三层代码**零修改**。每个配置项的精确类型、默认值及 `verl` V1 Score Centering 必配清单见 [**`docs/guides/configuration-reference.md`**](../guides/configuration-reference.md)。
 
 ---
 
@@ -128,15 +141,22 @@ lego_rl:
 ### Phase 2（已完成）：`verl` 原生多轮张量直通与生产级 Verifier（纯本职收口，不越界写算法）
 - **已交付**：
   - **原生多轮张量直通 `TransferQueue`**：在 `TurnSamplingRecord` / `TrajectoryPacker` / `VerlTrajectoryConverter` 中补齐 `verl` 原生 `routed_experts` 与多轮 `rollout_topk_ids` / `rollout_topk_log_probs` / `rollout_support_complete` 的对齐透传（精确对齐 `prompt_length - 1` 预测位偏移，零算法代码，直接交由上游 `verl` 的 `score_centering.py` 与 Router Replay 消费）；
-  - **防作弊模式 2（Clean-Room Artifact Verification）**：[`CleanRoomArtifactVerifier` / `CleanRoomCodingEnvironment`](../src/lego_rl/sandbox/clean_room.py) 提取纯 `git diff` patch 后立刻释放 rollout 沙箱，并在全新洁净室沙箱中运行隐藏测试；
-  - **异步 Model-Based Judge Verifier**：[`LLMJudgeVerifier`](../src/lego_rl/env/judge.py)（独立异步 Judge Endpoint，与 `CompositeVerifier` 无缝组合并严格隔离 `INFRA_ERROR`）。
+  - **防作弊模式 2（Clean-Room Artifact Verification）**：[`CleanRoomArtifactVerifier` / `CleanRoomCodingEnvironment`](../../src/lego_rl/sandbox/clean_room.py) 提取纯 `git diff` patch 后立刻释放 rollout 沙箱，并在全新洁净室沙箱中运行隐藏测试；
+  - **异步 Model-Based Judge Verifier**：[`LLMJudgeVerifier`](../../src/lego_rl/env/judge.py)（独立异步 Judge Endpoint，与 `CompositeVerifier` 无缝组合并严格隔离 `INFRA_ERROR`）。
 - **按需可选项**：`TreeRolloutCoordinator`（纯 rollout 侧树状分叉调度器，按实际算法需求再实现）。
 
 ### Phase 3（已完成）：超大规模沙箱治理（千级~万级并发生产级）
 - **已交付**：
-  - [`StatelessCodePoolProvider`](../src/lego_rl/sandbox/code_pool.py)：Tier 1 无状态轻量代码执行池适配（兼容 SandboxFusion `/run_code`，同时提供直调 `run_code()` 与 `SandboxProvider` SPI）；
-  - [`WarmPoolBroker` & `WarmPoolSandboxProvider`](../src/lego_rl/sandbox/warm_pool.py)：独立温池 Broker 参考服务与客户端（按镜像预热温池、`prefetch_images` 批量预取、`503` 背压限流、锁保护 Lease Reaper 孤儿回收、Prometheus `/metrics` 指标暴露）；
-  - [`K8sSandboxProvider`](../src/lego_rl/sandbox/k8s.py)：加固型 Kubernetes Pod 后端（默认 `runtimeClassName="gvisor"`、Default-Deny Egress 标签、CPU/内存/临时磁盘硬限与禁用 ServiceAccount token 挂载），可与 `WarmPoolBroker` 自由组合。
+  - [`StatelessCodePoolProvider`](../../src/lego_rl/sandbox/code_pool.py)：Tier 1 无状态轻量代码执行池适配（兼容 SandboxFusion `/run_code`，同时提供直调 `run_code()` 与 `SandboxProvider` SPI）；
+  - [`WarmPoolBroker` & `WarmPoolSandboxProvider`](../../src/lego_rl/sandbox/warm_pool.py)：独立温池 Broker 参考服务与客户端（按镜像预热温池、`prefetch_images` 批量预取、`503` 背压限流、锁保护 Lease Reaper 孤儿回收、Prometheus `/metrics` 指标暴露）；
+  - [`K8sSandboxProvider`](../../src/lego_rl/sandbox/k8s.py)：加固型 Kubernetes Pod 后端（默认 `runtimeClassName="gvisor"`、Default-Deny Egress 标签、CPU/内存/临时磁盘硬限与禁用 ServiceAccount token 挂载），可与 `WarmPoolBroker` 自由组合。
+
+### 当前状态与后续实测事项
+
+- **已验证**：Phase 0–3 全部核心模块、包依赖隔离红线、Pre-GPU / Post-Refactor 加固及示例环境均已通过纯 CPU 契约与单元测试（`uv run pytest`）。
+- **待实机验证 / 可选扩展**：
+  1. 在真实 GPU 节点上按 [`examples/environments/deepcoder/README.md`](../../examples/environments/deepcoder/README.md) 完成首次 `verl` V1 + vLLM + Score Centering 端到端实跑，以及真实 SandboxFusion / Harbor / K8s 集群沙箱联调；
+  2. 如需直接在 `verl` Hydra 配置里一键启动黑盒外部 Agent Harness，可在 `factory.py` + `bridge` 补齐 `lego_rl.environment.type: harness` 的自动编排器（复用已就绪的 `LocalHarnessProxy`）。
 
 ---
 

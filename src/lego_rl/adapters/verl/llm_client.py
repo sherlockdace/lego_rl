@@ -61,6 +61,7 @@ class VerlPolicyClient(AbstractPolicyClient):
         default_sampling_params: dict[str, Any] | None = None,
         default_policy_version: int = 0,
         provenance_schema: str = "verl_provenance_v1",
+        skip_special_tokens: bool = True,
     ) -> None:
         self._llm_client = llm_client
         self._tokenizer = tokenizer
@@ -69,6 +70,7 @@ class VerlPolicyClient(AbstractPolicyClient):
         self._default_sampling_params = dict(default_sampling_params or {})
         self._default_policy_version = default_policy_version
         self._provenance_schema = provenance_schema
+        self._skip_special_tokens = skip_special_tokens
 
     async def sample_turn(
         self,
@@ -169,7 +171,7 @@ class VerlPolicyClient(AbstractPolicyClient):
 
     def _decode_tokens(self, token_ids: list[int]) -> str:
         try:
-            return str(self._tokenizer.decode(token_ids, skip_special_tokens=False))
+            return str(self._tokenizer.decode(token_ids, skip_special_tokens=self._skip_special_tokens))
         except TypeError:
             return str(self._tokenizer.decode(token_ids))
 
@@ -253,9 +255,9 @@ class VerlContinuousTokenBuilder:
             obs_ids = []
         return TurnTokenUpdate(obs_token_ids=obs_ids, next_prompt_ids=next_ids)
 
-    def decode(self, token_ids: list[int]) -> str:
+    def decode(self, token_ids: list[int], *, skip_special_tokens: bool = True) -> str:
         tokenizer = self._builder.tokenizer
         try:
-            return str(tokenizer.decode(token_ids, skip_special_tokens=False))
+            return str(tokenizer.decode(token_ids, skip_special_tokens=skip_special_tokens))
         except TypeError:
             return str(tokenizer.decode(token_ids))

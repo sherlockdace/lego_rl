@@ -129,10 +129,16 @@ class EnvGroupBuilder(ABC):
 | `DELETE /v1/sessions/{id}` | 对应 `close()` | 幂等销毁 Session 并释放底层沙箱。 |
 | `GET /v1/health` | 健康与容量探针 | 返回当前活跃 Session 数、最大并发水位、平均延迟，供上层限流与负载均衡。 |
 
-### 3.2 会话安全与防泄漏机制（Session Lease）
+### 3.2 并发模型、参数说明与防泄漏机制（Session Lease）
 
-- **Ground Truth 不出服务端**：对于防作弊敏感任务，客户端只需传 `task_id`（而非明文隐藏测试集），`Env Server` 根据 `task_id` 从受控存储加载 `ground_truth` 与测试脚本，防止任何环节泄露给模型。
-- **强制租约（Lease TTL）**：每个 Session 创建时绑定 `lease_ttl_s`（例如 600s），返回的 `lease_expires_at` 统一使用 **UTC Unix 时间戳（`time.time()`）** 以确保跨进程/跨主机可比；每次 `step` 自动续租；一旦训练进程崩溃未调用 `DELETE`，服务端后台 Reaper 自动回收 Session 及关联沙箱。
+- **1 个远程服务支撑多任务高并发**：单个 `RemoteEnvServer` 进程内部以 `session_id -> _SessionEntry` 隔离并发 rollout，**不需要**为每个任务或每条 rollout 启动独立服务器。关键构造参数：
+  - `max_sessions`（默认 `1024`）：单副本最大并发活跃 session 数，超限返回 HTTP `429` 触发背压；
+  - `default_lease_ttl_s`（默认 `600.0`）：未显式指定时的默认会话租约秒数；
+  - `reaper_interval_s`（默认 `5.0`）：后台孤儿清理循环扫描间隔；
+  - `max_step_cache_size`（默认 `2`）：每 session 保留的最近 `turn_index` 幂等结果条数上限（防止长对话缓存无限增长）；
+  - `advertised_url`（可选）：多副本水平扩展时返回给客户端的本副本直连地址。
+- **Ground Truth 不出服务端**：对于防作弊敏感任务，客户端只需传 `task_id`（`use_task_id_only=True`），`Env Server` 通过 `task_loader(task_id)` 从受控存储加载 `ground_truth` 与测试脚本，防止任何环节泄露给模型。
+- **强制租约（Lease TTL）**：每个 Session 创建时绑定 `lease_ttl_s`，返回的 `lease_expires_at` 统一使用 **UTC Unix 时间戳（`time.time()`）** 以确保跨进程/跨主机可比；每次 `step` 自动续租；一旦训练进程崩溃未调用 `DELETE`，服务端后台 Reaper 自动回收 Session 及关联沙箱。
 - **幂等键（Idempotency Key）**：`step` 请求携带 `(session_id, turn_index)`，网络超时重试时避免重复执行有副作用的命令（如重复写入文件或重复提交）。
 - **多副本粘性路由与共享连接池**：水平扩展多个 `RemoteEnvServer` 副本时，服务端通过 `advertised_url` 在 `CreateSessionResponse.worker_url` 返回归属副本地址，`RemoteEnvClient` 后续 `step`/`verify`/`close` 自动直连该副本，避免跨副本 404；高并发下通过 `RemoteEnvGroupBuilder` 共享单个 `httpx.AsyncClient` 连接池，防止每个环境实例独立建池耗尽文件描述符。
 
@@ -161,7 +167,7 @@ class EnvGroupBuilder(ABC):
 | 验证模式 | 执行流程 | 适用场景 | 防作弊强度 |
 | :--- | :--- | :--- | :--- |
 | **模式 1：Post-Rollout Test Injection（结束后注入隐藏测试）** | 1) `reset()` 拉起**不含隐藏测试**的干净沙箱；<br>2) `step()` 阶段模型完全看不到测试文件；<br>3) Rollout 彻底结束后，`verify()` 通过 `sandbox.upload_bytes()` 上传隐藏测试并执行；<br>4) `close()` 销毁沙箱。 | **Terminal-Bench / OS 状态变更类任务**（需检查容器内文件、进程、配置等完整终态） | **高**：杜绝 rollout 期间偷看测试，但仍需防极端模型在 rollout 期间篡改 `pytest` / 系统二进制。 |
-| **模式 2：Clean-Room Artifact Verification（洁净室产物验证，Coding 推荐）** | 1) `step()` 结束后，`verify()` 仅从 rollout 沙箱提取**纯产物**（如 `git diff` patch）并立刻释放 rollout 沙箱；<br>2) 将纯 patch 投递给**全新的只读验证沙箱或独立异步 Verifier 服务**执行 `git apply` + 隐藏单元测试。 | **SWE-bench / 代码生成类任务**（终态可由代码补丁完整表达） | **最高**：即使模型在 rollout 沙箱内篡改了 `pytest`、留了后台进程或改了环境变量，也无法影响洁净室打分；且 rollout 沙箱可立刻归还温池复用。 |
+| **模式 2：Clean-Room Artifact Verification（洁净室产物验证，Coding 推荐）** | 1) `step()` 结束后，`verify()` 仅从 rollout 沙箱提取**纯产物**（如 `git diff` patch）并立刻释放 rollout 沙箱；<br>2) 先经 `validate_patch_paths()` 校验补丁路径（拦截 `..`、绝对路径、`.git/`、`hidden_tests` 以及 `sitecustomize.py`/`conftest.py`/`pytest.py` 等劫持文件）；<br>3) 将合法纯 patch 投递给**全新的验证沙箱**执行 `git apply` + 隐藏单元测试（超时记 `reward=0.0, VerifyStatus.OK`，防幸存者偏差）。 | **SWE-bench / 代码生成类任务**（终态可由代码补丁完整表达） | **最高**：即使模型在 rollout 沙箱内篡改了 `pytest`、留了后台进程或试图在补丁里夹带测试劫持脚本，也无法影响洁净室打分；且 rollout 沙箱可立刻归还温池复用。 |
 
 > **重型 Verifier 隔离纪律**：无论采用哪种模式，任何重型纯 Python CPU 校验（如复杂 SymPy 化简、本地编译）或长耗时验证，都**严禁**同步运行在 `GroupRolloutCoordinator` 的 `asyncio` 事件循环线程内，必须通过 `RemoteEnvServer`、独立沙箱或专用 CPU Verifier Worker 进程池做进程外隔离，并为 `verify()` 配置独立的 `verify_timeout_s`。
 

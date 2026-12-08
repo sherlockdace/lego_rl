@@ -1,4 +1,4 @@
-# 00. 快速上手与自定义 Environment 集成指南
+# 快速上手与自定义 Environment 集成指南
 
 如果你是第一次接触 `lego-rl`，只需要看这一篇文档就能在 **5 分钟内跑通本地验证**，并把你自己的 RL 环境（无论是数学/逻辑、代码沙箱还是独立 HTTP 微服务）无缝接入离线 Eval 和新版 `verl` V1 大规模训练。
 
@@ -28,7 +28,11 @@ uv run pytest
 
 ### 1.2 用内置环境和真实 API 跑一次离线 Eval
 
-仓库内置了 [`examples/recipes/eval_openai_api.py`](../examples/recipes/eval_openai_api.py)（以及完整的 Clean-Room 代码修复示例 [`examples/environments/python_bugfix/`](../examples/environments/python_bugfix/)），直接用任意 OpenAI 兼容 API（如 DeepSeek、OpenAI、vLLM）验证多轮工具调用环境与本地沙箱：
+仓库内置了通用多域离线评测脚本 [`examples/recipes/eval_openai_api.py`](../../examples/recipes/eval_openai_api.py)，以及两个完整示范环境：
+- **竞赛编程真实训练范例**：[`examples/environments/deepcoder/`](../../examples/environments/deepcoder/)（`Qwen/Qwen3-4B-Instruct-2507` + `DeepCoder-Preview-Dataset` / `LiveCodeBench v5` + `verl` V1 Score Centering）；
+- **Clean-Room 防作弊代码修复范例**：[`examples/environments/python_bugfix/`](../../examples/environments/python_bugfix/)（多轮 `bash` + `git diff` 净室验证 + `RemoteEnvServer`）。
+
+直接用任意 OpenAI 兼容 API（如 DeepSeek、OpenAI、vLLM）验证多轮工具调用环境与本地沙箱：
 
 ```bash
 export DEEPSEEK_API_KEY="sk-..."
@@ -185,13 +189,14 @@ verifier = CompositeVerifier(
      ```
 
 2. **Clean-Room Artifact Verification（推荐用于 SWE / 代码修复任务）**：
-   - 使用 `CleanRoomCodingEnvironment(rollout_provider, verify_provider=...)`：`verify()` 仅从 rollout 沙箱提取纯 `git diff` 补丁并**立刻释放 rollout 沙箱**，随后在一个全新洁净室沙箱中 `git apply` 并运行隐藏测试，彻底杜绝模型篡改 `pytest` 或留后台进程作弊。
+   - 使用 `CleanRoomCodingEnvironment(rollout_provider, verify_provider=...)`：`verify()` 仅从 rollout 沙箱提取纯 `git diff` 补丁并**立刻释放 rollout 沙箱**；先经 `validate_patch_paths()` 拦截越界路径（`..`、`.git/`、`hidden_tests` 以及 `sitecustomize.py`/`conftest.py`/`pytest.py` 等测试劫持文件），再在一个全新洁净室沙箱中 `git apply` 并运行隐藏测试。
+   - **防幸存者偏差**：隐藏测试阶段若因模型写出死循环而超时，按 `reward=0.0`（`VerifyStatus.OK`）正常扣分，而不是当作 `INFRA_ERROR` 丢弃。
 
 ---
 
 ### 形态 C：独立进程 / 多语言远程环境服务（`RemoteEnvServer`）
 
-当你的环境有重型纯 Python CPU 校验（如复杂 `SymPy`）、特殊系统依赖、或希望由独立团队维护时，用 5 行代码把任意 `Environment` 暴露成独立 HTTP 服务：
+当你的环境有重型纯 Python CPU 校验（如复杂 `SymPy`）、特殊系统依赖、或希望由独立团队维护时，用 5 行代码把任意 `Environment` 暴露成独立 HTTP 服务。**只需启动 1 个远程服务进程（默认 `max_sessions=1024`），即可同时并发承载几百个不同任务、不同 GRPO 组的 rollout**（每条 rollout 自动分配独立 `session_id` 与 `lease_ttl_s` 租约，无需按任务起多个服务）：
 
 ```python
 # run_env_server.py
@@ -236,9 +241,11 @@ builder = RemoteEnvGroupBuilder(
 
 `lego-rl` 通过 `verl` V1 官方配置项 `actor_rollout_ref.rollout.agent.agent_loop_manager_class` 零侵入挂载，**不需要 fork 或修改 `verl` 任何一行代码**。
 
+> **查阅全部配置参数与并发模型**：所有 `lego_rl.*` 配置项的精确含义、默认值、多任务远程环境并发关系、Parquet 列契约以及 Score Centering 必配清单，请参见 [**`docs/guides/configuration-reference.md`**](configuration-reference.md)。
+
 ### 3.1 注册并配置你的自定义环境
 
-将你的自定义环境工厂（一个无参可调用对象 `() -> Environment`）写在任意可 import 的模块里（例如 `my_pkg/envs.py` 中的 `make_quiz_env`），然后参考 [examples/recipes/verl_v1_grpo_multi_domain.yaml](../examples/recipes/verl_v1_grpo_multi_domain.yaml) 配置 Hydra：
+将你的自定义环境工厂（无参 `() -> Environment`，或声明 `sandbox_provider` 参数以自动接收 `lego_rl.sandbox` 注入的沙箱后端，如 `create_env(sandbox_provider=None) -> Environment`）写在任意可 import 的模块里，然后参考 [examples/recipes/verl_v1_grpo_multi_domain.yaml](../../examples/recipes/verl_v1_grpo_multi_domain.yaml) 或 [examples/environments/deepcoder/train.sh](../../examples/environments/deepcoder/train.sh) 配置 Hydra：
 
 ```yaml
 actor_rollout_ref:

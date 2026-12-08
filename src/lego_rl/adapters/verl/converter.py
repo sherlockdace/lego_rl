@@ -178,6 +178,7 @@ class VerlTrajectoryConverter:
         fields["loss_mask"] = _to_backend_array(loss_mask, torch_mod=self._torch)
         fields["input_ids"] = _to_backend_array(input_ids, torch_mod=self._torch)
         fields["position_ids"] = _to_backend_array(position_ids, torch_mod=self._torch)
+        fields.setdefault("multi_modal_inputs", {})
         fields["num_turns"] = sub.num_turns
 
         if sub.rollout_logprobs is not None:

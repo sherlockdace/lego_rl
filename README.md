@@ -6,7 +6,7 @@ English | [简体中文](README_CN.md)
 
 `lego-rl` is a lightweight, composable integration layer designed to cleanly fuse **completely decoupled RL environments and large-scale execution sandboxes** with the **latest `verl` training runtime**—without forking `verl`, duplicating RL training algorithms, or sacrificing Token-In-Token-Out (TITO) fidelity.
 
-> **Project Status**: Phases 0–3 core architecture and pure-CPU verifiable modules are implemented (`env`, `provenance`, `bridge`, `sandbox`, `adapters.verl`). New users should start with [`docs/00-quickstart-and-env-guide.md`](docs/00-quickstart-and-env-guide.md).
+> **Project Status**: Phases 0–3 core architecture and pure-CPU verifiable modules are implemented (`env`, `provenance`, `bridge`, `sandbox`, `adapters.verl`). New users should start with [`docs/guides/quickstart-and-env-guide.md`](docs/guides/quickstart-and-env-guide.md).
 
 ---
 
@@ -25,7 +25,7 @@ uv sync --extra k8s      # Kubernetes Pod / gVisor / Kata sandbox integration
 uv sync --extra verl     # Upstream verl V1 training runtime integration
 ```
 
-- **5-Minute Onboarding & Custom Environment Guide**: [`docs/00-quickstart-and-env-guide.md`](docs/00-quickstart-and-env-guide.md)
+- **5-Minute Onboarding & Custom Environment Guide**: [`docs/guides/quickstart-and-env-guide.md`](docs/guides/quickstart-and-env-guide.md)
 - **Examples Catalog (Environments & Recipes)**: [`examples/README.md`](examples/README.md) (including Clean-Room [`python_bugfix`](examples/environments/python_bugfix/))
 - **Multi-Domain Offline API Eval Recipe**: [`examples/recipes/eval_openai_api.py`](examples/recipes/eval_openai_api.py)
 - **`verl` V1 Multi-Domain Training Recipe**: [`examples/recipes/verl_v1_grpo_multi_domain.yaml`](examples/recipes/verl_v1_grpo_multi_domain.yaml)
@@ -94,13 +94,14 @@ flowchart TB
 
 | Document | Description |
 | :--- | :--- |
-| [`docs/00-quickstart-and-env-guide.md`](docs/00-quickstart-and-env-guide.md) | **Beginner Onboarding & Custom Environment Guide**: 5-minute quickstart, 3 environment integration patterns (in-process, anti-hacking sandbox, Remote Env Server), and `verl` V1 launch guide |
-| [`docs/01-research-and-landscape.md`](docs/01-research-and-landscape.md) | Research synthesis (`verl`, `uni-agent`, `NeMo-Gym`, `Tinker`, `MAI-2 Rocket`, `Harbor`), hypothesis validation, and Borrow-vs-Skip boundaries |
-| [`docs/02-system-architecture.md`](docs/02-system-architecture.md) | Three-plane architecture, end-to-end sequence flow, package dependency rules, straggler control, and `infra_error` isolation |
-| [`docs/03-environment-and-reward-protocol.md`](docs/03-environment-and-reward-protocol.md) | Decoupled `Environment`, `EnvGroupBuilder`, `Remote Env Server` protocol, and composable `Verifier` / reward design |
-| [`docs/04-sampling-provenance-and-algorithms.md`](docs/04-sampling-provenance-and-algorithms.md) | Lossless rollout provenance passthrough, `TransferQueue` native tensor alignment, TITO alignment, and context compaction splitting |
-| [`docs/05-sandbox-management.md`](docs/05-sandbox-management.md) | Tiered execution model, Harbor evaluation & adapter design, `SandboxProvider` SPI, and large-scale K8s WarmPool governance |
-| [`docs/06-verl-integration-and-roadmap.md`](docs/06-verl-integration-and-roadmap.md) | New `verl` integration hooks, optional external harness proxy, configuration model, and Phase 0–3 roadmap |
+| [`docs/guides/quickstart-and-env-guide.md`](docs/guides/quickstart-and-env-guide.md) | **Beginner Onboarding & Custom Environment Guide**: 5-minute quickstart, 3 environment integration patterns (in-process, anti-hacking sandbox, Remote Env Server), and `verl` V1 launch guide |
+| [`docs/guides/configuration-reference.md`](docs/guides/configuration-reference.md) | **Configuration & Concepts Reference**: Complete parameter dictionary for `lego_rl.*` & `verl` V1 Score Centering, RemoteEnvServer/Sandbox concurrency model, Parquet schema, and Harness status |
+| [`docs/architecture/01-research-and-landscape.md`](docs/architecture/01-research-and-landscape.md) | Research synthesis (`verl`, `uni-agent`, `NeMo-Gym`, `Tinker`, `MAI-2 Rocket`, `Harbor`), hypothesis validation, and Borrow-vs-Skip boundaries |
+| [`docs/architecture/02-system-architecture.md`](docs/architecture/02-system-architecture.md) | Three-plane architecture, end-to-end sequence flow, package dependency rules, straggler control, and `infra_error` isolation |
+| [`docs/architecture/03-environment-and-reward-protocol.md`](docs/architecture/03-environment-and-reward-protocol.md) | Decoupled `Environment`, `EnvGroupBuilder`, `Remote Env Server` protocol, and composable `Verifier` / reward design |
+| [`docs/architecture/04-sampling-provenance-and-algorithms.md`](docs/architecture/04-sampling-provenance-and-algorithms.md) | Lossless rollout provenance passthrough, `TransferQueue` native tensor alignment, TITO alignment, and context compaction splitting |
+| [`docs/architecture/05-sandbox-management.md`](docs/architecture/05-sandbox-management.md) | Tiered execution model, Harbor evaluation & adapter design, `SandboxProvider` SPI, and large-scale K8s WarmPool governance |
+| [`docs/architecture/06-verl-integration-and-roadmap.md`](docs/architecture/06-verl-integration-and-roadmap.md) | New `verl` integration hooks, optional external harness proxy, configuration model, and Phase 0–3 roadmap |
 | [`AGENTS.md`](AGENTS.md) | Engineering invariants, dependency red lines, and workflow rules for contributors and AI agents |
 
 ---

@@ -306,6 +306,9 @@ def _create_single_worker(
         resolved_tokenizer,
         verl_tool_parser=verl_tool_parser,
         provenance_store=prov_store,
+        # Preserve special tokens only when a text-based fallback tool parser (e.g. Hermes)
+        # needs tags like <tool_call>; otherwise strip trailing EOS/im_end tokens cleanly.
+        skip_special_tokens=fallback_tool_parser is None,
     )
     max_resp = _cfg_get(rollout_cfg, "response_length", None)
     packer = TrajectoryPacker(max_response_tokens=int(max_resp) if max_resp else None)
@@ -324,6 +327,28 @@ def _create_single_worker(
         packer=packer,
         converter=VerlTrajectoryConverter(),
     )
+
+
+class _RayLegoRolloutWorkerImpl:
+    """Module-level Ray actor target (avoids closure cloudpickle issues across nodes)."""
+
+    def __init__(self, cfg: Any, client: Any) -> None:
+        self._worker = _create_single_worker(cfg, client)
+
+    async def generate_sequences(self, batch: Any) -> None:
+        await self._worker.generate_sequences(batch)
+
+
+_RAY_WORKER_ACTOR_CLS: Any | None = None
+
+
+def _get_ray_worker_actor_cls() -> Any:
+    global _RAY_WORKER_ACTOR_CLS
+    if _RAY_WORKER_ACTOR_CLS is None:
+        import ray  # type: ignore[import-not-found]
+
+        _RAY_WORKER_ACTOR_CLS = ray.remote(_RayLegoRolloutWorkerImpl)
+    return _RAY_WORKER_ACTOR_CLS
 
 
 def create_verl_workers(
@@ -355,14 +380,7 @@ def create_verl_workers(
 
     import ray  # type: ignore[import-not-found]
 
-    @ray.remote
-    class _RayLegoRolloutWorker:
-        def __init__(self, cfg: Any, client: Any) -> None:
-            self._worker = _create_single_worker(cfg, client)
-
-        async def generate_sequences(self, batch: Any) -> None:
-            await self._worker.generate_sequences(batch)
-
+    ray_worker_cls = _get_ray_worker_actor_cls()
     node_ids = [
         node["NodeID"]
         for node in ray.nodes()
@@ -376,5 +394,5 @@ def create_verl_workers(
                 node_id=node_ids[i % len(node_ids)],
                 soft=True,
             )
-        workers.append(_RayLegoRolloutWorker.options(**opts).remote(config, llm_client))
+        workers.append(ray_worker_cls.options(**opts).remote(config, llm_client))
     return workers
