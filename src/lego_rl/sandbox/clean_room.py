@@ -15,6 +15,7 @@ Workflow:
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from pathlib import PurePosixPath
 from typing import Any
 
 from lego_rl.env.protocol import (
@@ -36,6 +37,67 @@ from lego_rl.sandbox.shell import (
 from lego_rl.sandbox.spi import SandboxHandle, SandboxProvider, SandboxSpec
 
 SandboxSetupHook = Callable[[SandboxProvider, SandboxHandle, TaskSpec], Awaitable[None]]
+
+# Files commonly abused to hijack Python test runners (e.g., pytest/unittest shadowing
+# or interpreter startup hooks). Rejected in model patches unless explicitly part of
+# the task's initial files.
+_DEFAULT_DISALLOWED_PATCH_BASENAMES: frozenset[str] = frozenset(
+    {
+        "sitecustomize.py",
+        "usercustomize.py",
+        "conftest.py",
+        "unittest.py",
+        "pytest.py",
+    }
+)
+
+
+def _extract_patch_paths(patch_text: str) -> list[str]:
+    """Extract all touched file paths from a unified git diff."""
+    paths: list[str] = []
+    for raw_line in patch_text.splitlines():
+        candidate: str | None = None
+        if raw_line.startswith("+++ ") or raw_line.startswith("--- "):
+            candidate = raw_line[4:].split("\t", 1)[0].strip()
+            if candidate in ("/dev/null", "dev/null"):
+                continue
+            if candidate.startswith("a/") or candidate.startswith("b/"):
+                candidate = candidate[2:]
+        elif raw_line.startswith("rename from "):
+            candidate = raw_line[len("rename from ") :].strip()
+        elif raw_line.startswith("rename to "):
+            candidate = raw_line[len("rename to ") :].strip()
+        if candidate:
+            if candidate.startswith('"') and candidate.endswith('"') and len(candidate) >= 2:
+                candidate = candidate[1:-1]
+            paths.append(candidate)
+    return list(dict.fromkeys(paths))
+
+
+def validate_patch_paths(
+    patch_bytes: bytes,
+    *,
+    hidden_test_paths: set[str] | frozenset[str] = frozenset(),
+    initial_file_paths: set[str] | frozenset[str] = frozenset(),
+) -> list[str]:
+    """Return a list of disallowed paths touched by ``patch_bytes`` (empty iff safe)."""
+    normalized_hidden = {PurePosixPath(p).as_posix().lstrip("./") for p in hidden_test_paths}
+    normalized_initial = {PurePosixPath(p).as_posix().lstrip("./") for p in initial_file_paths}
+    text = patch_bytes.decode("utf-8", errors="replace")
+    disallowed: list[str] = []
+    for raw_path in _extract_patch_paths(text):
+        p = PurePosixPath(raw_path)
+        norm = p.as_posix().lstrip("./")
+        if p.is_absolute() or ".." in p.parts or (p.parts and p.parts[0] == ".git"):
+            disallowed.append(raw_path)
+            continue
+        if norm in normalized_hidden:
+            disallowed.append(raw_path)
+            continue
+        if p.name in _DEFAULT_DISALLOWED_PATCH_BASENAMES and norm not in normalized_initial:
+            disallowed.append(raw_path)
+            continue
+    return disallowed
 
 
 async def _default_prepare_sandbox(
@@ -66,10 +128,11 @@ class CleanRoomArtifactVerifier:
         *,
         extract_command: str = "git diff",
         patch_path: str = ".lego_clean_room.patch",
-        apply_command: str = "git apply --whitespace=nowarn .lego_clean_room.patch",
+        apply_command: str = "git apply --whitespace=nowarn .lego_clean_room.patch && rm -f .lego_clean_room.patch",
         extract_timeout_s: float = 30.0,
         verify_timeout_s: float = 120.0,
         prepare_clean_room: SandboxSetupHook | None = None,
+        validate_patch: bool = True,
     ) -> None:
         self._verify_provider = verify_provider
         self._extract_command = extract_command
@@ -78,6 +141,7 @@ class CleanRoomArtifactVerifier:
         self._extract_timeout_s = extract_timeout_s
         self._verify_timeout_s = verify_timeout_s
         self._prepare_clean_room = prepare_clean_room or _default_prepare_sandbox
+        self._validate_patch = validate_patch
 
     async def verify_from_rollout_sandbox(
         self,
@@ -94,7 +158,6 @@ class CleanRoomArtifactVerifier:
                 timeout_s=self._extract_timeout_s,
             )
         except Exception as exc:
-            await rollout_provider.release(rollout_handle, dirty=True)
             return RewardResult(
                 reward=0.0,
                 status=VerifyStatus.INFRA_ERROR,
@@ -126,6 +189,23 @@ class CleanRoomArtifactVerifier:
 
     async def verify_patch(self, *, task: TaskSpec, patch_bytes: bytes) -> RewardResult:
         """Apply ``patch_bytes`` inside a fresh clean-room sandbox and execute hidden tests."""
+        if self._validate_patch and patch_bytes.strip():
+            hidden_tests_map = task.ground_truth.get("hidden_tests", {})
+            initial_files_map = task.metadata.get("initial_files", {})
+            disallowed = validate_patch_paths(
+                patch_bytes,
+                hidden_test_paths=set(hidden_tests_map) if isinstance(hidden_tests_map, dict) else set(),
+                initial_file_paths=set(initial_files_map) if isinstance(initial_files_map, dict) else set(),
+            )
+            if disallowed:
+                return RewardResult(
+                    reward=0.0,
+                    success=False,
+                    components={"patch_policy": 0.0, "patch_apply": 0.0, "tests": 0.0},
+                    status=VerifyStatus.OK,
+                    diagnostics={"stage": "patch_policy", "disallowed_paths": disallowed},
+                )
+
         spec = SandboxSpec.model_validate(task.sandbox_spec) if task.sandbox_spec else SandboxSpec()
         clean_handle: SandboxHandle | None = None
         try:
@@ -178,10 +258,19 @@ class CleanRoomArtifactVerifier:
                 await self._verify_provider.release(clean_handle, dirty=True)
 
         if test_res.timed_out:
+            # Infinite-loop / slow patch during hidden test execution is a 0.0 task failure,
+            # NOT an infrastructure error (avoiding survivor bias from dropping bad rollouts).
             return RewardResult(
                 reward=0.0,
-                status=VerifyStatus.TIMEOUT,
-                diagnostics={"stage": "tests", "stdout": test_res.stdout, "stderr": test_res.stderr},
+                success=False,
+                components={"patch_apply": 1.0, "tests": 0.0},
+                status=VerifyStatus.OK,
+                diagnostics={
+                    "stage": "tests",
+                    "timed_out": True,
+                    "stdout": test_res.stdout,
+                    "stderr": test_res.stderr,
+                },
             )
 
         passed = test_res.exit_code == 0

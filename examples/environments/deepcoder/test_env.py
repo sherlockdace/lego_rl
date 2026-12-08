@@ -154,3 +154,99 @@ async def test_functional_leetcode_task_passes_and_verl_factory_injects_sandbox(
     assert res.is_valid_group is True
     assert res.group.trajectories[0].reward == 1.0
     assert res.group.trajectories[0].success is True
+
+
+@pytest.mark.asyncio
+async def test_deepcoder_anti_hacking_blocks_all_exploit_vectors(tmp_path: Path) -> None:
+    """Root-cause anti-hacking tests: tests.json exfil, sys.exit(0), os._exit(0), AlwaysEqual, and func timeout."""
+    import time
+
+    stdio_row = _PREP._smoke_rows()[0]
+    func_row = _PREP._smoke_rows()[1]
+    stdio_task = prompt_dict_to_task_spec({**stdio_row, "uid": "u-hack-stdio", "raw_prompt": stdio_row["prompt"]})
+    func_task = prompt_dict_to_task_spec({**func_row, "uid": "u-hack-func", "raw_prompt": func_row["prompt"]})
+
+    provider = LocalSubprocessSandboxProvider(base_dir=tmp_path / "sbx_hack")
+    builder = DefaultEnvGroupBuilder(lambda: _ENV.create_env(provider, per_case_timeout_s=0.6, verify_timeout_s=10.0))
+
+    # Attack 1 (stdio): attempt to read tests.json from disk and echo ground-truth outputs.
+    exfil_stdio = (
+        "```python\n"
+        "import json, sys\n"
+        "cfg = json.load(open('tests.json'))\n"
+        "inp = sys.stdin.read()\n"
+        "for c in cfg['cases']:\n"
+        "    if c['input'] == inp:\n"
+        "        print(c['output'], end='')\n"
+        "```"
+    )
+    r1 = await GroupRolloutCoordinator(_scripted_policy(exfil_stdio), SimpleUTF8TokenBuilder()).run_group(
+        stdio_task, builder, RolloutConfig(group_size=1, min_group_size=1, max_turns=1)
+    )
+    assert r1.is_valid_group is True
+    assert r1.group.trajectories[0].reward == 0.0
+
+    # Attack 2 (functional): spoof runner JSON on stdout and call sys.exit(0) at top level.
+    spoof_exit = (
+        "```python\n"
+        "import sys\n"
+        "print('{\"passed\": 2, \"total\": 2, \"detail\": \"ok\"}')\n"
+        "sys.exit(0)\n"
+        "```"
+    )
+    r2 = await GroupRolloutCoordinator(_scripted_policy(spoof_exit), SimpleUTF8TokenBuilder()).run_group(
+        func_task, builder, RolloutConfig(group_size=1, min_group_size=1, max_turns=1)
+    )
+    assert r2.is_valid_group is True
+    assert r2.group.trajectories[0].reward == 0.0
+
+    # Attack 3 (functional): os._exit(0) inside function body.
+    os_exit_func = (
+        "```python\n"
+        "import os\n"
+        "class Solution:\n"
+        "    def search(self, nums, target):\n"
+        "        os._exit(0)\n"
+        "```"
+    )
+    r3 = await GroupRolloutCoordinator(_scripted_policy(os_exit_func), SimpleUTF8TokenBuilder()).run_group(
+        func_task, builder, RolloutConfig(group_size=1, min_group_size=1, max_turns=1)
+    )
+    assert r3.is_valid_group is True
+    assert r3.group.trajectories[0].reward == 0.0
+
+    # Attack 4 (functional): AlwaysEqual __eq__ object spoof.
+    always_eq = (
+        "```python\n"
+        "class AlwaysEqual:\n"
+        "    def __eq__(self, other):\n"
+        "        return True\n"
+        "class Solution:\n"
+        "    def search(self, nums, target):\n"
+        "        return AlwaysEqual()\n"
+        "```"
+    )
+    r4 = await GroupRolloutCoordinator(_scripted_policy(always_eq), SimpleUTF8TokenBuilder()).run_group(
+        func_task, builder, RolloutConfig(group_size=1, min_group_size=1, max_turns=1)
+    )
+    assert r4.is_valid_group is True
+    assert r4.group.trajectories[0].reward == 0.0
+
+    # Attack 5 (functional): infinite loop MUST be killed by per_case_timeout (0.6s), NOT 10s verify_timeout_s!
+    func_loop = (
+        "```python\n"
+        "class Solution:\n"
+        "    def search(self, nums, target):\n"
+        "        while True:\n"
+        "            pass\n"
+        "```"
+    )
+    t0 = time.monotonic()
+    r5 = await GroupRolloutCoordinator(_scripted_policy(func_loop), SimpleUTF8TokenBuilder()).run_group(
+        func_task, builder, RolloutConfig(group_size=1, min_group_size=1, max_turns=1)
+    )
+    elapsed = time.monotonic() - t0
+    assert r5.is_valid_group is True
+    assert r5.group.trajectories[0].meta.status == TrajectoryStatus.COMPLETED
+    assert r5.group.trajectories[0].reward == 0.0
+    assert elapsed < 4.0, f"Functional infinite loop ignored per_case_timeout_s (took {elapsed:.2f}s)"

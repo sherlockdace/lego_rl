@@ -118,7 +118,9 @@ class _KubernetesClientBackend:
                     text_in = stdin_data.decode("ascii")
                     for offset in range(0, len(text_in), 32768):
                         ws.write_stdin(text_in[offset : offset + 32768])
-                    ws.write_stdin("\n")
+                    close_stdin = getattr(ws, "close_stdin", None)
+                    if callable(close_stdin):
+                        close_stdin()
                 while ws.is_open():
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -312,14 +314,20 @@ class K8sSandboxProvider(SandboxProvider):
         exec_params = inspect.signature(backend.exec_in_pod).parameters
 
         # Prefer streaming over stdin (no Linux ARG_MAX ceiling for large test suites/patches).
+        # Use an explicit EOF sentinel line because K8s exec WebSocket (v4.channel.k8s.io)
+        # does not reliably close stdin on all client/apiserver versions.
         if "stdin_data" in exec_params and len(b64) > 32768:
-            cmd = f"mkdir -p \"$(dirname {quoted_path})\" && base64 -d > {quoted_path}"
+            sentinel = "__LEGO_RL_B64_EOF__"
+            cmd = (
+                f"mkdir -p \"$(dirname {quoted_path})\" && "
+                f"sed -n '/^{sentinel}$/q;p' | base64 -d > {quoted_path}"
+            )
             _, err_raw, rc, timed_out = await backend.exec_in_pod(
                 self._namespace,
                 handle.sandbox_id,
                 cmd,
                 timeout_s=30.0,
-                stdin_data=b64.encode("ascii"),
+                stdin_data=f"{b64}\n{sentinel}\n".encode("ascii"),
             )
             if rc != 0 or timed_out:
                 raise RuntimeError(

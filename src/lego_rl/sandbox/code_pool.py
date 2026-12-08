@@ -51,6 +51,7 @@ class StatelessCodePoolProvider(SandboxProvider):
         self._base_url = base_url.rstrip("/")
         self._run_endpoint = run_endpoint if run_endpoint.startswith("/") else f"/{run_endpoint}"
         self._default_language = default_language
+        self._timeout_s = timeout_s
         self._external_client = http_client is not None
         self._client = http_client or httpx.AsyncClient(
             base_url=self._base_url,
@@ -89,7 +90,14 @@ class StatelessCodePoolProvider(SandboxProvider):
             payload["files"] = encoded_files
 
         start = time.monotonic()
-        resp = await self._client.post(f"{self._base_url}{self._run_endpoint}", json=payload)
+        # Ensure HTTP client read timeout always exceeds remote run_timeout so code
+        # timeouts return structured `timed_out=True` instead of raising httpx.ReadTimeout.
+        http_timeout = max(self._timeout_s, timeout_s + 10.0)
+        resp = await self._client.post(
+            f"{self._base_url}{self._run_endpoint}",
+            json=payload,
+            timeout=http_timeout,
+        )
         resp.raise_for_status()
         body = resp.json()
         duration_ms = (time.monotonic() - start) * 1000.0

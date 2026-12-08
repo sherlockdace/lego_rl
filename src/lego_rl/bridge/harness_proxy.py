@@ -17,7 +17,8 @@ import asyncio
 import json
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -102,6 +103,7 @@ class LocalHarnessProxy:
         tool_parser: ToolParser | None = None,
         provenance_store: ProvenanceStore | None = None,
         session_ttl_s: float = 1800.0,
+        reap_interval_s: float = 30.0,
         clock: Callable[[], float] = time.monotonic,
         record_rollout_logprobs: bool = True,
         record_sampling_logprobs: bool = True,
@@ -114,6 +116,7 @@ class LocalHarnessProxy:
         self._tool_parser = tool_parser
         self._provenance_store = provenance_store
         self._session_ttl_s = session_ttl_s
+        self._reap_interval_s = reap_interval_s
         self._clock = clock
         self._record_rollout_logprobs = record_rollout_logprobs
         self._record_sampling_logprobs = record_sampling_logprobs
@@ -148,22 +151,52 @@ class LocalHarnessProxy:
     async def reap_expired_sessions(self) -> int:
         """Evict expired/abandoned harness sessions and purge any sidecar provenance."""
         now = self._clock()
-        expired_ids = [sid for sid, sess in self._sessions.items() if sess.expires_at <= now]
+        candidate_ids = [sid for sid, sess in list(self._sessions.items()) if sess.expires_at <= now]
         reaped = 0
-        for sid in expired_ids:
-            sess = self._sessions.pop(sid, None)
+        for sid in candidate_ids:
+            sess = self._sessions.get(sid)
             if sess is None:
                 continue
-            if self._provenance_store is not None:
-                seq_ids = [
-                    t.sampling.provenance_ref.sequence_id
-                    for t in sess.turns
-                    if t.sampling.provenance_ref is not None
-                ]
-                if seq_ids:
-                    await self._provenance_store.delete(seq_ids)
-            reaped += 1
+            async with sess.lock:
+                # Re-check after acquiring lock in case an in-flight turn refreshed or finished it.
+                if self._sessions.get(sid) is not sess or sess.expires_at > self._clock():
+                    continue
+                self._sessions.pop(sid, None)
+                if self._provenance_store is not None:
+                    seq_ids = [
+                        t.sampling.provenance_ref.sequence_id
+                        for t in sess.turns
+                        if t.sampling.provenance_ref is not None
+                    ]
+                    if seq_ids:
+                        await self._provenance_store.delete(seq_ids)
+                reaped += 1
         return reaped
+
+    @staticmethod
+    def _materialize_session(
+        sess: _HarnessSession,
+        *,
+        reward: float | None = None,
+        success: bool | None = None,
+        status: TrajectoryStatus = TrajectoryStatus.COMPLETED,
+    ) -> Trajectory:
+        turns = list(sess.turns)
+        if turns:
+            turns[-1] = turns[-1].model_copy(update={"done": True})
+        return Trajectory(
+            meta=TrajectoryMeta(
+                episode_id=sess.session_id,
+                group_id=sess.group_id,
+                task_id=sess.task_id,
+                role=TrajectoryRole.PRIMARY,
+                trainable=True,
+                status=status,
+            ),
+            turns=turns,
+            reward=reward,
+            success=success,
+        )
 
     def finish_session(
         self,
@@ -177,26 +210,47 @@ class LocalHarnessProxy:
         sess = self._sessions.pop(session_id, None)
         if sess is None:
             raise KeyError(f"Harness session '{session_id}' not found.")
+        return self._materialize_session(sess, reward=reward, success=success, status=status)
 
-        if sess.turns:
-            sess.turns[-1] = sess.turns[-1].model_copy(update={"done": True})
-
-        return Trajectory(
-            meta=TrajectoryMeta(
-                episode_id=sess.session_id,
-                group_id=sess.group_id,
-                task_id=sess.task_id,
-                role=TrajectoryRole.PRIMARY,
-                trainable=True,
-                status=status,
-            ),
-            turns=sess.turns,
-            reward=reward,
-            success=success,
-        )
+    async def afinish_session(
+        self,
+        session_id: str,
+        *,
+        reward: float | None = None,
+        success: bool | None = None,
+        status: TrajectoryStatus = TrajectoryStatus.COMPLETED,
+    ) -> Trajectory:
+        """Async variant of ``finish_session`` that waits for any in-flight turn lock."""
+        sess = self._sessions.get(session_id)
+        if sess is None:
+            raise KeyError(f"Harness session '{session_id}' not found.")
+        async with sess.lock:
+            popped = self._sessions.pop(session_id, None)
+            if popped is None:
+                raise KeyError(f"Harness session '{session_id}' not found.")
+            return self._materialize_session(popped, reward=reward, success=success, status=status)
 
     def _build_app(self) -> FastAPI:
-        app = FastAPI(title="lego-rl Local Harness Proxy")
+        @asynccontextmanager
+        async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+            stop_event = asyncio.Event()
+
+            async def _reaper_loop() -> None:
+                while not stop_event.is_set():
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=self._reap_interval_s)
+                    except TimeoutError:
+                        await self.reap_expired_sessions()
+
+            reaper_task = asyncio.create_task(_reaper_loop())
+            try:
+                yield
+            finally:
+                stop_event.set()
+                await reaper_task
+                await self.reap_expired_sessions()
+
+        app = FastAPI(title="lego-rl Local Harness Proxy", lifespan=lifespan)
 
         @app.post("/v1/chat/completions")
         async def chat_completions(
@@ -204,14 +258,19 @@ class LocalHarnessProxy:
             x_lego_session_id: str | None = Header(default=None),
         ) -> dict[str, Any]:
             sid = x_lego_session_id or req.extra_body.get("session_id")
-            if not sid or sid not in self._sessions:
+            sess = self._sessions.get(sid) if sid else None
+            if not sid or sess is None:
                 raise HTTPException(
                     status_code=400,
                     detail="Missing or unknown X-Lego-Session-Id header for harness tracking.",
                 )
 
-            sess = self._sessions[sid]
             async with sess.lock:
+                if self._sessions.get(sid) is not sess:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Harness session '{sid}' was already closed or expired.",
+                    )
                 sess.expires_at = self._clock() + sess.lease_ttl_s
                 tools = _parse_openai_tools(req.tools) or sess.tools
                 sess.tools = tools

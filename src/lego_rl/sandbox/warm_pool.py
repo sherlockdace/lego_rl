@@ -171,10 +171,19 @@ class WarmPoolBroker:
             async with sem:
                 return await self._backend.acquire(spec)
 
-        handles = await asyncio.gather(*(_acquire_one() for _ in range(needed)))
-        for handle in handles:
-            pool.append((handle, spec))
-        return len(handles)
+        results = await asyncio.gather(*(_acquire_one() for _ in range(needed)), return_exceptions=True)
+        added = 0
+        first_error: BaseException | None = None
+        for res in results:
+            if isinstance(res, BaseException):
+                if first_error is None:
+                    first_error = res
+            else:
+                pool.append((res, spec))
+                added += 1
+        if first_error is not None:
+            raise first_error
+        return added
 
     async def prefetch_images(self, images: Sequence[str], *, count_per_image: int = 1) -> int:
         """Warm standby sandboxes for an upcoming batch's images."""
@@ -183,6 +192,26 @@ class WarmPoolBroker:
             target = max(count_per_image, self._warm_targets.get(img, 0))
             total += await self.prewarm_image(img, target)
         return total
+
+    @staticmethod
+    def _is_warm_spec_compatible(warm_spec: SandboxSpec, req_spec: SandboxSpec) -> bool:
+        return (
+            warm_spec.image == req_spec.image
+            and warm_spec.cpu_cores >= req_spec.cpu_cores
+            and warm_spec.memory_mb >= req_spec.memory_mb
+            and warm_spec.network_mode == req_spec.network_mode
+            and warm_spec.env_vars == req_spec.env_vars
+        )
+
+    def _pop_compatible_warm(self, req_spec: SandboxSpec) -> SandboxHandle | None:
+        pool = self._warm_pools.get(req_spec.image)
+        if not pool:
+            return None
+        for idx, (handle, warm_spec) in enumerate(pool):
+            if self._is_warm_spec_compatible(warm_spec, req_spec):
+                del pool[idx]
+                return handle
+        return None
 
     async def _release_entry(self, entry: _LeasedSandbox, *, dirty: bool) -> None:
         async with entry.lock:
@@ -262,9 +291,9 @@ class WarmPoolBroker:
             self._inflight_acquires += 1
             start = time.monotonic()
             try:
-                pool = self._warm_pools.get(req.spec.image)
-                if pool:
-                    backend_handle, _ = pool.popleft()
+                warm_handle = self._pop_compatible_warm(req.spec)
+                if warm_handle is not None:
+                    backend_handle = warm_handle
                     self.metrics.warm_pool_hits += 1
                 else:
                     backend_handle = await self._backend.acquire(req.spec, timeout_s=req.timeout_s)

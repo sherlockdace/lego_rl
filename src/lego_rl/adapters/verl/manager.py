@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from lego_rl.adapters.verl.converter import (
@@ -50,7 +50,11 @@ def _extract_prompt_items(batch: Any) -> tuple[list[dict[str, Any]], bool]:
     """Unpack a ``verl`` ``TensorDict`` or plain list of prompt dicts."""
     if isinstance(batch, Sequence) and not isinstance(batch, (str, bytes)):
         items = [dict(item) for item in batch]
-        validate = bool(items[0].pop("validate", False)) if items else False
+        validate = False
+        for idx, item in enumerate(items):
+            item_val = item.pop("validate", False)
+            if idx == 0:
+                validate = bool(item_val)
         return items, validate
 
     validate = bool(_unwrap_value(batch["validate"])) if "validate" in batch else False
@@ -76,9 +80,8 @@ def _extract_prompt_items(batch: Any) -> tuple[list[dict[str, Any]], bool]:
 def prompt_dict_to_task_spec(prompt: dict[str, Any]) -> TaskSpec:
     """Convert a ``verl`` dataset prompt dict into a ``lego_rl.env.TaskSpec``."""
     uid = str(prompt["uid"])
-    extra_info = prompt.get("extra_info") or {}
-    if not isinstance(extra_info, dict):
-        extra_info = {}
+    raw_extra = prompt.get("extra_info")
+    extra_info: dict[str, Any] = dict(raw_extra) if isinstance(raw_extra, Mapping) else {}
 
     raw_prompt = prompt.get("raw_prompt") or prompt.get("prompt") or []
     if isinstance(raw_prompt, str):
@@ -86,12 +89,12 @@ def prompt_dict_to_task_spec(prompt: dict[str, Any]) -> TaskSpec:
     else:
         messages = [dict(m) for m in raw_prompt]
 
-    reward_model = prompt.get("reward_model") or {}
+    reward_model = prompt.get("reward_model")
     ground_truth: dict[str, Any] = {}
-    if isinstance(reward_model, dict) and "ground_truth" in reward_model:
+    if isinstance(reward_model, Mapping) and "ground_truth" in reward_model:
         gt = reward_model["ground_truth"]
-        ground_truth = dict(gt) if isinstance(gt, dict) else {"answer": gt}
-    elif isinstance(prompt.get("ground_truth"), dict):
+        ground_truth = dict(gt) if isinstance(gt, Mapping) else {"answer": gt}
+    elif isinstance(prompt.get("ground_truth"), Mapping):
         ground_truth = dict(prompt["ground_truth"])
 
     domain = str(
@@ -106,7 +109,7 @@ def prompt_dict_to_task_spec(prompt: dict[str, Any]) -> TaskSpec:
         domain=domain,
         prompt=messages,
         ground_truth=ground_truth,
-        sandbox_spec=dict(sandbox_spec) if isinstance(sandbox_spec, dict) else None,
+        sandbox_spec=dict(sandbox_spec) if isinstance(sandbox_spec, Mapping) else None,
         metadata={k: v for k, v in extra_info.items() if k not in {"task_id", "domain", "sandbox_spec"}},
     )
 
@@ -175,6 +178,11 @@ class LegoRolloutWorker:
     async def _run_prompt_group(self, prompt: dict[str, Any], *, partition_id: str) -> None:
         uid = str(prompt["uid"])
         if "_" in uid:
+            await self._tq.async_kv_put(
+                key=uid,
+                partition_id=partition_id,
+                tag=prompt_status_tag(PROMPT_FAILURE),
+            )
             raise ValueError(
                 f"verl tq_schema forbids '_' in prompt uid (got {uid!r}); "
                 "tq_schema.uid_of() splits on the first '_'."

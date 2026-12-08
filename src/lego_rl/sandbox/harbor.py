@@ -334,10 +334,18 @@ class HarborTaskEnvironment(Environment):
             )
 
         if exec_res.timed_out:
+            # Slow/infinite-loop solution during hidden test execution is a 0.0 task failure,
+            # NOT an infrastructure error (preventing survivor bias in RL training batches).
             return RewardResult(
                 reward=0.0,
-                status=VerifyStatus.TIMEOUT,
-                diagnostics={"stdout": exec_res.stdout, "stderr": exec_res.stderr},
+                success=False,
+                components={"tests": 0.0},
+                status=VerifyStatus.OK,
+                diagnostics={
+                    "timed_out": True,
+                    "stdout": exec_res.stdout,
+                    "stderr": exec_res.stderr,
+                },
             )
 
         passed = exec_res.exit_code == 0

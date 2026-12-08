@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 from typing import Any
 
 from lego_rl.env import (
@@ -36,12 +37,82 @@ DOMAIN = "deepcoder"
 _PYTHON_FENCE_RE = re.compile(r"```(?:python3?|py)\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _ANY_FENCE_RE = re.compile(r"```\s*\n(.*?)```", re.DOTALL)
 
-# Executed strictly inside the isolated sandbox; reads solution.py + tests.json.
+# Executed strictly inside the isolated sandbox; reads tests.json, unlinks it
+# immediately before any untrusted code runs, and executes every stdio/functional
+# test case in a fresh isolated child subprocess with per-case timeout.
 _SANDBOX_RUNNER_PY = r'''
 import json
+import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+
+_FUNC_WORKER_PY = r"""
+import bisect, collections, functools, heapq, inspect, itertools, json, math, os, sys, typing
+from pathlib import Path
+
+sol_path = sys.argv[1]
+fn_name = sys.argv[2]
+res_fd = int(sys.argv[3])
+raw_in = json.loads(sys.stdin.read())
+
+
+def _write_result(payload: dict) -> None:
+    with os.fdopen(res_fd, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh)
+        fh.flush()
+
+
+ns: dict = {
+    "bisect": bisect,
+    "collections": collections,
+    "functools": functools,
+    "heapq": heapq,
+    "itertools": itertools,
+    "math": math,
+    **{k: getattr(typing, k) for k in ("Any", "Dict", "List", "Optional", "Set", "Tuple")},
+}
+try:
+    exec(compile(Path(sol_path).read_text(encoding="utf-8"), "solution.py", "exec"), ns)
+except Exception as exc:
+    _write_result({"ok": False, "error": f"import error: {exc}"})
+    sys.exit(1)
+
+fn = ns.get(fn_name)
+if fn is None and "Solution" in ns:
+    try:
+        inst = ns["Solution"]()
+        fn = getattr(inst, fn_name, None)
+    except Exception as exc:
+        _write_result({"ok": False, "error": f"Solution() init error: {exc}"})
+        sys.exit(1)
+if not callable(fn):
+    _write_result({"ok": False, "error": f"missing callable {fn_name!r}"})
+    sys.exit(1)
+
+try:
+    n_params = len(inspect.signature(fn).parameters)
+    if isinstance(raw_in, dict):
+        got = fn(**raw_in)
+    elif isinstance(raw_in, list) and len(raw_in) == n_params:
+        got = fn(*raw_in)
+    else:
+        got = fn(raw_in)
+except Exception as exc:
+    _write_result({"ok": False, "error": f"exception: {exc}"})
+    sys.exit(1)
+
+try:
+    encoded = json.dumps({"ok": True, "value": got}, allow_nan=False)
+except (TypeError, ValueError) as exc:
+    _write_result({"ok": False, "error": f"non-JSON return value: {exc}"})
+    sys.exit(1)
+
+with os.fdopen(res_fd, "w", encoding="utf-8") as fh:
+    fh.write(encoded)
+    fh.flush()
+"""
 
 
 def _norm_stdio(s: str) -> list[str]:
@@ -57,7 +128,33 @@ def _parse_maybe_json(val):
         return val
 
 
-def run_stdio(cases: list[dict], per_case_timeout: float) -> tuple[int, int, str]:
+def _strict_json_equal(got, expected) -> bool:
+    if isinstance(got, bool) != isinstance(expected, bool):
+        return False
+    if isinstance(got, list) and isinstance(expected, list):
+        return len(got) == len(expected) and all(
+            _strict_json_equal(a, b) for a, b in zip(got, expected)
+        )
+    if isinstance(got, dict) and isinstance(expected, dict):
+        return got.keys() == expected.keys() and all(
+            _strict_json_equal(got[k], expected[k]) for k in got
+        )
+    return got == expected
+
+
+def _clean_env(case_dir: str) -> dict[str, str]:
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": case_dir,
+        "TMPDIR": case_dir,
+    }
+    for key in ("LANG", "LC_ALL", "VIRTUAL_ENV"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    return env
+
+
+def run_stdio(sol_src: str, cases: list[dict], per_case_timeout: float) -> tuple[int, int, str]:
     passed = 0
     for idx, case in enumerate(cases):
         inp = case["input"]
@@ -70,16 +167,21 @@ def run_stdio(cases: list[dict], per_case_timeout: float) -> tuple[int, int, str
             exp = "\n".join(str(x) for x in exp)
         else:
             exp = str(exp)
-        try:
-            proc = subprocess.run(
-                [sys.executable, "solution.py"],
-                input=inp,
-                capture_output=True,
-                text=True,
-                timeout=per_case_timeout,
-            )
-        except subprocess.TimeoutExpired:
-            return passed, len(cases), f"case {idx}: timeout"
+        with tempfile.TemporaryDirectory(prefix="lego_stdio_") as case_dir:
+            sol_file = Path(case_dir) / "solution.py"
+            sol_file.write_text(sol_src, encoding="utf-8")
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(sol_file)],
+                    input=inp,
+                    capture_output=True,
+                    text=True,
+                    cwd=case_dir,
+                    env=_clean_env(case_dir),
+                    timeout=per_case_timeout,
+                )
+            except subprocess.TimeoutExpired:
+                return passed, len(cases), f"case {idx}: timeout"
         if proc.returncode != 0:
             return passed, len(cases), f"case {idx}: runtime error: {proc.stderr[:300]}"
         if _norm_stdio(proc.stdout) != _norm_stdio(exp):
@@ -88,60 +190,73 @@ def run_stdio(cases: list[dict], per_case_timeout: float) -> tuple[int, int, str
     return passed, len(cases), "ok"
 
 
-def run_functional(fn_name: str, cases: list[dict], per_case_timeout: float) -> tuple[int, int, str]:
-    import bisect, collections, functools, heapq, inspect, itertools, math, typing
-
-    ns: dict = {
-        "bisect": bisect,
-        "collections": collections,
-        "functools": functools,
-        "heapq": heapq,
-        "itertools": itertools,
-        "math": math,
-        **{k: getattr(typing, k) for k in ("Any", "Dict", "List", "Optional", "Set", "Tuple")},
-    }
-    try:
-        exec(compile(Path("solution.py").read_text(encoding="utf-8"), "solution.py", "exec"), ns)
-    except Exception as exc:
-        return 0, len(cases), f"import error: {exc}"
-
-    fn = ns.get(fn_name)
-    if fn is None and "Solution" in ns:
-        inst = ns["Solution"]()
-        fn = getattr(inst, fn_name, None)
-    if not callable(fn):
-        return 0, len(cases), f"missing callable {fn_name!r}"
-
-    n_params = len(inspect.signature(fn).parameters)
+def run_functional(
+    sol_src: str, fn_name: str, cases: list[dict], per_case_timeout: float
+) -> tuple[int, int, str]:
     passed = 0
     for idx, case in enumerate(cases):
         raw_in = _parse_maybe_json(case["input"])
         expected = _parse_maybe_json(case["output"])
+        with tempfile.TemporaryDirectory(prefix="lego_func_") as case_dir:
+            sol_file = Path(case_dir) / "solution.py"
+            sol_file.write_text(sol_src, encoding="utf-8")
+            with tempfile.TemporaryFile(mode="w+b") as res_file:
+                res_fd = res_file.fileno()
+                os.set_inheritable(res_fd, True)
+                try:
+                    proc = subprocess.run(
+                        [sys.executable, "-c", _FUNC_WORKER_PY, str(sol_file), fn_name, str(res_fd)],
+                        input=json.dumps(raw_in),
+                        capture_output=True,
+                        text=True,
+                        cwd=case_dir,
+                        env=_clean_env(case_dir),
+                        pass_fds=(res_fd,),
+                        timeout=per_case_timeout,
+                    )
+                except subprocess.TimeoutExpired:
+                    return passed, len(cases), f"case {idx}: timeout"
+                res_file.seek(0)
+                raw_res = res_file.read().decode("utf-8", errors="replace").strip()
+
+        if not raw_res:
+            detail = (proc.stderr or "").strip()[:300] or f"child exited with code {proc.returncode} without result"
+            return passed, len(cases), f"case {idx}: {detail}"
         try:
-            if isinstance(raw_in, dict):
-                got = fn(**raw_in)
-            elif isinstance(raw_in, list) and len(raw_in) == n_params:
-                got = fn(*raw_in)
-            else:
-                got = fn(raw_in)
-        except Exception as exc:
-            return passed, len(cases), f"case {idx}: exception: {exc}"
-        if got != expected:
+            payload = json.loads(raw_res)
+        except json.JSONDecodeError:
+            return passed, len(cases), f"case {idx}: malformed worker result"
+        if not payload.get("ok"):
+            return passed, len(cases), f"case {idx}: {payload.get('error', 'execution failed')}"
+        if proc.returncode != 0:
+            return passed, len(cases), f"case {idx}: non-zero exit ({proc.returncode})"
+        got = payload.get("value")
+        if not _strict_json_equal(got, expected):
             return passed, len(cases), f"case {idx}: got {got!r}, expected {expected!r}"
         passed += 1
     return passed, len(cases), "ok"
 
 
 def main() -> None:
-    cfg = json.loads(Path("tests.json").read_text(encoding="utf-8"))
+    tests_path = Path("tests.json")
+    sol_path = Path("solution.py")
+    cfg = json.loads(tests_path.read_text(encoding="utf-8"))
+    sol_src = sol_path.read_text(encoding="utf-8")
+
+    # Anti-hacking: remove tests.json (and solution.py from parent dir) BEFORE spawning
+    # any untrusted child subprocess so solution code can never read hidden test cases.
+    tests_path.unlink(missing_ok=True)
+    sol_path.unlink(missing_ok=True)
+
+    nonce = cfg.get("_nonce")
     per_case_timeout = float(sys.argv[1]) if len(sys.argv) > 1 else 4.0
     mode = cfg.get("mode", "stdio")
     cases = cfg.get("cases") or []
     if mode == "functional":
-        passed, total, detail = run_functional(str(cfg.get("fn_name") or ""), cases, per_case_timeout)
+        passed, total, detail = run_functional(sol_src, str(cfg.get("fn_name") or ""), cases, per_case_timeout)
     else:
-        passed, total, detail = run_stdio(cases, per_case_timeout)
-    print(json.dumps({"passed": passed, "total": total, "detail": detail}))
+        passed, total, detail = run_stdio(sol_src, cases, per_case_timeout)
+    print(json.dumps({"nonce": nonce, "passed": passed, "total": total, "detail": detail}))
     sys.exit(0 if total > 0 and passed == total else 1)
 
 
@@ -215,15 +330,31 @@ class DeepCoderEnv(Environment):
                 status=VerifyStatus.INFRA_ERROR,
                 diagnostics={"error": "missing ground_truth['tests_json']"},
             )
-        if not isinstance(tests_json, str):
-            tests_json = json.dumps(tests_json, ensure_ascii=False)
+        try:
+            tests_cfg = json.loads(tests_json) if isinstance(tests_json, str) else dict(tests_json)
+        except Exception as exc:
+            return RewardResult(
+                reward=0.0,
+                status=VerifyStatus.INFRA_ERROR,
+                diagnostics={"error": f"invalid ground_truth['tests_json']: {exc}"},
+            )
+        cases = tests_cfg.get("cases")
+        if not isinstance(cases, list) or not cases:
+            return RewardResult(
+                reward=0.0,
+                status=VerifyStatus.INFRA_ERROR,
+                diagnostics={"error": "ground_truth['tests_json'] has no test cases"},
+            )
+        expected_total = len(cases)
+        nonce = secrets.token_hex(16)
+        runner_tests_payload = json.dumps({**tests_cfg, "_nonce": nonce}, ensure_ascii=False)
 
         spec = SandboxSpec.model_validate(self._task.sandbox_spec) if self._task.sandbox_spec else SandboxSpec()
         handle = None
         try:
             handle = await self._provider.acquire(spec)
             await self._provider.upload_bytes(handle, "solution.py", self._code.encode("utf-8"))
-            await self._provider.upload_bytes(handle, "tests.json", tests_json.encode("utf-8"))
+            await self._provider.upload_bytes(handle, "tests.json", runner_tests_payload.encode("utf-8"))
             await self._provider.upload_bytes(handle, "_runner.py", _SANDBOX_RUNNER_PY.encode("utf-8"))
             res = await self._provider.exec(
                 handle,
@@ -252,16 +383,24 @@ class DeepCoderEnv(Environment):
         summary: dict[str, Any] = {}
         last_line = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else ""
         try:
-            summary = json.loads(last_line)
+            parsed = json.loads(last_line)
+            if isinstance(parsed, dict):
+                summary = parsed
         except json.JSONDecodeError:
             summary = {"detail": (res.stderr or res.stdout)[:400]}
 
-        passed = res.exit_code == 0
+        passed = (
+            res.exit_code == 0
+            and summary.get("nonce") == nonce
+            and summary.get("total") == expected_total
+            and summary.get("passed") == expected_total
+        )
+        safe_diagnostics = {k: v for k, v in summary.items() if k != "nonce"}
         return RewardResult(
             reward=1.0 if passed else 0.0,
             success=passed,
             status=VerifyStatus.OK,
-            diagnostics=summary,
+            diagnostics=safe_diagnostics,
         )
 
     async def close(self) -> None:

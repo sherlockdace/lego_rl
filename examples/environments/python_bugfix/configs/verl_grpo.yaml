@@ -46,9 +46,9 @@ actor_rollout_ref:
     # Default training model: Qwen2.5-Coder-3B-Instruct (supports vLLM + hermes tool calling).
     # For single-GPU smoke tests, you can swap to Qwen/Qwen2.5-0.5B-Instruct.
     path: Qwen/Qwen2.5-Coder-3B-Instruct
+    use_fused_kernels: false
   actor:
     strategy: fsdp2                 # fsdp | fsdp2 | veomni | megatron
-    use_fused_kernels: false
     ppo_mini_batch_size: 32
     ppo_micro_batch_size_per_gpu: 4
     ppo_epochs: 1

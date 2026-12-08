@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib
 import inspect
 import uuid
+from collections.abc import Mapping
 from typing import Any
 
 from lego_rl.adapters.verl.converter import VerlTrajectoryConverter
@@ -36,18 +37,39 @@ from lego_rl.sandbox.spi import LocalSubprocessSandboxProvider, SandboxProvider
 from lego_rl.sandbox.warm_pool import WarmPoolSandboxProvider
 
 
-def _cfg_get(obj: Any, key: str, default: Any = None) -> Any:
+_MISSING = object()
+
+
+def _cfg_has(obj: Any, key: str) -> bool:
     if obj is None:
-        return default
-    if isinstance(obj, dict):
-        return obj.get(key, default)
-    if hasattr(obj, "get"):
+        return False
+    if isinstance(obj, Mapping):
+        return key in obj
+    if hasattr(obj, "__contains__"):
         try:
-            val = obj.get(key, default)
-            return default if val is None else val
+            return key in obj
         except TypeError:
             pass
-    return getattr(obj, key, default)
+    return hasattr(obj, key)
+
+
+def _cfg_get(obj: Any, key: str, default: Any = None, *, preserve_none: bool = False) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        val = obj.get(key, _MISSING)
+    elif hasattr(obj, "get"):
+        try:
+            val = obj.get(key, _MISSING)
+        except TypeError:
+            val = getattr(obj, key, _MISSING)
+    else:
+        val = getattr(obj, key, _MISSING)
+    if val is _MISSING:
+        return default
+    if val is None and not preserve_none:
+        return default
+    return val
 
 
 def _import_symbol(fqn: str) -> Any:
@@ -248,12 +270,20 @@ def _create_single_worker(
                 hf_model_type = None
         data_cfg = _cfg_get(config, "data")
         chat_template_kwargs = _cfg_get(data_cfg, "apply_chat_template_kwargs", None)
+        resolved_chat_kwargs = (
+            dict(chat_template_kwargs.items())
+            if isinstance(chat_template_kwargs, Mapping) or hasattr(chat_template_kwargs, "items")
+            else None
+        )
         resolved_tokenizer = VerlContinuousTokenBuilder.from_tokenizer(
             hf_tok,
             hf_model_type=str(hf_model_type) if hf_model_type is not None else None,
-            chat_template_kwargs=dict(chat_template_kwargs) if isinstance(chat_template_kwargs, dict) else None,
+            chat_template_kwargs=resolved_chat_kwargs,
         )
-        parser_name = _cfg_get(lego_cfg, "tool_parser", _cfg_get(_cfg_get(rollout_cfg, "multi_turn"), "format"))
+        if _cfg_has(lego_cfg, "tool_parser"):
+            parser_name = _cfg_get(lego_cfg, "tool_parser", None, preserve_none=True)
+        else:
+            parser_name = _cfg_get(_cfg_get(rollout_cfg, "multi_turn"), "format")
         if parser_name:
             try:
                 from verl.experimental.agent_loop.tool_parser import (  # type: ignore[import-not-found]

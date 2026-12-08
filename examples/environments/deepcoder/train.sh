@@ -34,6 +34,7 @@ SANDBOX_PROVIDER="${SANDBOX_PROVIDER:-local}"
 SANDBOX_ENDPOINT="${SANDBOX_ENDPOINT:-http://127.0.0.1:8080}"
 
 N_GPUS="${N_GPUS:-4}"
+ROLLOUT_TP_SIZE="${ROLLOUT_TP_SIZE:-1}"
 GROUP_SIZE="${GROUP_SIZE:-8}"
 TOPK_LOG_PROBS="${TOPK_LOG_PROBS:-128}"
 
@@ -63,8 +64,8 @@ python3 -m verl.trainer.main_ppo \
   algorithm.rollout_correction.rollout_rs_threshold=null \
   algorithm.rollout_correction.score_centering=True \
   actor_rollout_ref.model.path="${MODEL_PATH}" \
+  actor_rollout_ref.model.use_fused_kernels=False \
   actor_rollout_ref.actor.strategy=fsdp2 \
-  actor_rollout_ref.actor.use_fused_kernels=False \
   actor_rollout_ref.actor.optim.lr=1e-6 \
   actor_rollout_ref.actor.ppo_mini_batch_size=32 \
   actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=2 \
@@ -77,6 +78,7 @@ python3 -m verl.trainer.main_ppo \
   +actor_rollout_ref.actor.policy_loss.rollout_correction.rollout_is_batch_normalize=False \
   +actor_rollout_ref.actor.policy_loss.rollout_correction.score_centering=True \
   actor_rollout_ref.rollout.name=vllm \
+  actor_rollout_ref.rollout.tensor_model_parallel_size="${ROLLOUT_TP_SIZE}" \
   actor_rollout_ref.rollout.n="${GROUP_SIZE}" \
   actor_rollout_ref.rollout.temperature=1.0 \
   actor_rollout_ref.rollout.top_p=1.0 \
