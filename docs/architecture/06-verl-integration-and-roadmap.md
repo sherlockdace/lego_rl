@@ -38,23 +38,10 @@
 
 虽然 `lego-rl` 的主力范式是 **“通用解耦 Environment + Bridge 掌控 TITO 采样”**，但实际业务中偶尔仍需要接入黑盒外部 Agent（如 Claude Code / SWE-agent / OpenHands CLI，它们内部自己写死了多轮逻辑，只认 OpenAI/Anthropic HTTP API）。
 
-`lego-rl` 通过一个极薄的可选模块 **[`bridge/harness_proxy.py`](../../src/lego_rl/bridge/harness_proxy.py)**（`LocalHarnessProxy`）兼容该需求，同时保住我们核心架构的三大底线：
-1. **紧贴训练侧启动本地回环代理**：Harness Proxy 运行在 `LegoRolloutWorker` 本机，收到黑盒 Agent 的 `/v1/chat/completions` 请求后，**直接转发给 `VerlPolicyClient`（走 `LLMServerClient` TITO）**，而不是另起独立的 Model Server。
-2. **拦截并记录全量 Provenance**：Proxy 在本地拦截每一轮生成的精确 `token_ids`、`rollout_logprobs`、`sampling_logprobs`、`rollout_topk_*` 与 `sequence_id`，并内置每 session 并发锁与 `lifespan` 后台超时 reaper。
-3. **Prefix 断裂自动切分**：如果黑盒 Agent 在内部私自改写/压缩了聊天历史，Proxy 的 Prefix Continuity Check 会自动标记并由 `TrajectoryPacker` 切分 `SubTrajectory`，确保训练梯度依然数学合法。
-
-最小接入方式示意（当前 `LocalHarnessProxy` 已完整实现并通过单测；以 `lego_rl.environment.type: harness` 形式直接嵌入 `factory.py` 的自动编排适配器将在后续按需补齐）：
-
-```python
-proxy = LocalHarnessProxy(policy_client, tokenizer, session_ttl_s=1800.0)
-# 1. 开启追踪会话
-sid = proxy.open_session(task_id="swe-1", group_id="grp-1")
-# 2. 启动外部 Harness，将其 OPENAI_BASE_URL 指向 proxy，请求头附带 X-Lego-Session-Id: sid
-#    ... await run_external_harness(base_url=..., session_id=sid) ...
-# 3. 验证打分并回收完整 TITO 轨迹（安全等待在途 turn 锁释放）
-trajectory = await proxy.afinish_session(sid, reward=reward_res.reward, success=reward_res.success)
-packed_subs = packer.pack_trajectory(trajectory)
-```
+`lego-rl` 通过 **[`bridge/harness_proxy.py`](../../src/lego_rl/bridge/harness_proxy.py)**（`LocalHarnessProxy`）与 **[`bridge/harness_runner.py`](../../src/lego_rl/bridge/harness_runner.py)**（`AgentHarness` / `SandboxedAgentHarness` / `SubprocessAgentHarness` / `HarnessEnvironment`）完整兼容外部黑盒 Harness，并已通过 `lego_rl.environment.type: harness` 接入 `factory.py` 与 `LegoRolloutWorker`，同时保住核心架构底线：
+1. **紧贴训练侧启动本地回环代理**：`EpisodeRunner` 在 Worker 本机按需拉起共享 `LocalHarnessProxy`（随机端口 `127.0.0.1:0`），通过 URL 路由 `/sessions/{sid}/v1/chat/completions`（支持 `stream: true` SSE）直接转发给 `VerlPolicyClient`（走 `LLMServerClient` TITO），并支持强制以训练侧采样参数（含 `topk_log_probs`）覆盖外部 Agent 默认值。
+2. **语义前缀连续性与自动切分**：按语义规范化比对历史消息（兼容 OpenAI SDK 对 `content: null/""`、`tool_calls.index`、JSON 空白的微调），仅在发生真实 Context Compaction / 改写历史时触发 `TrajectoryPacker` 切分 `SubTrajectory`。
+3. **统一编排与洁净室验证**：通过 `SandboxedAgentHarness` 无缝衔接 `SandboxProvider` + `CleanRoomArtifactVerifier`，完整复用 `GroupRolloutCoordinator` 的 Partial-Group Fallback、超时与 `INFRA_ERROR` 重试。完整示例见 [`examples/environments/harness_coding/`](../../examples/environments/harness_coding/)。
 
 ---
 
@@ -153,10 +140,8 @@ lego_rl:
 
 ### 当前状态与后续实测事项
 
-- **已验证**：Phase 0–3 全部核心模块、包依赖隔离红线、Pre-GPU / Post-Refactor 加固及示例环境均已通过纯 CPU 契约与单元测试（`uv run pytest`）。
-- **待实机验证 / 可选扩展**：
-  1. 在真实 GPU 节点上按 [`examples/environments/deepcoder/README.md`](../../examples/environments/deepcoder/README.md) 完成首次 `verl` V1 + vLLM + Score Centering 端到端实跑，以及真实 SandboxFusion / Harbor / K8s 集群沙箱联调；
-  2. 如需直接在 `verl` Hydra 配置里一键启动黑盒外部 Agent Harness，可在 `factory.py` + `bridge` 补齐 `lego_rl.environment.type: harness` 的自动编排器（复用已就绪的 `LocalHarnessProxy`）。
+- **已验证**：Phase 0–3 全部核心模块、外部黑盒 Harness 全链路训练适配（`type: harness`）、包依赖隔离红线、Pre-GPU / Post-Refactor 加固及示例环境均已通过纯 CPU 契约与单元测试（`uv run pytest`）。
+- **待实机验证**：在真实 GPU 节点上按 [`examples/environments/deepcoder/README.md`](../../examples/environments/deepcoder/README.md) 或 [`examples/environments/harness_coding/README.md`](../../examples/environments/harness_coding/README.md) 完成首次 `verl` V1 + vLLM + Score Centering 端到端实跑，以及真实 SandboxFusion / Harbor / K8s 集群沙箱联调。
 
 ---
 

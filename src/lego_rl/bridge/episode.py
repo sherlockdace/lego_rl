@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from lego_rl.bridge.harness_runner import HarnessEnvironment, HarnessEpisodeExecutor
 from lego_rl.bridge.policy_client import (
     AbstractPolicyClient,
     SamplingRequest,
@@ -87,6 +88,17 @@ class EpisodeRunner:
         self._context_compactor = context_compactor
         self._tool_parser = tool_parser
         self._clock = clock
+        self._harness_executor = HarnessEpisodeExecutor(
+            policy_client=self._policy_client,
+            token_builder=self._token_builder,
+            provenance_store=self._provenance_store,
+            tool_parser=self._tool_parser,
+            clock=self._clock,
+        )
+
+    async def aclose(self) -> None:
+        """Stop the shared ``LocalHarnessProxy`` server (if started)."""
+        await self._harness_executor.aclose()
 
     async def cleanup_provenance(self, trajectory: Trajectory) -> None:
         """Delete all sidecar provenance records referenced by ``trajectory``."""
@@ -183,6 +195,17 @@ class EpisodeRunner:
         trainable: bool = True,
     ) -> tuple[Trajectory, TrajectorySummary, RewardResult | None]:
         """Execute a single episode attempt without retries."""
+        if isinstance(env, HarnessEnvironment):
+            return await self._harness_executor.run_once(
+                env=env,
+                task=task,
+                config=config,
+                group_id=group_id,
+                seed=seed,
+                role=role,
+                trainable=trainable,
+            )
+
         episode_id = f"ep-{uuid.uuid4().hex[:10]}"
         turns: list[TurnEvent] = []
         allocated_sequence_ids: list[str] = []

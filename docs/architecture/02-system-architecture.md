@@ -154,7 +154,9 @@ src/lego_rl/
 │   ├── token_builder.py  # ConversationTokenBuilder（只追加新观察 delta token，绝不重分词历史生成）
 │   ├── packer.py         # TrajectoryPacker（mask 对齐、routed_experts/topk 对齐、多子轨迹拆分）
 │   ├── eval_runner.py    # EvalRunner（离线批量并发评测与分域指标报告）
-│   └── harness_proxy.py  # LocalHarnessProxy（黑盒外部 Agent 的本地 Token-Tracking Proxy）
+│   ├── openai_protocol.py # OpenAI 请求模型、语义消息归一化与 SSE 流式分块纯函数
+│   ├── harness_proxy.py  # LocalHarnessProxy（URL 路由/SSE 流式/采样强制覆盖/回环服务代理）
+│   └── harness_runner.py # AgentHarness、SandboxedAgentHarness、SubprocessAgentHarness、HarnessEpisodeExecutor
 └── adapters/             # [框架适配层] 唯一允许 import verl / torch / ray 的目录（纯数据面透传，不含 RL 算法）
     └── verl/
         ├── manager.py    # LegoAgentLoopManager & LegoRolloutWorker（对接 agent_loop_manager_class）

@@ -61,7 +61,7 @@ flowchart LR
 - **单环境训练**：配单数 `lego_rl.environment`，所有样本默认进入该环境。
 - **多任务混合训练**：配复数 `lego_rl.environments.<domain_name>`，训练时按数据集中每条样本的 `domain` / `data_source` 自动路由到对应环境。**每个 `<domain_name>` 下面还可以单独写一个 `sandbox:` 覆盖全局 `lego_rl.sandbox`**。
 
-#### `type` 支持的 5 种取值及专属子参数
+#### `type` 支持的 6 种取值及专属子参数
 
 | `type` | 作用与适用场景 | 专属子参数（类型 / 默认值 / 含义） |
 | :--- | :--- | :--- |
@@ -69,6 +69,7 @@ flowchart LR
 | `remote_http` | 连接外部独立部署的 `RemoteEnvServer` HTTP 服务；训练侧零环境依赖。 | • `endpoint` (`str`, **必填**)：远程服务地址，如 `http://env-server:8100`<br>• `lease_ttl_s` (`float`, 默认 `600.0`)：单条 session 租约秒数，超时服务端自动回收<br>• `timeout_s` (`float`, 默认 `60.0`)：单次 HTTP 请求超时秒数<br>• `use_task_id_only` (`bool`, 默认 `false`)：设为 `true` 时，客户端只传 `task_id`，隐藏测试集与 `ground_truth` 永远留在远程服务端 |
 | `harbor_task` | 多轮 `bash` 终端环境 + **Post-Rollout 注入隐藏测试**（rollout 结束后才把隐藏测试上传进沙箱评分，适合 Terminal-Bench / Harbor 任务）。 | • `exec_timeout_s` (`float`, 默认 `30.0`)：单次 `bash` 工具执行超时<br>• `verify_timeout_s` (`float`, 默认 `120.0`)：最终隐藏测试执行超时<br>• `sandbox` (可选)：覆盖全局 `lego_rl.sandbox` |
 | `clean_room_coding` | 多轮 `bash` 改代码 + **Clean-Room 净室验证**（只提取纯 `git diff` 补丁、立刻销毁 rollout 沙箱、再开全新干净沙箱打补丁跑隐藏测试，并拦截越界/劫持路径；防作弊最强）。 | • `exec_timeout_s` (`float`, 默认 `30.0`)：单次 `bash` 工具执行超时<br>• `verify_sandbox` (可选)：单独指定验证阶段使用的沙箱 provider（不填则复用 rollout 的 `sandbox`）<br>• `sandbox` (可选)：覆盖全局 `lego_rl.sandbox` |
+| `harness` | 接入任意**外部黑盒 Agent Harness**（SWE-agent / OpenHands / Codex CLI / OpenAI SDK 循环），通过 Worker 本机 `LocalHarnessProxy` 自动保留 TITO、强覆盖训练侧采样参数并支持 SSE `stream=True`。 | • `harness` (`str`, **必填**)：返回 `AgentHarness` 的工厂路径（支持自动注入 `sandbox_provider` 与 `verify_provider`），如 `examples.environments.harness_coding.harness.create_harness`<br>• `enforce_sampling_params` (`bool`, 默认 `true`)：强制以训练侧 `temperature`/`top_p`/`topk_log_probs` 覆盖外部 Agent 默认值（Score Centering 必开）<br>• `use_tcp_server` (`bool`, 默认 `true`)：自动在 Worker 本机监听 `proxy_host:proxy_port`（默认 `127.0.0.1:0` 随机端口）<br>• `proxy_host` / `proxy_port` / `model_name` / `verify_sandbox`（均可选） |
 | `custom` | 加载你自定义的任何 `Environment` 类/工厂函数。 | • `factory` (`str`, **必填**)：无参（或接收 `sandbox_provider` 参数）工厂函数路径，如 `examples.environments.deepcoder.env.create_env`。<br>• **自动注入**：如果你的 `factory` 函数签名包含 `sandbox_provider` 参数且配置了 `lego_rl.sandbox`，框架会自动构建并注入对应的 `SandboxProvider` 实例！ |
 
 **多域混合配置示例**：
@@ -180,12 +181,17 @@ lego_rl:
 
 ---
 
-## 5. 外部 Agent Harness 训练当前支持现状
+## 5. 外部 Agent Harness 训练支持（已全链路打通）
 
-如果你的真实场景是把 **OpenHands / SWE-agent / Claude Code / Codex CLI / 自定义外部 Agent Harness** 接进 RL 训练，目前状态如下：
+如果你的真实场景是把 **OpenHands / SWE-agent / Claude Code / Codex CLI / 自定义 OpenAI SDK Agent** 接进 RL 训练，现在已通过以下三层实现**完整端到端接入**：
 
-- **已就绪的底层组件**：[`LocalHarnessProxy`](../../src/lego_rl/bridge/harness_proxy.py)（本地 OpenAI 兼容 `/v1/chat/completions` 代理）已完整实现并经过严格单测：
-  - 外部 Harness 通过 `X-Lego-Session-Id` 走本地代理，底层直连 `VerlPolicyClient` 保留原生 TITO、无损采集 `rollout_logprobs` / `rollout_topk_*` / `routed_experts` / `global_steps`；
-  - 自动检测历史改写 / Context Compaction 并分段打包 `SubTrajectory`；
-  - 内置每 session 并发锁与 `lifespan` 后台超时 reaper，`afinish_session()` 直接产出标准 `Trajectory`。
-- **尚未打通的最后一步**：目前 `LocalHarnessProxy` 还没有以 `lego_rl.environment.type: harness` 的方式内置接入 `factory.py` / `LegoRolloutWorker`（当前 `factory.py` 只自动驱动 `Environment.reset/step/verify` 循环）。如果需要在 `verl` 中一键跑外部黑盒 Harness 训练，只需在 `bridge` + `factory.py` 中补一层轻量 `HarnessRolloutAdapter`（负责拉起本地代理、调起外部 Harness 并收集 `afinish_session()` 结果）。
+1. **[`LocalHarnessProxy`](../../src/lego_rl/bridge/harness_proxy.py)**（Worker 本机回环代理）：
+   - 支持 URL 级零改造路由 `POST /sessions/{sid}/v1/chat/completions` 与 `/sessions/{sid}/v1/models`（只需给外部 Agent 设 `OPENAI_BASE_URL=http://127.0.0.1:<port>/sessions/{sid}/v1`，无需自定义 Header）；
+   - 原生支持 SSE 流式响应（`stream: true`）与非流式响应；
+   - 支持 `enforce_sampling_params=True`，强制以训练侧 `temperature` / `top_p` / `topk_log_probs` 覆盖外部 Harness 的贪心默认值，保障 GRPO 多样性与 Score Centering；
+   - 按语义规范化比对消息前缀（容忍 `content: null/""`、`tool_calls.index`、JSON 空白差异），避免误切 `SubTrajectory`，仅在真正 Context Compaction / 改写历史时切分。
+2. **[`AgentHarness` / `SandboxedAgentHarness` / `SubprocessAgentHarness`](../../src/lego_rl/bridge/harness_runner.py)**：
+   - `SandboxedAgentHarness` 自动管理沙箱 `acquire/prepare/release` 并衔接 `CleanRoomArtifactVerifier` 防作弊打分；
+   - `SubprocessAgentHarness` 直接拉起外部 CLI 进程，自动注入 `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL` / `LEGO_SESSION_ID` / `LEGO_SANDBOX_ID`，超时或被早停取消时自动强杀子进程。
+3. **`verl` V1 一键配置（`lego_rl.environment.type: harness`）**：
+   - 自动复用 `GroupRolloutCoordinator` 全套组调度、Partial-Group Fallback、超采早停、`INFRA_ERROR` 重试与 `TransferQueue` 多轮 `rollout_topk_*` / `routed_experts` 透传。完整示范见 [`examples/environments/harness_coding/`](../../examples/environments/harness_coding/)。

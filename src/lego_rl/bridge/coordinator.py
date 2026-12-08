@@ -120,6 +120,10 @@ class GroupRolloutCoordinator:
             tool_parser=tool_parser,
         )
 
+    async def aclose(self) -> None:
+        """Release any background resources owned by the underlying ``EpisodeRunner``."""
+        await self._runner.aclose()
+
     async def run_group(
         self,
         task: TaskSpec,

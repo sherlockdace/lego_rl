@@ -12,6 +12,13 @@ from lego_rl.bridge.episode import (
 )
 from lego_rl.bridge.eval_runner import EvalReport, EvalRunner
 from lego_rl.bridge.harness_proxy import ChatCompletionRequest, LocalHarnessProxy
+from lego_rl.bridge.harness_runner import (
+    AgentHarness,
+    HarnessContext,
+    HarnessEnvironment,
+    SandboxedAgentHarness,
+    SubprocessAgentHarness,
+)
 from lego_rl.bridge.openai_client import OpenAIPolicyClient
 from lego_rl.bridge.packer import (
     PackedSubTrajectory,
@@ -39,6 +46,7 @@ from lego_rl.bridge.token_builder import (
 
 __all__ = [
     "AbstractPolicyClient",
+    "AgentHarness",
     "ChatCompletionRequest",
     "ContextCompactor",
     "ConversationTokenBuilder",
@@ -48,6 +56,8 @@ __all__ = [
     "EvalRunner",
     "GroupRolloutCoordinator",
     "GroupRolloutResult",
+    "HarnessContext",
+    "HarnessEnvironment",
     "HermesToolParser",
     "LocalHarnessProxy",
     "MockPolicyClient",
@@ -58,8 +68,10 @@ __all__ = [
     "RolloutConfig",
     "SamplingOutput",
     "SamplingRequest",
+    "SandboxedAgentHarness",
     "SimpleUTF8TokenBuilder",
     "SimpleUTF8Tokenizer",
+    "SubprocessAgentHarness",
     "TokenizerProtocol",
     "ToolParser",
     "TrajectoryPacker",

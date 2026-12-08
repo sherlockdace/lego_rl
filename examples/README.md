@@ -12,6 +12,10 @@ examples/
 │   │   ├── env.py                             # 代码块提取 + 沙箱判题（兼容 stdio & functional 竞赛题）
 │   │   ├── train.sh                           # 上游 verl V1 GRPO + Score Centering 启动脚本
 │   │   └── test_env.py                        # 纯 CPU 单元测试
+│   ├── harness_coding/                        # 外部黑盒 Agent Harness（SSE 流式 + Clean-Room + verl type=harness）
+│   │   ├── README.md                          # 外部 Harness 接入说明与 verl 配置片段
+│   │   ├── harness.py                         # OpenAI stream=True 外部 Coding Agent + SandboxedAgentHarness
+│   │   └── test_harness.py                    # 纯 CPU 端到端单测
 │   └── python_bugfix/                         # Clean-Room 防作弊 Python 代码修复环境
 │       ├── README.md                          # 环境说明、数据结构与运行方式
 │       ├── env.py                             # 任务加载、环境构造、离线评测 & RemoteEnvServer CLI
@@ -30,6 +34,7 @@ examples/
 | 环境 | 领域 | 展示特性 | 沙箱 / 部署方式 | 入口 |
 | :--- | :--- | :--- | :--- | :--- |
 | [`deepcoder`](environments/deepcoder/) | Competitive Coding (DeepCoder / LCBv5) | 面向 `Qwen3-4B-Instruct-2507`（LCBv6 ~35.1%）、24K 真实竞赛题 Parquet 导出、`stdio`/`functional` 双判题、`verl` Score Centering 脚本 | `local` / `code_pool` / `harbor` / `k8s` | [`environments/deepcoder/README.md`](environments/deepcoder/README.md) |
+| [`harness_coding`](environments/harness_coding/) | Coding (External Harness) | 外部黑盒 OpenAI Agent（URL 路由 + SSE `stream=True`）、Clean-Room 防作弊、一键 `lego_rl.environment.type=harness` | `local` / `harbor` / `warm_pool` / `k8s` | [`environments/harness_coding/README.md`](environments/harness_coding/README.md) |
 | [`python_bugfix`](environments/python_bugfix/) | Coding / Debug | 多轮 `bash` 改代码、`git diff` 补丁提取、Clean-Room 独立沙箱防作弊验证、`RemoteEnvServer` | `local` / `harbor` / `warm_pool` / `k8s` | [`environments/python_bugfix/README.md`](environments/python_bugfix/README.md) |
 
 ## 通用启动配方（`examples/recipes/`）

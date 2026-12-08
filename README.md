@@ -26,7 +26,8 @@ uv sync --extra verl     # Upstream verl V1 training runtime integration
 ```
 
 - **5-Minute Onboarding & Custom Environment Guide**: [`docs/guides/quickstart-and-env-guide.md`](docs/guides/quickstart-and-env-guide.md)
-- **Examples Catalog (Environments & Recipes)**: [`examples/README.md`](examples/README.md) (including Clean-Room [`python_bugfix`](examples/environments/python_bugfix/))
+- **Configuration & Concepts Reference**: [`docs/guides/configuration-reference.md`](docs/guides/configuration-reference.md)
+- **Examples Catalog (Environments & Recipes)**: [`examples/README.md`](examples/README.md) ([`deepcoder`](examples/environments/deepcoder/), [`harness_coding`](examples/environments/harness_coding/), [`python_bugfix`](examples/environments/python_bugfix/))
 - **Multi-Domain Offline API Eval Recipe**: [`examples/recipes/eval_openai_api.py`](examples/recipes/eval_openai_api.py)
 - **`verl` V1 Multi-Domain Training Recipe**: [`examples/recipes/verl_v1_grpo_multi_domain.yaml`](examples/recipes/verl_v1_grpo_multi_domain.yaml)
 

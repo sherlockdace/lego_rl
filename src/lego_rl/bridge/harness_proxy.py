@@ -1,20 +1,28 @@
-"""Local Token-Tracking Proxy for optional black-box external Agent Harnesses.
+"""Local Token-Tracking Proxy for external black-box Agent Harnesses.
 
 Borrows the lightweight gateway pattern from ``uni-agent`` while upholding
 ``lego-rl``'s core invariants:
 1. Runs locally next to the rollout worker and forwards directly to
    ``AbstractPolicyClient`` (TITO), never behind an environment-side ModelServer.
 2. Preserves exact prior ``token_ids`` whenever the external agent sends
-   append-only message histories; if the external agent rewrites/compacts
-   history, re-encodes the prompt and lets ``TrajectoryPacker`` automatically
-   split a fresh ``SubTrajectory``.
-3. Captures full ``TurnSamplingRecord`` + ``ProvenanceRef`` metadata cleanly.
+   semantically append-only message histories; if the external agent rewrites/
+   compacts history, re-encodes the prompt and lets ``TrajectoryPacker``
+   automatically split a fresh ``SubTrajectory``.
+3. Supports real-world OpenAI-compatible black-box harnesses (SWE-agent,
+   OpenHands, Codex CLI, OpenAI SDK):
+   - URL-scoped session routing: ``POST /sessions/{sid}/v1/chat/completions``
+     (just set ``OPENAI_BASE_URL=http://127.0.0.1:<port>/sessions/{sid}/v1``)
+   - Header/body routing: ``POST /v1/chat/completions`` + ``X-Lego-Session-Id``
+   - SSE streaming (``stream: true``) & non-streaming responses
+   - Training-side ``sampling_params`` enforcement (so greedy harness defaults
+     never break GRPO exploration or ``verl`` Score Centering ``topk_log_probs``)
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -23,8 +31,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException
-from pydantic import BaseModel, Field
+from fastapi.responses import StreamingResponse
 
+from lego_rl.bridge.openai_protocol import (
+    ChatCompletionRequest,
+    build_sse_chunks,
+    messages_semantically_equal,
+    parse_openai_tools,
+)
 from lego_rl.bridge.policy_client import (
     AbstractPolicyClient,
     SamplingRequest,
@@ -47,18 +61,6 @@ from lego_rl.provenance.records import (
 from lego_rl.provenance.store import ProvenanceStore
 
 
-class ChatCompletionRequest(BaseModel):
-    """Minimal OpenAI-compatible ``/v1/chat/completions`` request payload."""
-
-    model: str = "lego-rl-policy"
-    messages: list[dict[str, Any]]
-    tools: list[dict[str, Any]] | None = None
-    temperature: float | None = None
-    top_p: float | None = None
-    max_tokens: int | None = None
-    extra_body: dict[str, Any] = Field(default_factory=dict)
-
-
 @dataclass
 class _HarnessSession:
     session_id: str
@@ -66,6 +68,14 @@ class _HarnessSession:
     task_id: str
     expires_at: float
     lease_ttl_s: float
+    sampling_params: dict[str, Any] = field(default_factory=dict)
+    enforce_sampling_params: bool = False
+    record_rollout_logprobs: bool = True
+    record_sampling_logprobs: bool = True
+    record_stability_info: bool = False
+    max_turns: int | None = None
+    role: TrajectoryRole = TrajectoryRole.PRIMARY
+    trainable: bool = True
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     turns: list[TurnEvent] = field(default_factory=list)
     last_messages: list[dict[str, Any]] = field(default_factory=list)
@@ -73,23 +83,6 @@ class _HarnessSession:
     last_gen_ids: list[int] = field(default_factory=list)
     last_stop_reason: str = "stop"
     tools: list[ToolSchema] | None = None
-
-
-def _parse_openai_tools(raw_tools: list[dict[str, Any]] | None) -> list[ToolSchema] | None:
-    if not raw_tools:
-        return None
-    parsed: list[ToolSchema] = []
-    for item in raw_tools:
-        fn = item.get("function", item) if isinstance(item, dict) else {}
-        if "name" in fn:
-            parsed.append(
-                ToolSchema(
-                    name=str(fn["name"]),
-                    description=str(fn.get("description", "")),
-                    parameters=dict(fn.get("parameters", {})),
-                )
-            )
-    return parsed or None
 
 
 class LocalHarnessProxy:
@@ -122,11 +115,94 @@ class LocalHarnessProxy:
         self._record_sampling_logprobs = record_sampling_logprobs
         self._record_stability_info = record_stability_info
         self._sessions: dict[str, _HarnessSession] = {}
+        self._server: Any | None = None
+        self._server_task: asyncio.Task[None] | None = None
+        self._server_socket: socket.socket | None = None
+        self._base_url: str | None = None
+        self._server_lock = asyncio.Lock()
         self.app = self._build_app()
 
     @property
     def active_session_count(self) -> int:
         return len(self._sessions)
+
+    @property
+    def base_url(self) -> str | None:
+        """Loopback base URL (e.g. ``http://127.0.0.1:54321``) when TCP server is started."""
+        return self._base_url
+
+    def session_base_url(self, session_id: str, *, fallback_origin: str = "http://harness.local") -> str:
+        """Return an OpenAI-compatible ``OPENAI_BASE_URL`` scoped to ``session_id``."""
+        origin = (self._base_url or fallback_origin).rstrip("/")
+        return f"{origin}/sessions/{session_id}/v1"
+
+    async def start_server(self, *, host: str = "127.0.0.1", port: int = 0) -> str:
+        """Start a non-blocking loopback ``uvicorn`` server on ``host:port`` (idempotent)."""
+        async with self._server_lock:
+            if self._base_url is not None and self._server_task is not None and not self._server_task.done():
+                return self._base_url
+
+            import uvicorn
+
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, port))
+            sock.listen(128)
+            sock.setblocking(False)
+            bound_host, bound_port = sock.getsockname()[:2]
+
+            config = uvicorn.Config(
+                self.app,
+                host=bound_host,
+                port=bound_port,
+                log_level="warning",
+                access_log=False,
+            )
+            server = uvicorn.Server(config)
+            server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+            task = asyncio.create_task(server.serve(sockets=[sock]))
+
+            deadline = time.monotonic() + 10.0
+            while not server.started:
+                if task.done():
+                    sock.close()
+                    exc = task.exception()
+                    raise RuntimeError(f"LocalHarnessProxy server failed to start: {exc}") from exc
+                if time.monotonic() >= deadline:
+                    server.should_exit = True
+                    task.cancel()
+                    sock.close()
+                    raise TimeoutError("Timed out waiting for LocalHarnessProxy server startup.")
+                await asyncio.sleep(0.01)
+
+            self._server = server
+            self._server_task = task
+            self._server_socket = sock
+            self._base_url = f"http://{bound_host}:{bound_port}"
+            return self._base_url
+
+    async def stop_server(self) -> None:
+        """Gracefully shut down the loopback ``uvicorn`` server if running."""
+        async with self._server_lock:
+            server = self._server
+            task = self._server_task
+            sock = self._server_socket
+            self._server = None
+            self._server_task = None
+            self._server_socket = None
+            self._base_url = None
+            if server is not None:
+                server.should_exit = True
+            if task is not None:
+                try:
+                    await asyncio.wait_for(task, timeout=5.0)
+                except (TimeoutError, asyncio.CancelledError):
+                    task.cancel()
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
     def open_session(
         self,
@@ -135,18 +211,63 @@ class LocalHarnessProxy:
         group_id: str,
         session_id: str | None = None,
         lease_ttl_s: float | None = None,
+        sampling_params: dict[str, Any] | None = None,
+        enforce_sampling_params: bool | None = None,
+        record_rollout_logprobs: bool | None = None,
+        record_sampling_logprobs: bool | None = None,
+        record_stability_info: bool | None = None,
+        max_turns: int | None = None,
+        role: TrajectoryRole = TrajectoryRole.PRIMARY,
+        trainable: bool = True,
     ) -> str:
         """Register a tracked rollout session and return its ``session_id``."""
         sid = session_id or f"harness-{uuid.uuid4().hex[:10]}"
         ttl = self._session_ttl_s if lease_ttl_s is None else lease_ttl_s
+        sp = dict(sampling_params or {})
+        enforce = bool(sp) if enforce_sampling_params is None else enforce_sampling_params
         self._sessions[sid] = _HarnessSession(
             session_id=sid,
             group_id=group_id,
             task_id=task_id,
             expires_at=self._clock() + ttl,
             lease_ttl_s=ttl,
+            sampling_params=sp,
+            enforce_sampling_params=enforce,
+            record_rollout_logprobs=(
+                self._record_rollout_logprobs if record_rollout_logprobs is None else record_rollout_logprobs
+            ),
+            record_sampling_logprobs=(
+                self._record_sampling_logprobs if record_sampling_logprobs is None else record_sampling_logprobs
+            ),
+            record_stability_info=(
+                self._record_stability_info if record_stability_info is None else record_stability_info
+            ),
+            max_turns=max_turns,
+            role=role,
+            trainable=trainable,
         )
         return sid
+
+    async def _delete_session_provenance(self, sess: _HarnessSession) -> None:
+        if self._provenance_store is None:
+            return
+        seq_ids = [
+            t.sampling.provenance_ref.sequence_id
+            for t in sess.turns
+            if t.sampling.provenance_ref is not None
+        ]
+        if seq_ids:
+            await self._provenance_store.delete(seq_ids)
+
+    async def abort_session(self, session_id: str) -> None:
+        """Idempotently evict an aborted/failed session and purge any sidecar provenance."""
+        sess = self._sessions.get(session_id)
+        if sess is None:
+            return
+        async with sess.lock:
+            popped = self._sessions.pop(session_id, None)
+            if popped is not None:
+                await self._delete_session_provenance(popped)
 
     async def reap_expired_sessions(self) -> int:
         """Evict expired/abandoned harness sessions and purge any sidecar provenance."""
@@ -162,14 +283,7 @@ class LocalHarnessProxy:
                 if self._sessions.get(sid) is not sess or sess.expires_at > self._clock():
                     continue
                 self._sessions.pop(sid, None)
-                if self._provenance_store is not None:
-                    seq_ids = [
-                        t.sampling.provenance_ref.sequence_id
-                        for t in sess.turns
-                        if t.sampling.provenance_ref is not None
-                    ]
-                    if seq_ids:
-                        await self._provenance_store.delete(seq_ids)
+                await self._delete_session_provenance(sess)
                 reaped += 1
         return reaped
 
@@ -180,6 +294,9 @@ class LocalHarnessProxy:
         reward: float | None = None,
         success: bool | None = None,
         status: TrajectoryStatus = TrajectoryStatus.COMPLETED,
+        reward_components: dict[str, float] | None = None,
+        diagnostics: dict[str, Any] | None = None,
+        error_detail: str | None = None,
     ) -> Trajectory:
         turns = list(sess.turns)
         if turns:
@@ -189,13 +306,16 @@ class LocalHarnessProxy:
                 episode_id=sess.session_id,
                 group_id=sess.group_id,
                 task_id=sess.task_id,
-                role=TrajectoryRole.PRIMARY,
-                trainable=True,
+                role=sess.role,
+                trainable=sess.trainable,
                 status=status,
+                error_detail=error_detail,
             ),
             turns=turns,
             reward=reward,
+            reward_components=dict(reward_components or {}),
             success=success,
+            diagnostics=dict(diagnostics or {}),
         )
 
     def finish_session(
@@ -205,12 +325,53 @@ class LocalHarnessProxy:
         reward: float | None = None,
         success: bool | None = None,
         status: TrajectoryStatus = TrajectoryStatus.COMPLETED,
+        reward_components: dict[str, float] | None = None,
+        diagnostics: dict[str, Any] | None = None,
+        error_detail: str | None = None,
     ) -> Trajectory:
         """Pop ``session_id`` and materialize its captured ``Trajectory``."""
         sess = self._sessions.pop(session_id, None)
         if sess is None:
             raise KeyError(f"Harness session '{session_id}' not found.")
-        return self._materialize_session(sess, reward=reward, success=success, status=status)
+        return self._materialize_session(
+            sess,
+            reward=reward,
+            success=success,
+            status=status,
+            reward_components=reward_components,
+            diagnostics=diagnostics,
+            error_detail=error_detail,
+        )
+
+    async def afinish_session_with_messages(
+        self,
+        session_id: str,
+        *,
+        reward: float | None = None,
+        success: bool | None = None,
+        status: TrajectoryStatus = TrajectoryStatus.COMPLETED,
+        reward_components: dict[str, float] | None = None,
+        diagnostics: dict[str, Any] | None = None,
+        error_detail: str | None = None,
+    ) -> tuple[Trajectory, list[dict[str, Any]]]:
+        """Atomically finish ``session_id`` under its lock and return ``(trajectory, messages)``."""
+        sess = self._sessions.get(session_id)
+        if sess is None:
+            raise KeyError(f"Harness session '{session_id}' not found.")
+        async with sess.lock:
+            popped = self._sessions.pop(session_id, None)
+            if popped is None:
+                raise KeyError(f"Harness session '{session_id}' not found.")
+            traj = self._materialize_session(
+                popped,
+                reward=reward,
+                success=success,
+                status=status,
+                reward_components=reward_components,
+                diagnostics=diagnostics,
+                error_detail=error_detail,
+            )
+            return traj, list(popped.last_messages)
 
     async def afinish_session(
         self,
@@ -219,16 +380,176 @@ class LocalHarnessProxy:
         reward: float | None = None,
         success: bool | None = None,
         status: TrajectoryStatus = TrajectoryStatus.COMPLETED,
+        reward_components: dict[str, float] | None = None,
+        diagnostics: dict[str, Any] | None = None,
+        error_detail: str | None = None,
     ) -> Trajectory:
         """Async variant of ``finish_session`` that waits for any in-flight turn lock."""
-        sess = self._sessions.get(session_id)
-        if sess is None:
-            raise KeyError(f"Harness session '{session_id}' not found.")
+        traj, _ = await self.afinish_session_with_messages(
+            session_id,
+            reward=reward,
+            success=success,
+            status=status,
+            reward_components=reward_components,
+            diagnostics=diagnostics,
+            error_detail=error_detail,
+        )
+        return traj
+
+    def _resolve_sampling_params(
+        self,
+        sess: _HarnessSession,
+        req: ChatCompletionRequest,
+    ) -> dict[str, Any]:
+        client_params: dict[str, Any] = {}
+        if req.temperature is not None:
+            client_params["temperature"] = req.temperature
+        if req.top_p is not None:
+            client_params["top_p"] = req.top_p
+        max_toks = req.max_completion_tokens if req.max_completion_tokens is not None else req.max_tokens
+        if max_toks is not None:
+            client_params["max_tokens"] = max_toks
+
+        if sess.enforce_sampling_params:
+            # Training-side sampling parameters (temperature, top_p, top_k, logprobs,
+            # topk_log_probs) take precedence over greedy harness defaults.
+            merged = dict(client_params)
+            merged.update(sess.sampling_params)
+            return merged
+
+        merged = dict(sess.sampling_params)
+        merged.update(client_params)
+        # Always preserve training-only metadata flags (logprobs / topk_log_probs) if configured.
+        for key in ("logprobs", "topk_log_probs"):
+            if key in sess.sampling_params:
+                merged[key] = sess.sampling_params[key]
+        return merged
+
+    async def _handle_chat_completion(self, sid: str | None, req: ChatCompletionRequest) -> Any:
+        sess = self._sessions.get(sid) if sid else None
+        if not sid or sess is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Missing or unknown session_id (use /sessions/{sid}/v1 or X-Lego-Session-Id).",
+            )
+
         async with sess.lock:
-            popped = self._sessions.pop(session_id, None)
-            if popped is None:
-                raise KeyError(f"Harness session '{session_id}' not found.")
-            return self._materialize_session(popped, reward=reward, success=success, status=status)
+            if self._sessions.get(sid) is not sess:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Harness session '{sid}' was already closed or expired.",
+                )
+            if sess.max_turns is not None and len(sess.turns) >= sess.max_turns:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Harness session '{sid}' exceeded max_turns={sess.max_turns}.",
+                )
+            sess.expires_at = self._clock() + sess.lease_ttl_s
+            tools = parse_openai_tools(req.tools) or sess.tools
+            sess.tools = tools
+
+            if not sess.turns:
+                prompt_ids = self._token_builder.encode_messages(req.messages, tools=tools)
+            else:
+                # Preserve exact prior TITO token IDs when external agent appended observations,
+                # tolerating harmless OpenAI SDK roundtrip normalizations (e.g. tool_calls.index).
+                prev_len = len(sess.last_messages)
+                if len(req.messages) >= prev_len and messages_semantically_equal(
+                    req.messages[:prev_len], sess.last_messages
+                ):
+                    obs_messages = req.messages[prev_len:]
+                    update = invoke_append_turn(
+                        self._token_builder,
+                        sess.last_prompt_ids,
+                        sess.last_gen_ids,
+                        obs_messages,
+                        stop_reason=sess.last_stop_reason,
+                        history_messages=req.messages,
+                        tools=tools,
+                    )
+                    sess.turns[-1] = sess.turns[-1].model_copy(
+                        update={"obs_token_ids": update.obs_token_ids}
+                    )
+                    prompt_ids = update.next_prompt_ids
+                else:
+                    # External agent rewrote/compacted history -> prefix break triggers SubTrajectory split.
+                    prompt_ids = self._token_builder.encode_messages(req.messages, tools=tools)
+
+            sampling_params = self._resolve_sampling_params(sess, req)
+            turn_index = len(sess.turns)
+            sample_out = await self._policy_client.sample_turn(
+                SamplingRequest(
+                    request_id=sid,
+                    prompt_token_ids=prompt_ids,
+                    sampling_params=sampling_params,
+                    record_rollout_logprobs=sess.record_rollout_logprobs,
+                    record_sampling_logprobs=sess.record_sampling_logprobs,
+                    record_stability_info=sess.record_stability_info,
+                ),
+                turn_index=turn_index,
+            )
+
+            action = self._policy_client.to_action(sample_out, tool_parser=self._tool_parser)
+            assistant_msg: dict[str, Any] = {"role": "assistant", "content": sample_out.text}
+            if action.tool_calls:
+                assistant_msg["tool_calls"] = [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": json.dumps(tc.arguments, ensure_ascii=False),
+                        },
+                    }
+                    for tc in action.tool_calls
+                ]
+
+            sess.turns.append(TurnEvent(sampling=sample_out.record, done=False))
+            sess.last_messages = list(req.messages) + [assistant_msg]
+            sess.last_prompt_ids = list(sample_out.record.prompt_token_ids)
+            sess.last_gen_ids = list(sample_out.record.gen_token_ids)
+            sess.last_stop_reason = sample_out.stop_reason
+
+            completion_id = f"chatcmpl-{sample_out.record.sequence_id}"
+            created = int(time.time())
+            usage = {
+                "prompt_tokens": len(prompt_ids),
+                "completion_tokens": len(sample_out.record.gen_token_ids),
+                "total_tokens": len(prompt_ids) + len(sample_out.record.gen_token_ids),
+            }
+
+            if req.stream:
+                include_usage = bool((req.stream_options or {}).get("include_usage", False))
+                chunks = build_sse_chunks(
+                    completion_id=completion_id,
+                    created=created,
+                    model=req.model,
+                    assistant_msg=assistant_msg,
+                    finish_reason=sample_out.stop_reason,
+                    usage=usage,
+                    include_usage=include_usage,
+                )
+
+                async def _event_stream() -> AsyncIterator[str]:
+                    for chunk in chunks:
+                        yield chunk
+
+                return StreamingResponse(_event_stream(), media_type="text/event-stream")
+
+            return {
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": req.model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": assistant_msg,
+                        "finish_reason": sample_out.stop_reason,
+                    }
+                ],
+                "usage": usage,
+            }
 
     def _build_app(self) -> FastAPI:
         @asynccontextmanager
@@ -252,112 +573,28 @@ class LocalHarnessProxy:
 
         app = FastAPI(title="lego-rl Local Harness Proxy", lifespan=lifespan)
 
+        @app.get("/v1/models")
+        @app.get("/sessions/{session_id}/v1/models")
+        async def list_models(session_id: str | None = None) -> dict[str, Any]:
+            del session_id
+            return {
+                "object": "list",
+                "data": [{"id": "lego-rl-policy", "object": "model", "owned_by": "lego-rl"}],
+            }
+
         @app.post("/v1/chat/completions")
         async def chat_completions(
             req: ChatCompletionRequest,
             x_lego_session_id: str | None = Header(default=None),
-        ) -> dict[str, Any]:
+        ) -> Any:
             sid = x_lego_session_id or req.extra_body.get("session_id")
-            sess = self._sessions.get(sid) if sid else None
-            if not sid or sess is None:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Missing or unknown X-Lego-Session-Id header for harness tracking.",
-                )
+            return await self._handle_chat_completion(sid, req)
 
-            async with sess.lock:
-                if self._sessions.get(sid) is not sess:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Harness session '{sid}' was already closed or expired.",
-                    )
-                sess.expires_at = self._clock() + sess.lease_ttl_s
-                tools = _parse_openai_tools(req.tools) or sess.tools
-                sess.tools = tools
-
-                if not sess.turns:
-                    prompt_ids = self._token_builder.encode_messages(req.messages, tools=tools)
-                else:
-                    # Preserve exact prior TITO token IDs when external agent appended observations.
-                    prev_len = len(sess.last_messages)
-                    if len(req.messages) >= prev_len and req.messages[:prev_len] == sess.last_messages:
-                        obs_messages = req.messages[prev_len:]
-                        update = invoke_append_turn(
-                            self._token_builder,
-                            sess.last_prompt_ids,
-                            sess.last_gen_ids,
-                            obs_messages,
-                            stop_reason=sess.last_stop_reason,
-                            history_messages=req.messages,
-                            tools=tools,
-                        )
-                        sess.turns[-1] = sess.turns[-1].model_copy(
-                            update={"obs_token_ids": update.obs_token_ids}
-                        )
-                        prompt_ids = update.next_prompt_ids
-                    else:
-                        # External agent rewrote/compacted history -> prefix break triggers SubTrajectory split.
-                        prompt_ids = self._token_builder.encode_messages(req.messages, tools=tools)
-
-                sampling_params: dict[str, Any] = {}
-                if req.temperature is not None:
-                    sampling_params["temperature"] = req.temperature
-                if req.top_p is not None:
-                    sampling_params["top_p"] = req.top_p
-                if req.max_tokens is not None:
-                    sampling_params["max_tokens"] = req.max_tokens
-
-                turn_index = len(sess.turns)
-                sample_out = await self._policy_client.sample_turn(
-                    SamplingRequest(
-                        request_id=sid,
-                        prompt_token_ids=prompt_ids,
-                        sampling_params=sampling_params,
-                        record_rollout_logprobs=self._record_rollout_logprobs,
-                        record_sampling_logprobs=self._record_sampling_logprobs,
-                        record_stability_info=self._record_stability_info,
-                    ),
-                    turn_index=turn_index,
-                )
-
-                action = self._policy_client.to_action(sample_out, tool_parser=self._tool_parser)
-                assistant_msg: dict[str, Any] = {"role": "assistant", "content": sample_out.text}
-                if action.tool_calls:
-                    assistant_msg["tool_calls"] = [
-                        {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.name,
-                                "arguments": json.dumps(tc.arguments, ensure_ascii=False),
-                            },
-                        }
-                        for tc in action.tool_calls
-                    ]
-
-                sess.turns.append(TurnEvent(sampling=sample_out.record, done=False))
-                sess.last_messages = list(req.messages) + [assistant_msg]
-                sess.last_prompt_ids = list(sample_out.record.prompt_token_ids)
-                sess.last_gen_ids = list(sample_out.record.gen_token_ids)
-                sess.last_stop_reason = sample_out.stop_reason
-
-                return {
-                    "id": f"chatcmpl-{sample_out.record.sequence_id}",
-                    "object": "chat.completion",
-                    "created": int(time.time()),
-                    "model": req.model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": assistant_msg,
-                            "finish_reason": sample_out.stop_reason,
-                        }
-                    ],
-                    "usage": {
-                        "prompt_tokens": len(prompt_ids),
-                        "completion_tokens": len(sample_out.record.gen_token_ids),
-                        "total_tokens": len(prompt_ids) + len(sample_out.record.gen_token_ids),
-                    },
-                }
+        @app.post("/sessions/{session_id}/v1/chat/completions")
+        async def session_chat_completions(
+            session_id: str,
+            req: ChatCompletionRequest,
+        ) -> Any:
+            return await self._handle_chat_completion(session_id, req)
 
         return app

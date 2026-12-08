@@ -77,13 +77,14 @@ lego_rl/
 ├── README.md                  # English overview
 ├── README_CN.md               # Chinese overview
 ├── pyproject.toml             # uv / Python >=3.12 project configuration
-├── docs/                      # Architecture RFCs & design specifications
+├── docs/                      # User guides (guides/) & architecture specs (architecture/)
+├── examples/                  # Self-contained environments (environments/) & recipes (recipes/)
 └── src/
     └── lego_rl/
         ├── env/               # Pure Environment, EnvGroupBuilder, Verifier, LLMJudge, RemoteEnvServer
         ├── sandbox/           # SandboxProvider SPI, shell helpers, Harbor, CleanRoom, CodePool, WarmPool, K8s
         ├── provenance/        # TurnSamplingRecord, PluginTensorRegistry, optional ProvenanceStore
-        ├── bridge/            # EpisodeRunner, GroupRolloutCoordinator, TokenBuilder, Packer, EvalRunner, OpenAIClient, HarnessProxy
+        ├── bridge/            # EpisodeRunner, GroupRolloutCoordinator, TokenBuilder, Packer, EvalRunner, OpenAIClient, HarnessProxy/Runner
         └── adapters/
             └── verl/          # Thin, zero-fork verl V1 data-plane adapter (manager, tq_backend, llm_client, converter, factory)
 ```

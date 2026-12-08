@@ -22,6 +22,7 @@ from lego_rl.adapters.verl.manager import (
     VerlTransferQueueBackend,
 )
 from lego_rl.bridge.coordinator import RolloutConfig
+from lego_rl.bridge.harness_runner import HarnessEnvironment
 from lego_rl.bridge.packer import TrajectoryPacker
 from lego_rl.bridge.policy_client import HermesToolParser
 from lego_rl.env.examples import CalculatorMathEnv
@@ -198,6 +199,33 @@ def _build_single_group_builder(env_cfg: Any, sandbox_cfg: Any) -> EnvGroupBuild
                 provider,
                 verify_provider=verify_provider,
                 exec_timeout_s=exec_timeout_s,
+            )
+        )
+    if env_type == "harness":
+        harness_factory = _import_symbol(str(_cfg_get(env_cfg, "harness")))
+        params = inspect.signature(harness_factory).parameters
+        kwargs: dict[str, Any] = {}
+        if sandbox_cfg is not None and "sandbox_provider" in params:
+            kwargs["sandbox_provider"] = _build_sandbox_provider(sandbox_cfg)
+        verify_sandbox_cfg = _cfg_get(env_cfg, "verify_sandbox", None)
+        if "verify_provider" in params:
+            if verify_sandbox_cfg is not None:
+                kwargs["verify_provider"] = _build_sandbox_provider(verify_sandbox_cfg)
+            elif "sandbox_provider" in kwargs:
+                kwargs["verify_provider"] = kwargs["sandbox_provider"]
+        enforce_sp = bool(_cfg_get(env_cfg, "enforce_sampling_params", True))
+        use_tcp = bool(_cfg_get(env_cfg, "use_tcp_server", True))
+        proxy_host = str(_cfg_get(env_cfg, "proxy_host", "127.0.0.1"))
+        proxy_port = int(_cfg_get(env_cfg, "proxy_port", 0))
+        model_name = str(_cfg_get(env_cfg, "model_name", "lego-rl-policy"))
+        return DefaultEnvGroupBuilder(
+            lambda f=harness_factory, kw=kwargs: HarnessEnvironment(
+                f(**kw),
+                enforce_sampling_params=enforce_sp,
+                use_tcp_server=use_tcp,
+                proxy_host=proxy_host,
+                proxy_port=proxy_port,
+                model_name=model_name,
             )
         )
     if env_type == "custom":

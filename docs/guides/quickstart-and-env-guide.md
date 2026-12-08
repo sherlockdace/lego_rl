@@ -43,7 +43,7 @@ uv run python examples/environments/python_bugfix/env.py --mode eval
 
 ---
 
-## 2. 如何集成你自己的 Environment（3 种主流形态）
+## 2. 如何集成你自己的 Environment（4 种主流形态）
 
 在 `lego-rl` 中，写一个环境只需要继承 `lego_rl.env.Environment` 并实现 **4 个异步方法**：
 1. `reset(task, seed) -> (Observation, list[ToolSchema])`：初始化环境，返回初始消息和工具声明；
@@ -237,6 +237,29 @@ builder = RemoteEnvGroupBuilder(
 
 ---
 
+### 形态 D：接入外部黑盒 Agent Harness（SWE-agent / OpenHands / Codex CLI / OpenAI SDK）
+
+如果你已有一套自己控制多轮循环的外部 Agent（只认 OpenAI `OPENAI_BASE_URL`，含 `stream=True` SSE），无需把它拆写成 `reset/step`，直接用 `SandboxedAgentHarness` 或 `SubprocessAgentHarness` 包装，通过 `lego_rl.environment.type: harness` 一键接入 `verl` V1（底层由 `LocalHarnessProxy` 自动保留 TITO 与 Score Centering `topk_log_probs`）：
+
+```python
+from lego_rl.bridge import SandboxedAgentHarness, SubprocessAgentHarness
+from lego_rl.sandbox import LocalSubprocessSandboxProvider
+
+# 方式 1：用外部 CLI 进程（自动注入 OPENAI_BASE_URL=http://127.0.0.1:<port>/sessions/{sid}/v1）
+cli_harness = SubprocessAgentHarness(
+    ["python3", "my_external_agent.py"],
+    verifier=my_async_verifier,
+)
+
+# 方式 2：外部 Agent + 沙箱 + Clean-Room 自动防作弊评分（完整范例见 examples/environments/harness_coding/）
+coding_harness = SandboxedAgentHarness(
+    LocalSubprocessSandboxProvider(),
+    run_agent=my_streaming_openai_agent,
+)
+```
+
+---
+
 ## 3. 一键接入新版 `verl` V1 大规模训练
 
 `lego-rl` 通过 `verl` V1 官方配置项 `actor_rollout_ref.rollout.agent.agent_loop_manager_class` 零侵入挂载，**不需要 fork 或修改 `verl` 任何一行代码**。
@@ -264,7 +287,7 @@ lego_rl:
   tool_parser: hermes          # 复用 verl 原生 ToolParser（hermes / qwen / deepseek / ...）
   # 单环境配置：
   environment:
-    type: custom               # 可选: calculator_math | remote_http | harbor_task | clean_room_coding | custom
+    type: custom               # 可选: calculator_math | remote_http | harbor_task | clean_room_coding | harness | custom
     factory: my_pkg.envs.make_quiz_env
   # 或多领域混合训练（按数据集中 domain / data_source 自动路由）：
   # environments:
