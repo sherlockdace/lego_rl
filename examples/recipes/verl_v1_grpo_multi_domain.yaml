@@ -13,7 +13,7 @@
 # Hydra struct-mode note:
 #   Pass top-level `lego_rl` CLI overrides with the leading `+` prefix, e.g.:
 #     python3 -m verl.trainer.main_ppo \
-#       actor_rollout_ref.rollout.agent.agent_loop_manager_class=lego_rl.adapters.verl.manager.LegoAgentLoopManager \
+#       ++actor_rollout_ref.rollout.agent.agent_loop_manager_class=lego_rl.adapters.verl.manager.LegoAgentLoopManager \
 #       +lego_rl.tool_parser=hermes \
 #       +lego_rl.sandbox.provider=local \
 #       +lego_rl.environment.type=calculator_math

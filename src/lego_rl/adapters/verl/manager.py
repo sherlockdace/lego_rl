@@ -223,6 +223,15 @@ class LegoRolloutWorker:
             )
 
             if not result.is_valid_group:
+                logger.warning(
+                    "Prompt group uid=%s partition=%s marked PROMPT_FAILURE "
+                    "(dropped_infra_errors=%d, dropped_stale=%d, details=%s)",
+                    uid,
+                    partition_id,
+                    result.dropped_infra_errors,
+                    result.dropped_stale,
+                    result.infra_error_details,
+                )
                 await self._tq.async_kv_put(
                     key=uid,
                     partition_id=partition_id,
@@ -257,7 +266,11 @@ class LegoRolloutWorker:
 
             session_id = 0
             for traj in trajectories:
-                packed_subs = self._packer.pack_trajectory(traj)
+                packed_subs = [
+                    sub
+                    for sub in self._packer.pack_trajectory(traj)
+                    if len(sub.response_ids) > 0 and int(sub.response_mask.sum()) > 0
+                ]
                 if not packed_subs:
                     continue
 
@@ -288,6 +301,12 @@ class LegoRolloutWorker:
                 session_id += 1
 
             status = PROMPT_FINISHED if session_id > 0 else PROMPT_FAILURE
+            if status == PROMPT_FAILURE:
+                logger.warning(
+                    "Prompt group uid=%s partition=%s produced 0 non-empty sessions; marking PROMPT_FAILURE",
+                    uid,
+                    partition_id,
+                )
             await self._tq.async_kv_put(
                 key=uid,
                 partition_id=partition_id,

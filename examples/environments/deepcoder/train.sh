@@ -91,9 +91,9 @@ python3 -m verl.trainer.main_ppo \
   actor_rollout_ref.rollout.val_kwargs.n=1 \
   actor_rollout_ref.rollout.val_kwargs.temperature=0.0 \
   actor_rollout_ref.rollout.agent.num_workers=4 \
-  actor_rollout_ref.rollout.agent.agent_loop_manager_class=lego_rl.adapters.verl.manager.LegoAgentLoopManager \
+  ++actor_rollout_ref.rollout.agent.agent_loop_manager_class=lego_rl.adapters.verl.manager.LegoAgentLoopManager \
   transfer_queue.enable=True \
-  +ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH="${PYTHONPATH}" \
+  ++ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH="${PYTHONPATH}" \
   trainer.project_name=lego_rl_deepcoder_sc \
   trainer.experiment_name=qwen3_4b_instruct_2507_deepcoder_sc \
   trainer.n_gpus_per_node="${N_GPUS}" \

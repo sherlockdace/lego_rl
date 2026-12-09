@@ -50,6 +50,9 @@ class RolloutConfig(BaseModel):
     record_sampling_logprobs: bool = True
     record_stability_info: bool = False
     sampling_params: dict[str, Any] = Field(default_factory=dict)
+    max_prompt_tokens: int | None = Field(default=None, gt=0)
+    max_response_tokens: int | None = Field(default=None, gt=0)
+    prompt_truncation: Literal["left", "right", "error"] = "left"
 
     @model_validator(mode="after")
     def _validate_group_bounds(self) -> RolloutConfig:
@@ -85,6 +88,9 @@ class RolloutConfig(BaseModel):
             record_sampling_logprobs=self.record_sampling_logprobs,
             record_stability_info=self.record_stability_info,
             sampling_params=dict(self.sampling_params),
+            max_prompt_tokens=self.max_prompt_tokens,
+            max_response_tokens=self.max_response_tokens,
+            prompt_truncation=self.prompt_truncation,
         )
 
 
@@ -97,6 +103,7 @@ class GroupRolloutResult(BaseModel):
     dropped_stale: int = 0
     cancelled_stragglers: int = 0
     baseline_reward_mean: float | None = None
+    infra_error_details: list[str] = Field(default_factory=list)
 
 
 class GroupRolloutCoordinator:
@@ -181,7 +188,7 @@ class GroupRolloutCoordinator:
             for i, env in enumerate(probe_envs)
         ]
 
-        completed_primary, dropped_infra, dropped_stale, cancelled = await self._collect_primary(
+        completed_primary, dropped_infra, dropped_stale, cancelled, infra_details = await self._collect_primary(
             primary_tasks,
             config=config,
             current_step=current_step,
@@ -200,6 +207,9 @@ class GroupRolloutCoordinator:
                     )
                     if verdict == "infra":
                         dropped_infra += 1
+                        detail = outcome[0].meta.error_detail
+                        if detail and detail not in infra_details and len(infra_details) < 5:
+                            infra_details.append(detail)
                     elif verdict == "stale":
                         dropped_stale += 1
                     else:
@@ -248,6 +258,7 @@ class GroupRolloutCoordinator:
             dropped_stale=dropped_stale,
             cancelled_stragglers=cancelled,
             baseline_reward_mean=baseline_reward_mean,
+            infra_error_details=infra_details,
         )
 
     async def _collect_primary(
@@ -256,11 +267,12 @@ class GroupRolloutCoordinator:
         *,
         config: RolloutConfig,
         current_step: int | None,
-    ) -> tuple[list[_EpisodeOutcome], int, int, int]:
+    ) -> tuple[list[_EpisodeOutcome], int, int, int, list[str]]:
         completed: list[_EpisodeOutcome] = []
         dropped_infra = 0
         dropped_stale = 0
         cancelled = 0
+        infra_details: list[str] = []
 
         pending: set[asyncio.Task[_EpisodeOutcome]] = set(primary_tasks)
         while pending:
@@ -272,6 +284,9 @@ class GroupRolloutCoordinator:
                 )
                 if verdict == "infra":
                     dropped_infra += 1
+                    detail = outcome[0].meta.error_detail
+                    if detail and detail not in infra_details and len(infra_details) < 5:
+                        infra_details.append(detail)
                 elif verdict == "stale":
                     dropped_stale += 1
                 else:
@@ -282,7 +297,7 @@ class GroupRolloutCoordinator:
                 pending.clear()
                 break
 
-        return completed[: config.group_size], dropped_infra, dropped_stale, cancelled
+        return completed[: config.group_size], dropped_infra, dropped_stale, cancelled, infra_details
 
     async def _classify_outcome(
         self,

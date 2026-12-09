@@ -32,6 +32,9 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests", "examples/environments"]
 addopts = ["--import-mode=importlib"]
+markers = [
+    "gpu: End-to-end GPU tests requiring verl, CUDA GPUs, and a model checkpoint (opt-in via LEGO_RL_RUN_GPU_TESTS=1).",
+]
 
 [dependency-groups]
 dev = [

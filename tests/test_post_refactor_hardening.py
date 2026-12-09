@@ -465,6 +465,8 @@ def test_ray_worker_actor_impl_is_module_level_and_train_sh_forwards_pythonpath(
 
     assert hasattr(factory, "_RayLegoRolloutWorkerImpl")
     assert factory._RayLegoRolloutWorkerImpl.__qualname__ == "_RayLegoRolloutWorkerImpl"
-    train_sh = Path("examples/environments/deepcoder/train.sh").read_text(encoding="utf-8")
+    train_sh = (Path(__file__).resolve().parents[1] / "examples/environments/deepcoder/train.sh").read_text(
+        encoding="utf-8"
+    )
     assert "+ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH=" in train_sh
 

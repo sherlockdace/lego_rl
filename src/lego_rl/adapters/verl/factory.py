@@ -81,6 +81,7 @@ def _import_symbol(fqn: str) -> Any:
 def build_rollout_configs_from_verl_config(config: Any) -> tuple[RolloutConfig, RolloutConfig]:
     """Derive ``(train_rollout_config, val_rollout_config)`` from a ``verl`` config."""
     rollout = _cfg_get(_cfg_get(config, "actor_rollout_ref"), "rollout")
+    data_cfg = _cfg_get(config, "data")
     val_kwargs = _cfg_get(rollout, "val_kwargs")
     lego_rollout = _cfg_get(_cfg_get(config, "lego_rl"), "rollout")
     lego_prov = _cfg_get(_cfg_get(config, "lego_rl"), "provenance")
@@ -99,6 +100,11 @@ def build_rollout_configs_from_verl_config(config: Any) -> tuple[RolloutConfig, 
     if topk_lp:
         train_sampling["topk_log_probs"] = int(topk_lp)
 
+    raw_prompt_len = _cfg_get(rollout, "prompt_length", _cfg_get(data_cfg, "max_prompt_length", None))
+    raw_resp_len = _cfg_get(rollout, "response_length", _cfg_get(data_cfg, "max_response_length", None))
+    raw_trunc = str(_cfg_get(data_cfg, "truncation", "left"))
+    prompt_truncation = raw_trunc if raw_trunc in ("left", "right", "error") else "left"
+
     common_kwargs: dict[str, Any] = {
         "max_turns": int(_cfg_get(lego_rollout, "max_turns", 16)),
         "reset_timeout_s": float(_cfg_get(lego_rollout, "reset_timeout_s", 60.0)),
@@ -111,6 +117,9 @@ def build_rollout_configs_from_verl_config(config: Any) -> tuple[RolloutConfig, 
         "record_rollout_logprobs": bool(_cfg_get(lego_prov, "record_rollout_logprobs", True)),
         "record_sampling_logprobs": bool(_cfg_get(lego_prov, "record_sampling_logprobs", True)),
         "record_stability_info": bool(_cfg_get(lego_prov, "record_stability_info", False)),
+        "max_prompt_tokens": int(raw_prompt_len) if raw_prompt_len else None,
+        "max_response_tokens": int(raw_resp_len) if raw_resp_len else None,
+        "prompt_truncation": prompt_truncation,
     }
 
     train_cfg = RolloutConfig(
@@ -133,7 +142,12 @@ def build_rollout_configs_from_verl_config(config: Any) -> tuple[RolloutConfig, 
         group_size=val_n,
         min_group_size=val_n,
         sampling_params=val_sampling,
-        **{**common_kwargs, "record_stability_info": False},
+        **{
+            **common_kwargs,
+            "record_rollout_logprobs": False,
+            "record_sampling_logprobs": False,
+            "record_stability_info": False,
+        },
     )
     return train_cfg, val_cfg
 

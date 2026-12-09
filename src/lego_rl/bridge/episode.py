@@ -67,6 +67,9 @@ class EpisodeRunConfig:
     record_sampling_logprobs: bool = True
     record_stability_info: bool = False
     sampling_params: dict[str, Any] | None = None
+    max_prompt_tokens: int | None = None
+    max_response_tokens: int | None = None
+    prompt_truncation: str = "left"
 
 
 class EpisodeRunner:
@@ -237,12 +240,25 @@ class EpisodeRunner:
 
         messages.extend(init_obs.messages)
         prompt_token_ids = self._token_builder.encode_messages(messages, tools=tools)
+        if config.max_prompt_tokens is not None and len(prompt_token_ids) > config.max_prompt_tokens:
+            if config.prompt_truncation == "right":
+                prompt_token_ids = prompt_token_ids[: config.max_prompt_tokens]
+            elif config.prompt_truncation == "left":
+                prompt_token_ids = prompt_token_ids[-config.max_prompt_tokens :]
+            elif config.prompt_truncation == "error":
+                return _infra(
+                    f"Encoded prompt length ({len(prompt_token_ids)}) exceeds "
+                    f"max_prompt_tokens ({config.max_prompt_tokens})."
+                )
+            else:
+                prompt_token_ids = prompt_token_ids[-config.max_prompt_tokens :]
         openai_tools = tools_to_openai(tools)
 
         deadline = self._clock() + config.episode_timeout_s
         status = TrajectoryStatus.TRUNCATED_TURNS
         saw_task_error = False
         saw_step_timeout = False
+        accumulated_response_tokens = 0
 
         try:
             for turn_index in range(config.max_turns):
@@ -263,10 +279,16 @@ class EpisodeRunner:
                     messages=list(messages),
                     tools=openai_tools,
                 )
-                sample_out = await self._policy_client.sample_turn(req, turn_index=turn_index)
+                try:
+                    sample_out = await self._policy_client.sample_turn(req, turn_index=turn_index)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    return _infra(f"Policy sampling failed on turn {turn_index}: {exc}")
                 if sample_out.record.provenance_ref is not None:
                     allocated_sequence_ids.append(sample_out.record.provenance_ref.sequence_id)
                 final_text = sample_out.text
+                accumulated_response_tokens += len(sample_out.record.gen_token_ids)
 
                 action = self._policy_client.to_action(sample_out, tool_parser=self._tool_parser)
                 assistant_msg: dict[str, Any] = {"role": "assistant", "content": sample_out.text}
@@ -326,6 +348,7 @@ class EpisodeRunner:
                 )
 
                 prompt_token_ids = token_update.next_prompt_ids
+                accumulated_response_tokens += len(token_update.obs_token_ids)
 
                 if step_res.done:
                     if sample_out.stop_reason == "length":
@@ -336,6 +359,13 @@ class EpisodeRunner:
                         status = TrajectoryStatus.ENV_TASK_ERROR
                     else:
                         status = TrajectoryStatus.COMPLETED
+                    break
+
+                if (
+                    config.max_response_tokens is not None
+                    and accumulated_response_tokens >= config.max_response_tokens
+                ):
+                    status = TrajectoryStatus.TRUNCATED_LENGTH
                     break
 
                 if self._clock() >= deadline:

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import signal
 import tempfile
 import time
 import uuid
@@ -183,18 +184,44 @@ class LocalSubprocessSandboxProvider(SandboxProvider):
             command,
             cwd=str(exec_cwd),
             env=merged_env,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=(os.name == "posix"),
         )
+
+        def _kill_process_tree() -> None:
+            if os.name == "posix" and proc.pid is not None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    return
+                except (ProcessLookupError, PermissionError):
+                    pass
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+
         timed_out = False
         try:
             stdout_raw, stderr_raw = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
             exit_code = proc.returncode if proc.returncode is not None else -1
         except TimeoutError:
             timed_out = True
-            proc.kill()
-            stdout_raw, stderr_raw = await proc.communicate()
+            _kill_process_tree()
+            try:
+                stdout_raw, stderr_raw = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+            except TimeoutError:
+                stdout_raw, stderr_raw = b"", b""
+                await proc.wait()
             exit_code = -1
+        except asyncio.CancelledError:
+            _kill_process_tree()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
+            except TimeoutError:
+                pass
+            raise
 
         duration_ms = (time.monotonic() - start) * 1000.0
         stdout, out_trunc = truncate_output(stdout_raw, entry.spec.max_output_bytes)

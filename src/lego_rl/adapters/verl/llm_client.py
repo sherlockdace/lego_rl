@@ -82,12 +82,20 @@ class VerlPolicyClient(AbstractPolicyClient):
         params.update(request.sampling_params)
         if request.record_rollout_logprobs:
             params.setdefault("logprobs", True)
+        else:
+            params.pop("logprobs", None)
 
         output = await self._llm_client.generate(
             request_id=request.request_id,
             prompt_ids=list(request.prompt_token_ids),
             sampling_params=params,
         )
+
+        raw_stop_reason = getattr(output, "stop_reason", None)
+        if raw_stop_reason in ("aborted", "abort"):
+            raise RuntimeError(
+                f"Rollout generation aborted by inference server (request_id={request.request_id}, turn={turn_index})."
+            )
 
         gen_ids = [int(t) for t in output.token_ids]
         extra_fields: dict[str, Any] = dict(getattr(output, "extra_fields", None) or {})
@@ -98,11 +106,13 @@ class VerlPolicyClient(AbstractPolicyClient):
         min_policy_version = int(raw_min_step) if raw_min_step is not None else policy_version
         max_policy_version = int(raw_max_step) if raw_max_step is not None else policy_version
 
-        rollout_lps = (
-            [float(x) for x in output.log_probs]
-            if getattr(output, "log_probs", None) is not None
-            else None
-        )
+        raw_lps = getattr(output, "log_probs", None)
+        if not request.record_rollout_logprobs:
+            rollout_lps = None
+        elif raw_lps is not None:
+            rollout_lps = [float(x) for x in raw_lps]
+        else:
+            rollout_lps = None
 
         # Prefer engine-provided truncated sampling_log_probs; under untruncated
         # temperature sampling (top_p=1.0, top_k=-1), rollout_logprobs is exact.

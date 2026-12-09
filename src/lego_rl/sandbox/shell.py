@@ -28,10 +28,13 @@ BASH_TOOL_SCHEMA = ToolSchema(
 async def upload_hidden_tests(
     provider: SandboxProvider,
     handle: SandboxHandle,
-    hidden_tests: dict[str, str],
+    hidden_tests: dict[str, str | None],
 ) -> None:
     """Upload base64-encoded hidden test files into ``handle`` strictly during ``verify()``."""
     for rel_path, b64_content in hidden_tests.items():
+        if b64_content is None:
+            # Skip None entries padded by PyArrow/Parquet struct union schemas.
+            continue
         await provider.upload_bytes(
             handle,
             rel_path,

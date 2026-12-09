@@ -576,13 +576,20 @@ async def test_subprocess_harness_kills_entire_process_group_on_timeout(tmp_path
     with pytest.raises(TimeoutError):
         await harness.run(ctx)
 
-    # Wait briefly for kernel to reap SIGKILLed grandchild PID
+    # Wait briefly for kernel to reap SIGKILLed grandchild PID (or become a defunct zombie in containers without a PID-1 reaper).
     assert pid_file.exists()
     grandchild_pid = int(pid_file.read_text().strip())
     alive = True
+    proc_stat = Path(f"/proc/{grandchild_pid}/stat")
     for _ in range(20):
         try:
             os.kill(grandchild_pid, 0)
+            if proc_stat.exists():
+                stat_txt = proc_stat.read_text(encoding="utf-8", errors="ignore")
+                rparen = stat_txt.rfind(")")
+                if rparen != -1 and stat_txt[rparen + 2 : rparen + 3] == "Z":
+                    alive = False
+                    break
             await asyncio.sleep(0.05)
         except ProcessLookupError:
             alive = False

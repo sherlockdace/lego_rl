@@ -318,7 +318,7 @@ lego_rl:
 
 ```bash
 uv run python -m verl.trainer.main_ppo \
-  actor_rollout_ref.rollout.agent.agent_loop_manager_class=lego_rl.adapters.verl.manager.LegoAgentLoopManager \
+  ++actor_rollout_ref.rollout.agent.agent_loop_manager_class=lego_rl.adapters.verl.manager.LegoAgentLoopManager \
   +lego_rl.tool_parser=hermes \
   +lego_rl.environment.type=custom \
   +lego_rl.environment.factory=my_pkg.envs.make_quiz_env \

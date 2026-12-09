@@ -108,6 +108,10 @@ async def _default_prepare_sandbox(
     initial_files = task.metadata.get("initial_files")
     if isinstance(initial_files, dict):
         for rel_path, content in initial_files.items():
+            if content is None:
+                # PyArrow/Parquet union-schemas heterogeneous nested dicts by padding
+                # absent per-row keys with None; skip absent files cleanly.
+                continue
             raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
             await provider.upload_bytes(handle, str(rel_path), raw)
 
@@ -193,8 +197,16 @@ class CleanRoomArtifactVerifier:
             initial_files_map = task.metadata.get("initial_files", {})
             disallowed = validate_patch_paths(
                 patch_bytes,
-                hidden_test_paths=set(hidden_tests_map) if isinstance(hidden_tests_map, dict) else set(),
-                initial_file_paths=set(initial_files_map) if isinstance(initial_files_map, dict) else set(),
+                hidden_test_paths=(
+                    {k for k, v in hidden_tests_map.items() if v is not None}
+                    if isinstance(hidden_tests_map, dict)
+                    else set()
+                ),
+                initial_file_paths=(
+                    {k for k, v in initial_files_map.items() if v is not None}
+                    if isinstance(initial_files_map, dict)
+                    else set()
+                ),
             )
             if disallowed:
                 return RewardResult(
