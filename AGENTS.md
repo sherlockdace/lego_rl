@@ -43,11 +43,12 @@ Before designing or implementing any component, read the corresponding design do
 
 Every PR and implementation MUST uphold the following invariants:
 
-1. **Strict Unidirectional Package Dependencies**:
-   - `lego_rl.env` MUST NOT import `verl`, `torch`, `ray`, `vllm`, `sglang`, or `lego_rl.adapters`.
-   - `lego_rl.sandbox` MUST NOT import `verl`, `torch`, or `lego_rl.adapters`.
-   - `lego_rl.provenance` and `lego_rl.bridge` MUST NOT import `verl` internals directly; interact only via abstract protocols.
-   - `lego_rl.adapters.verl` is the **only** package allowed to depend directly on `verl`.
+1. **Strict Unidirectional Package Dependencies** (enforced by [`tests/test_import_boundaries.py`](tests/test_import_boundaries.py)):
+   - `lego_rl.env` MUST NOT import `verl`, `torch`, `ray`, `vllm`, `sglang`, `numpy`, `lego_rl.sandbox`, `lego_rl.provenance`, `lego_rl.bridge`, or `lego_rl.adapters`.
+   - `lego_rl.sandbox` MUST NOT import `verl`, `torch`, `ray`, `vllm`, `sglang`, `lego_rl.provenance`, `lego_rl.bridge`, or `lego_rl.adapters`.
+   - `lego_rl.provenance` MUST NOT import `verl`, `torch`, `ray`, `vllm`, `sglang`, `lego_rl.bridge`, or `lego_rl.adapters`.
+   - `lego_rl.bridge` MUST NOT import `verl`, `torch`, `ray`, `vllm`, `sglang`, or `lego_rl.adapters`; interact only via abstract protocols.
+   - `lego_rl.adapters.verl` is the **only** package allowed to depend directly on `verl`, `torch`, or `ray` (via lazy/optional imports so pure-CPU tests run without GPU packages).
 2. **Environment Zero-Awareness of Sampling & Algorithms**:
    - Never pass `token_ids`, `rollout_logprobs`, `sampling_logprobs`, `routed_experts`, or `policy_version` into `Environment` or `SandboxProvider`.
    - LLM sampling control MUST stay on the training/bridge side (TITO via `verl`'s `LLMServerClient`), never inverted behind an environment HTTP proxy.
@@ -70,7 +71,7 @@ Every PR and implementation MUST uphold the following invariants:
 
 ---
 
-## 4. Repository Structure (Target Layout)
+## 4. Repository Structure
 
 ```text
 lego_rl/
@@ -79,13 +80,15 @@ lego_rl/
 ├── README_CN.md               # Chinese overview
 ├── pyproject.toml             # uv / Python >=3.12 project configuration
 ├── docs/                      # User guides (guides/) & architecture specs (architecture/)
-├── examples/                  # Self-contained environments (environments/) & recipes (recipes/)
+├── examples/                  # Self-contained environments (environments/), verifiers (verifiers/), & recipes (recipes/)
+├── tests/                     # Pure-CPU unit/contract tests + opt-in real-GPU smoke suite
 └── src/
     └── lego_rl/
-        ├── env/               # Pure Environment, EnvGroupBuilder, Verifier, LLMJudge, RemoteEnvServer
-        ├── sandbox/           # SandboxProvider SPI, shell helpers, Harbor, CleanRoom, CodePool, WarmPool, K8s
+        ├── cli.py             # `uv run lego-rl check-data` pre-training dataset & config validator
+        ├── env/               # Pure Environment, ToolEnvironment (@tool), EnvGroupBuilder, minimal Verifier, RemoteEnvServer
+        ├── sandbox/           # SandboxProvider SPI, SandboxEnvironment, CleanRoomVerifier, Harbor, CodePool, WarmPool, K8s
         ├── provenance/        # TurnSamplingRecord, PluginTensorRegistry, optional ProvenanceStore
-        ├── bridge/            # EpisodeRunner, GroupRolloutCoordinator, TokenBuilder, Packer, EvalRunner, OpenAIClient, HarnessProxy/Runner
+        ├── bridge/            # EpisodeRunner, GroupRolloutCoordinator, RolloutJsonlLogger, token_builder, packer, eval_runner, openai_client, harness_proxy, harness_runner
         └── adapters/
             └── verl/          # Thin, zero-fork verl V1 data-plane adapter (manager, tq_backend, llm_client, converter, factory)
 ```
@@ -103,13 +106,20 @@ lego_rl/
   - **Default (Level 0)**: Consume upstream `verl` as an optional dependency declared in `pyproject.toml` and locked by `uv.lock`.
   - **Local Patching (Level 1)**: Keep a sibling clone at `../verl` (backed by a private mirror repo or public fork with `upstream` pointing to `verl-project/verl`). For local co-development, temporarily point `[tool.uv.sources]` at `../verl` (`editable = true`) or `uv add --editable ../verl`, and lock published patches by commit `rev` in `pyproject.toml`. Keep any `verl` patches minimal and periodically rebase onto `upstream/main`.
 - **Language Stack Boundary**:
-  - Keep all `lego_rl` orchestration, scheduling, provenance, and adapter layers in pure Python (`asyncio` + `uvloop` + `orjson`/`msgspec` + Ray horizontal scaling). Do not introduce Rust/PyO3 bindings into the core scheduling loop.
+  - Keep all `lego_rl` orchestration, scheduling, provenance, and adapter layers in pure Python (`asyncio` + FastAPI/httpx/Pydantic/NumPy + Ray horizontal scaling; optional event-loop/JSON accelerators like `uvloop` or `orjson`/`msgspec` may be used by host runtimes without hard-requiring C/Rust extensions). Do not introduce Rust/PyO3 bindings into the core scheduling loop.
   - Only the standalone Phase 3 Sandbox WarmPool Broker / K8s controller (outside the `SandboxProvider` RPC boundary) is a candidate for Go or Rust.
 - **Git Branching**:
   - Never develop or commit directly on `main`.
   - Create topic branches using prefixes `feat/`, `fix/`, `refactor/`, `docs/`, `chore/`.
-- **Testing Expectations (Once Implementation Begins)**:
-  - `lego_rl.env`, `lego_rl.provenance`, and `lego_rl.bridge` MUST remain 100% unit-testable on pure CPU without `verl`, `torch`, or GPUs installed (run via `uv run pytest`).
-  - Add contract tests verifying: (a) import boundary isolation, (b) TITO prefix continuity & truncation slicing, (c) `infra_error` exclusion from training batches, and (d) `ProvenanceStore` TTL cleanup.
+- **Testing & Verification**:
+  - **Pure-CPU Contract & Unit Suite**: `lego_rl.env`, `lego_rl.sandbox`, `lego_rl.provenance`, `lego_rl.bridge`, and `lego_rl.adapters.verl` (via lazy third-party imports) MUST remain 100% unit-testable on pure CPU without `verl`, `torch`, or GPUs installed (`uv run pytest`).
+  - Maintain contract tests verifying: (a) AST import boundary isolation (`tests/test_import_boundaries.py`), (b) TITO prefix continuity & truncation slicing, (c) `infra_error` exclusion from training batches, and (d) `ProvenanceStore` TTL cleanup.
+  - **Real-GPU Smoke Suite** (`tests/test_gpu_verl_e2e.py`, skipped by default): Run on a GPU host with `verl` and SGLang/vLLM installed via:
+    ```bash
+    LEGO_RL_RUN_GPU_TESTS=1 \
+    LEGO_RL_GPU_MODEL_PATH=/path/to/model \
+    uv run pytest tests/test_gpu_verl_e2e.py -v -s
+    ```
+    Optional knobs: `LEGO_RL_GPU_N_GPUS`, `LEGO_RL_GPU_TRAINER_MODE` (`sync` | `separate_async`), `LEGO_RL_GPU_ACTOR_GPUS`, `LEGO_RL_GPU_ROLLOUT_GPUS`, `LEGO_RL_GPU_TRAIN_BATCH_SIZE`, `LEGO_RL_GPU_ROLLOUT_NAME`, `LEGO_RL_GPU_TOOL_PARSER`, `LEGO_RL_GPU_TIMEOUT_S`.
 - **Documentation Sync**:
   - Any change to core protocols (`Environment`, `SandboxProvider`, `TurnSamplingRecord`, `ProvenanceRef`, or `verl` adapter contracts) MUST update the corresponding specification in `docs/` in the same branch/PR.

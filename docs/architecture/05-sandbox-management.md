@@ -13,11 +13,11 @@
 1. **核心抽象：绝不把 `lego-rl` 锁死在任何单一沙箱工具（包括 Harbor）上。**
    - 在 `lego_rl.sandbox` 定义极简的 5 原语异步接口 **`SandboxProvider` SPI**，所有环境只依赖该 SPI。
 2. **阶段一（0 ~ 200 并发，研发启动 & Benchmark 接入）：默认采用 `Harbor`！**
-   - 通过 `HarborSandboxProvider` + `HarborTaskAdapter` 直接承接 Terminal-Bench 2.0/3.0 等现成任务生态与 Docker / Modal / Daytona 后端，**1 天内跑通端到端多轮 Agent RL**。
+   - 通过核心 `HarborSandboxProvider` 搭配示例侧 [`examples/environments/terminal_bench/env.py`](../../examples/environments/terminal_bench/env.py)（`HarborTaskAdapter` + `SandboxEnvironment`）直接承接 Terminal-Bench 2.0/3.0 等现成任务生态与 Docker / Modal / Daytona 后端，**1 天内跑通端到端多轮 Agent RL**。
 3. **阶段二（200 ~ 2,000 并发，持续训练）：按工作负载分层 + 引入独立 Sandbox WarmPool Broker。**
    - 无状态代码单测不再起完整 OS 容器，改走轻量代码执行池（如 SandboxFusion / 微容器池）；
    - 有状态 OS/Repo 沙箱通过独立 **Sandbox Broker（预热温池 + 限流 + Lease 回收）** 统一调度云沙箱或自建集群。
-4. **阶段三（2,000 ~ 20,000+ 并发，超大规模自建 GPU 集群）：物理隔离 CPU 沙箱集群 + `K8sWarmPoolProvider`（Kubernetes Agent Sandbox + gVisor / Kata / Firecracker）。**
+4. **阶段三（2,000 ~ 20,000+ 并发，超大规模自建 GPU 集群）：物理隔离 CPU 沙箱集群 + `WarmPoolBroker` + `K8sSandboxProvider`（Kubernetes Pod + gVisor / Kata / Firecracker）。**
    - 彻底消除第三方云沙箱的跨网延迟、数据合规隐患与按秒计费成本爆炸；
    - GPU 训练集群与 CPU 沙箱集群物理隔离，业务环境代码**一行不改**。
 
@@ -51,23 +51,24 @@
 
 ### 3.3 `lego-rl` 接入 Harbor 的正确姿势（薄适配）
 我们把 Harbor 拆为两个独立适配器，**不让任何 Harbor 类泄漏到 `lego_rl.bridge` 或 `lego_rl.adapters.verl`**：
-1. **`HarborSandboxProvider(SandboxProvider)`**：仅复用 Harbor 的环境/容器后端（Docker / Modal / Daytona）实现 `acquire / exec / upload / download / release`。
-2. **`HarborTaskAdapter`**：把 Harbor 格式的任务目录（`task.toml` / `instruction.md` / `Dockerfile` / `tests/`）自动转换为标准的 `lego_rl.env.TaskSpec` + `Environment` + `Verifier`。
+1. **核心机制积木 `HarborSandboxProvider(SandboxProvider)`（`lego_rl.sandbox.harbor`）**：仅复用 Harbor 的环境/容器后端（Docker / Modal / Daytona）实现纯粹的 5 原语 `acquire / exec / upload_bytes / download_bytes / release` SPI，不包含任何特定数据集目录约定或打分规则。
+2. **任务侧领域适配 `HarborTaskAdapter` + `HarborTaskEnvironment`（[`examples/environments/terminal_bench/env.py`](../../examples/environments/terminal_bench/env.py)）**：在 `examples/` 中组合 `SandboxEnvironment` 实现，将 Harbor 格式任务目录（`task.toml` / `instruction.md` / `tests/`）转换为标准 `TaskSpec`，并在 `verify()` 阶段执行 Post-Rollout Test Injection 防作弊验证。
 
 ---
 
 ## 4. `SandboxProvider` SPI 设计
 
-无论底层是 Harbor、SandboxFusion 还是自建 K8s WarmPool，都实现以下极简异步契约（零 `verl` / `torch` 依赖）：
+无论底层是 Harbor、SandboxFusion 还是自建 K8s WarmPool，都实现以下极简异步契约（对应 [`src/lego_rl/sandbox/spi.py`](../../src/lego_rl/sandbox/spi.py)，零 `verl` / `torch` 依赖）：
 
 ```python
 class SandboxSpec(BaseModel):
-    image: str                          # 镜像名或环境模板 ID
+    image: str = "local"                # 镜像名或环境模板 ID
     cpu_cores: float = 1.0
     memory_mb: int = 2048
     disk_mb: int = 4096
     network_mode: Literal["none", "egress_proxy"] = "none"  # 默认断网！
-    lease_ttl_s: int = 600              # 强制租约时长，到期自动回收
+    lease_ttl_s: float = 600.0          # 强制租约时长（秒），到期自动回收
+    max_output_bytes: int = 65536       # 单次 exec stdout/stderr 字节截断上限（防刷屏 OOM）
     env_vars: dict[str, str] = {}
     labels: dict[str, str] = {}         # task_id, run_id, group_id（用于审计与排障）
 
@@ -76,6 +77,7 @@ class SandboxHandle(BaseModel):
     provider: str
     endpoint: str | None = None
     lease_expires_at: float
+    workdir: str | None = None
 
 class SandboxProvider(ABC):
     @abstractmethod
@@ -87,11 +89,12 @@ class SandboxProvider(ABC):
         self,
         handle: SandboxHandle,
         command: str,
+        *,
         timeout_s: float = 30.0,
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
-        """在沙箱内执行命令，返回 stdout / stderr（带字节上限截断）、exit_code、timed_out。"""
+        """在沙箱内执行命令（注意 timeout_s/cwd/env 为 keyword-only 参数），返回有界 ExecResult。"""
 
     @abstractmethod
     async def upload_bytes(self, handle: SandboxHandle, remote_path: str, data: bytes) -> None: ...
@@ -100,8 +103,8 @@ class SandboxProvider(ABC):
     async def download_bytes(self, handle: SandboxHandle, remote_path: str) -> bytes: ...
 
     @abstractmethod
-    async def release(self, handle: SandboxHandle, dirty: bool = True) -> None:
-        """幂等释放沙箱。若 dirty=False 且底层支持重置，可归还温池；否则销毁。"""
+    async def release(self, handle: SandboxHandle, *, dirty: bool = True) -> None:
+        """幂等释放沙箱（dirty 为 keyword-only 参数）。若 dirty=False 且底层支持重置，可归还温池；否则销毁。"""
 
     async def snapshot(self, handle: SandboxHandle) -> str:
         """可选能力：保存当前沙箱文件系统状态，返回 snapshot_id（供树搜索/分支采样使用）。"""
@@ -133,7 +136,7 @@ flowchart TB
         NP["Default-Deny Egress Policy\n(仅允许受控白名单代理)"]
     end
 
-    W1 <-->|"gRPC / HTTP2"| API
+    W1 <-->|"HTTP REST (or future gRPC)"| API
     API --> Limiter
     Limiter --> PoolMgr
     PoolMgr --> K1
@@ -146,18 +149,18 @@ flowchart TB
 1. **CPU 沙箱集群与 GPU 训练集群物理隔离**：
    - 绝对不要把不受信任的 agent 代码容器直接跑在 H100/B200 训练宿主机上！失控的编译任务、fork bomb 或磁盘写满会直接导致 NCCL 超时、整场千卡训练崩溃。
 2. **强制 Lease TTL + 孤儿回收器（Lease Reaper）**：
-   - 训练任务被 `Ctrl+C`、抢占或 OOM Kill 是常态。每个沙箱创建时必须携带 `lease_ttl_s`，Broker 后台每秒扫描过期租约并强杀回收，绝不积累僵尸容器。
+   - 训练任务被 `Ctrl+C`、抢占或 OOM Kill 是常态。每个沙箱创建时必须携带 `lease_ttl_s`，`WarmPoolBroker` 后台周期性（默认 `reaper_interval_s=5.0`s）扫描过期租约与过期热备容器并回收（K8s Pod 同时带有 `activeDeadlineSeconds` 集群级兜底），绝不积累僵尸容器。
 3. **镜像预热与按镜像分池（Warm Pool + Image Caching）**：
    - 对高频镜像（如基础 Python / 常用 Linux / 热点 SWE 镜像）在 CPU 节点提前缓存层并维持热 Pod 池，把冷启动从 15~60 秒压低到 `< 300ms`。
    - 对长尾低频镜像（如 SWE-bench 几百个不同 repo 镜像），采用按 Batch 预取提示（`prefetch_images(next_batch_images)`）提前在后台拉取镜像，隐藏拉取延迟。
 4. **严格安全加固（Untrusted Code Defense）**：
    - 运行时必须使用 **gVisor (`runsc`) / Kata Containers / Firecracker MicroVM**，而非裸 runc Docker；
    - 默认 `network_mode="none"`（彻底阻断模型在 RL 中作弊搜答案、攻击内网元数据服务 `169.254.169.254` 或挖矿）；
-   - cgroup 硬限制 CPU、内存、PID 数（防 fork bomb）与磁盘写入配额，且 `exec()` 输出必须强制截断（如 stdout/stderr 上限 64KB），防输出炸弹打爆通信链路。
+   - cgroup 硬限制 CPU、内存、PID 数（防 fork bomb）与磁盘写入配额，且 `exec()` 输出必须强制有界流式截断（默认 stdout/stderr 上限 64KB），防输出炸弹打爆通信链路或宿主机内存。
 5. **背压控制（Backpressure）与快速失败**：
-   - 当沙箱池水位达到 90% 时，Broker 返回可重试的限流信号或短暂排队；超过 `acquire_timeout_s` 快速返回 `INFRA_ERROR` 供上层调度器处理，绝不无限堆积协程导致 OOM。
-6. **核心可观测性指标（Prometheus / OpenTelemetry）**：
-   - 必须监控：`sandbox_acquire_latency_p50/p95/p99`、`warm_pool_hit_rate`、`active_sandboxes`、`sandbox_infra_error_rate`、`reaper_killed_orphan_total`、`exec_timeout_rate`。
+   - 当活跃 + 创建中沙箱数达到 `max_active_sandboxes` 上限时，`WarmPoolBroker` 立即返回 `HTTP 503` 背压信号（供上层 `EpisodeRunner` 映射为 `INFRA_ERROR` 指数退避重试，绝不无限堆积协程导致 OOM；超大规模 Go/Rust Broker 可进一步扩展 90% 水位排队）。
+6. **核心可观测性指标（Prometheus `/metrics`）**：
+   - 内置 `WarmPoolBroker` 原生暴露：`lego_sandbox_active`、`lego_sandbox_warm_standby`、`lego_sandbox_acquire_total`、`lego_sandbox_warm_pool_hit_rate`、`lego_sandbox_acquire_latency_avg_ms`、`lego_sandbox_infra_errors_total`、`lego_sandbox_reaper_killed_orphans_total`、`lego_sandbox_exec_total`、`lego_sandbox_exec_timeouts_total`（生产环境接 OpenTelemetry / Prometheus 时可进一步叠加延迟分位数直方图 p50/p95/p99）。
 
 ---
 
@@ -205,4 +208,23 @@ if __name__ == "__main__":
     uvicorn.run(broker.app, host="0.0.0.0", port=8090)
 ```
 
-训练侧只需配置 `lego_rl.sandbox.provider=warm_pool` + `lego_rl.sandbox.endpoint=http://warm-pool-broker:8090`；`WarmPoolBroker` 内部会自动校验 `image`/`cpu_cores`/`memory_mb`/`network_mode`/`env_vars` 兼容性，不会把不匹配的预热容器误发给请求方。
+训练侧只需配置 `lego_rl.sandbox.provider=warm_pool` + `lego_rl.sandbox.endpoint=http://warm-pool-broker:8090`；`WarmPoolBroker` 内部会自动校验 `image`/`cpu_cores`/`memory_mb`/`disk_mb`/`max_output_bytes`/`network_mode`/`env_vars` 兼容性，不会把不匹配的预热容器误发给请求方。
+
+**K8s 集群前置要求（Node Label 与 Default-Deny `NetworkPolicy`）**：
+1. `K8sSandboxProvider` 默认设置 `nodeSelector: {"lego-rl.io/pool": "cpu-sandbox"}` 以强制将沙箱调度到独立 CPU 节点池（请为沙箱节点打标签 `kubectl label nodes <node> lego-rl.io/pool=cpu-sandbox`，或在单池开发集群传 `node_selector={}`）。
+2. `build_hardened_pod_manifest()` 会给 `network_mode="none"` 的 Pod 打上标签 `lego-rl.io/network-mode: none`；请在沙箱命名空间部署如下 Kubernetes `NetworkPolicy` 以在网络层强制阻断出向流量：
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: lego-rl-default-deny-egress
+  namespace: lego-rl-sandboxes
+spec:
+  podSelector:
+    matchLabels:
+      lego-rl.io/network-mode: "none"
+  policyTypes:
+    - Egress
+  egress: []
+```

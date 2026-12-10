@@ -27,10 +27,18 @@ class TurnTokenUpdate:
 
     obs_token_ids: list[int]
     next_prompt_ids: list[int]
+    trimmed_gen_tokens: int = 0
 
     def is_prefix_continuous(self, prev_prompt_ids: list[int], gen_token_ids: list[int]) -> bool:
-        """True iff ``next_prompt_ids`` strictly extends ``prev_prompt_ids + gen_token_ids``."""
-        return self.next_prompt_ids == prev_prompt_ids + gen_token_ids + self.obs_token_ids
+        """True iff ``next_prompt_ids`` strictly extends ``prev_prompt_ids + gen_token_ids`` (after boundary trim)."""
+        if self.trimmed_gen_tokens < 0 or self.trimmed_gen_tokens > len(gen_token_ids):
+            return False
+        effective_gen = (
+            gen_token_ids[: len(gen_token_ids) - self.trimmed_gen_tokens]
+            if self.trimmed_gen_tokens > 0
+            else gen_token_ids
+        )
+        return self.next_prompt_ids == prev_prompt_ids + effective_gen + self.obs_token_ids
 
 
 @runtime_checkable
@@ -176,6 +184,23 @@ class SimpleUTF8TokenBuilder:
 
     def decode(self, token_ids: list[int]) -> str:
         return bytes(tok % 256 for tok in token_ids).decode("utf-8", errors="replace")
+
+
+def truncate_prompt_tokens(
+    prompt_ids: list[int],
+    max_prompt_tokens: int | None,
+    mode: str = "left",
+) -> list[int]:
+    """Truncate initial ``prompt_ids`` to ``max_prompt_tokens`` (raising ``ValueError`` when ``mode='error'``)."""
+    if max_prompt_tokens is None or len(prompt_ids) <= max_prompt_tokens:
+        return prompt_ids
+    if mode == "right":
+        return prompt_ids[:max_prompt_tokens]
+    if mode == "error":
+        raise ValueError(
+            f"Encoded prompt length ({len(prompt_ids)}) exceeds max_prompt_tokens ({max_prompt_tokens})."
+        )
+    return prompt_ids[-max_prompt_tokens:]
 
 
 # Backward-compatible alias

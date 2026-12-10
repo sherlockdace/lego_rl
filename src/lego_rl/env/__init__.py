@@ -1,7 +1,5 @@
-"""Pure, framework-agnostic RL environment, verifier, and remote server package."""
+"""Pure, framework-agnostic RL environment, tool-resource, verifier, and remote server package."""
 
-from lego_rl.env.examples import CalculatorMathEnv
-from lego_rl.env.judge import JudgePromptBuilder, LLMJudgeVerifier
 from lego_rl.env.protocol import (
     Action,
     DefaultEnvGroupBuilder,
@@ -21,26 +19,32 @@ from lego_rl.env.protocol import (
 )
 from lego_rl.env.registry import EnvRegistry, default_env_registry
 from lego_rl.env.server import RemoteEnvClient, RemoteEnvGroupBuilder, RemoteEnvServer
+from lego_rl.env.tools import (
+    ToolContext,
+    ToolDefinition,
+    ToolEnvironment,
+    ToolError,
+    ToolInfraError,
+    build_tool_definition,
+    tool,
+)
 from lego_rl.env.verifier import (
     CallableVerifier,
-    CompositeVerifier,
     Verifier,
-    VerifierComponent,
+    VerifierLike,
+    VerifyContext,
     aggregate_metrics,
     aggregate_metrics_by_domain,
+    ensure_verifier,
 )
 
 __all__ = [
     "Action",
-    "CalculatorMathEnv",
     "CallableVerifier",
-    "CompositeVerifier",
     "DefaultEnvGroupBuilder",
     "EnvGroupBuilder",
     "EnvRegistry",
     "Environment",
-    "JudgePromptBuilder",
-    "LLMJudgeVerifier",
     "Observation",
     "RemoteEnvClient",
     "RemoteEnvGroupBuilder",
@@ -50,14 +54,23 @@ __all__ = [
     "StepStatus",
     "TaskSpec",
     "ToolCall",
+    "ToolContext",
+    "ToolDefinition",
+    "ToolEnvironment",
+    "ToolError",
+    "ToolInfraError",
     "ToolSchema",
     "TrajectorySummary",
     "Verifier",
-    "VerifierComponent",
+    "VerifierLike",
+    "VerifyContext",
     "VerifyStatus",
     "aggregate_metrics",
     "aggregate_metrics_by_domain",
+    "build_tool_definition",
     "default_env_registry",
+    "ensure_verifier",
     "parse_tool_arguments",
+    "tool",
     "tools_to_openai",
 ]

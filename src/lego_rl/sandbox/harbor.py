@@ -1,37 +1,22 @@
-"""Thin Harbor sandbox adapter and anti-hacking Harbor task environment.
+"""Thin Harbor ``SandboxProvider`` SPI adapter.
 
-Isolates all Harbor-specific conventions behind ``SandboxProvider`` SPI and
-``lego_rl.env.Environment`` so switching from Harbor (Stage 1) to a K8s
-WarmPool Broker (Stage 3) requires zero changes to task or rollout logic.
+Isolates Harbor container backends (Docker / Modal / Daytona / E2B) behind
+``SandboxProvider`` so switching from Harbor (Stage 1) to a WarmPool Broker or
+K8s pod backend (Stage 3) requires zero changes to environment or verifier code.
 """
 
 from __future__ import annotations
 
 import asyncio
-import base64
-import time
-import tomllib
-import uuid
 from collections.abc import Awaitable, Callable
+import inspect
+import math
 from pathlib import Path
+import tempfile
+import time
 from typing import Any, Protocol
+import uuid
 
-from lego_rl.env.protocol import (
-    Action,
-    Environment,
-    Observation,
-    RewardResult,
-    StepResult,
-    TaskSpec,
-    ToolSchema,
-    TrajectorySummary,
-    VerifyStatus,
-)
-from lego_rl.sandbox.shell import (
-    BASH_TOOL_SCHEMA,
-    execute_bash_tool_calls,
-    upload_hidden_tests,
-)
 from lego_rl.sandbox.spi import (
     ExecResult,
     SandboxHandle,
@@ -84,10 +69,16 @@ class HarborSandboxProvider(SandboxProvider):
     def active_count(self) -> int:
         return len(self._instances)
 
+    def _get_instance(self, handle: SandboxHandle) -> tuple[HarborEnvironmentBackend, SandboxSpec]:
+        item = self._instances.get(handle.sandbox_id)
+        if item is None:
+            raise KeyError(f"Harbor sandbox '{handle.sandbox_id}' is not active.")
+        return item
+
     async def _create_backend(self, spec: SandboxSpec) -> HarborEnvironmentBackend:
         if self._backend_factory is not None:
             created = self._backend_factory(spec)
-            if isinstance(created, Awaitable):
+            if inspect.isawaitable(created):
                 return await created
             return created
 
@@ -110,9 +101,11 @@ class HarborSandboxProvider(SandboxProvider):
     async def acquire(self, spec: SandboxSpec, timeout_s: float = 60.0) -> SandboxHandle:
         if timeout_s <= 0:
             raise ValueError(f"timeout_s must be positive, got {timeout_s}")
+        deadline = time.monotonic() + timeout_s
         backend = await asyncio.wait_for(self._create_backend(spec), timeout=timeout_s)
         try:
-            await asyncio.wait_for(backend.start(force_build=False), timeout=timeout_s)
+            remaining = max(0.001, deadline - time.monotonic())
+            await asyncio.wait_for(backend.start(force_build=False), timeout=remaining)
         except BaseException:
             try:
                 await backend.stop(delete=True)
@@ -136,14 +129,25 @@ class HarborSandboxProvider(SandboxProvider):
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
-        backend, spec = self._instances[handle.sandbox_id]
+        backend, spec = self._get_instance(handle)
+        merged_env: dict[str, str] | None = None
+        if spec.env_vars or env:
+            merged_env = {**spec.env_vars, **(env or {})}
+        timeout_sec = max(1, math.ceil(timeout_s))
         start = time.monotonic()
-        raw = await backend.exec(
-            command,
-            cwd=cwd,
-            env=env,
-            timeout_sec=max(1, int(timeout_s)),
-        )
+        try:
+            raw = await asyncio.wait_for(
+                backend.exec(
+                    command,
+                    cwd=cwd,
+                    env=merged_env,
+                    timeout_sec=timeout_sec,
+                ),
+                timeout=timeout_s + 5.0,
+            )
+        except TimeoutError:
+            duration_ms = (time.monotonic() - start) * 1000.0
+            return ExecResult(exit_code=-1, timed_out=True, duration_ms=duration_ms)
         duration_ms = (time.monotonic() - start) * 1000.0
 
         stdout_bytes = (getattr(raw, "stdout", "") or "").encode("utf-8", errors="replace")
@@ -162,9 +166,7 @@ class HarborSandboxProvider(SandboxProvider):
         )
 
     async def upload_bytes(self, handle: SandboxHandle, remote_path: str, data: bytes) -> None:
-        import tempfile
-
-        backend, _ = self._instances[handle.sandbox_id]
+        backend, _ = self._get_instance(handle)
         with tempfile.NamedTemporaryFile(delete=False) as tmp:
             tmp.write(data)
             tmp_path = Path(tmp.name)
@@ -174,9 +176,7 @@ class HarborSandboxProvider(SandboxProvider):
             tmp_path.unlink(missing_ok=True)
 
     async def download_bytes(self, handle: SandboxHandle, remote_path: str) -> bytes:
-        import tempfile
-
-        backend, _ = self._instances[handle.sandbox_id]
+        backend, _ = self._get_instance(handle)
         with tempfile.NamedTemporaryFile(delete=False) as tmp:
             tmp_path = Path(tmp.name)
         try:
@@ -191,178 +191,11 @@ class HarborSandboxProvider(SandboxProvider):
             backend, _ = item
             await backend.stop(delete=dirty)
 
-
-class HarborTaskAdapter:
-    """Loads Harbor / Terminal-Bench task directories into standard ``TaskSpec`` items.
-
-    Hidden test files under ``tests/`` are stored strictly in ``ground_truth``
-    and NEVER exposed in ``prompt`` or uploaded during rollout ``reset()/step()``.
-    """
-
-    @staticmethod
-    def load_task_dir(
-        task_dir: str | Path,
-        *,
-        domain: str = "terminal_bench",
-        test_command: str = "bash tests/test.sh",
-    ) -> TaskSpec:
-        root = Path(task_dir)
-        instruction_path = root / "instruction.md"
-        if not instruction_path.exists():
-            raise FileNotFoundError(f"Harbor task missing instruction.md: {instruction_path}")
-        instruction = instruction_path.read_text(encoding="utf-8").strip()
-
-        task_meta: dict[str, Any] = {}
-        toml_path = root / "task.toml"
-        if toml_path.exists():
-            task_meta = tomllib.loads(toml_path.read_text(encoding="utf-8"))
-
-        task_id = str(task_meta.get("task_id") or root.name)
-        env_cfg = task_meta.get("environment", {}) if isinstance(task_meta.get("environment"), dict) else {}
-        sandbox_spec = SandboxSpec(
-            image=str(env_cfg.get("docker_image") or f"harbor/{task_id}:latest"),
-            cpu_cores=float(env_cfg.get("cpus", 1.0)),
-            memory_mb=int(env_cfg.get("memory_mb", 2048)),
-            network_mode="none",
-        )
-
-        # Read hidden tests into base64 payload for Post-Rollout Test Injection.
-        hidden_tests: dict[str, str] = {}
-        tests_dir = root / "tests"
-        if tests_dir.is_dir():
-            for file_path in sorted(tests_dir.rglob("*")):
-                if file_path.is_file():
-                    rel = file_path.relative_to(root).as_posix()
-                    hidden_tests[rel] = base64.b64encode(file_path.read_bytes()).decode("ascii")
-
-        verifier_cfg = task_meta.get("verifier", {}) if isinstance(task_meta.get("verifier"), dict) else {}
-        effective_test_cmd = str(verifier_cfg.get("test_command") or test_command)
-
-        return TaskSpec(
-            task_id=task_id,
-            domain=domain,
-            prompt=[{"role": "user", "content": instruction}],
-            ground_truth={
-                "hidden_tests": hidden_tests,
-                "test_command": effective_test_cmd,
-            },
-            sandbox_spec=sandbox_spec.model_dump(),
-            metadata={"source": "harbor", "task_dir": str(root)},
-        )
-
-
-class HarborTaskEnvironment(Environment):
-    """Sandbox-backed terminal environment enforcing Post-Rollout Test Injection.
-
-    - ``reset()``: acquires a clean sandbox with NO hidden tests present.
-    - ``step()``: runs model ``bash`` tool commands inside the sandbox.
-    - ``verify()``: injects hidden tests ONLY after rollout ends and executes them.
-    - ``close()``: idempotently releases the sandbox.
-    """
-
-    def __init__(
-        self,
-        sandbox_provider: SandboxProvider,
-        *,
-        exec_timeout_s: float = 30.0,
-        verify_timeout_s: float = 120.0,
-    ) -> None:
-        self._provider = sandbox_provider
-        self._exec_timeout_s = exec_timeout_s
-        self._verify_timeout_s = verify_timeout_s
-        self._task: TaskSpec | None = None
-        self._handle: SandboxHandle | None = None
-
-    @property
-    def sandbox_handle(self) -> SandboxHandle | None:
-        return self._handle
-
-    async def reset(
-        self,
-        task: TaskSpec,
-        seed: int | None = None,
-    ) -> tuple[Observation, list[ToolSchema]]:
-        if self._handle is not None:
-            await self.close()
-
-        self._task = task
-        spec = SandboxSpec.model_validate(task.sandbox_spec) if task.sandbox_spec else SandboxSpec()
-        self._handle = await self._provider.acquire(spec)
-
-        obs = Observation(
-            messages=list(task.prompt),
-            info={"seed": seed, "sandbox_id": self._handle.sandbox_id},
-        )
-        return obs, [BASH_TOOL_SCHEMA]
-
-    async def step(self, action: Action) -> StepResult:
-        if self._handle is None:
-            raise RuntimeError("HarborTaskEnvironment.reset() must be called before step().")
-        return await execute_bash_tool_calls(
-            self._provider,
-            self._handle,
-            action,
-            exec_timeout_s=self._exec_timeout_s,
-        )
-
-    async def verify(self, trajectory_summary: TrajectorySummary) -> RewardResult:
-        del trajectory_summary
-        if self._handle is None or self._task is None:
-            return RewardResult(
-                reward=0.0,
-                status=VerifyStatus.INFRA_ERROR,
-                diagnostics={"error": "No active sandbox for verification."},
-            )
-
-        hidden_tests: dict[str, str] = self._task.ground_truth.get("hidden_tests", {})
-        test_command = str(self._task.ground_truth.get("test_command") or "bash tests/test.sh")
-
-        try:
-            # Post-Rollout Test Injection: upload hidden tests strictly AFTER step() finishes!
-            await upload_hidden_tests(self._provider, self._handle, hidden_tests)
-
-            exec_res = await self._provider.exec(
-                self._handle,
-                test_command,
-                timeout_s=self._verify_timeout_s,
-            )
-        except Exception as exc:
-            return RewardResult(
-                reward=0.0,
-                status=VerifyStatus.INFRA_ERROR,
-                diagnostics={"error": f"Verifier sandbox error: {exc}"},
-            )
-
-        if exec_res.timed_out:
-            # Slow/infinite-loop solution during hidden test execution is a 0.0 task failure,
-            # NOT an infrastructure error (preventing survivor bias in RL training batches).
-            return RewardResult(
-                reward=0.0,
-                success=False,
-                components={"tests": 0.0},
-                status=VerifyStatus.OK,
-                diagnostics={
-                    "timed_out": True,
-                    "stdout": exec_res.stdout,
-                    "stderr": exec_res.stderr,
-                },
-            )
-
-        passed = exec_res.exit_code == 0
-        return RewardResult(
-            reward=1.0 if passed else 0.0,
-            success=passed,
-            components={"tests": 1.0 if passed else 0.0},
-            status=VerifyStatus.OK,
-            diagnostics={
-                "exit_code": exec_res.exit_code,
-                "stdout": exec_res.stdout,
-                "stderr": exec_res.stderr,
-            },
-        )
-
-    async def close(self) -> None:
-        handle = self._handle
-        self._handle = None
-        if handle is not None:
-            await self._provider.release(handle, dirty=True)
+    async def aclose(self) -> None:
+        items = list(self._instances.values())
+        self._instances.clear()
+        for backend, _ in items:
+            try:
+                await backend.stop(delete=True)
+            except Exception:
+                pass

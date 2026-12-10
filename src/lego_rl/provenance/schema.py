@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel
+import numpy as np
+from pydantic import BaseModel, model_validator
 
 
 class FieldSpec(BaseModel):
@@ -15,6 +16,17 @@ class FieldSpec(BaseModel):
     dtype: str = "float32"
     pad_value: float | int = 0.0
     mask_zero_fill: float | int = 0.0
+
+    @model_validator(mode="after")
+    def _validate_spec(self) -> FieldSpec:
+        if not self.name or not self.name.strip():
+            raise ValueError("FieldSpec.name must be non-empty.")
+        if self.align != "non_tensor":
+            try:
+                np.dtype(self.dtype)
+            except TypeError as exc:
+                raise ValueError(f"Invalid numpy dtype {self.dtype!r} for FieldSpec '{self.name}'.") from exc
+        return self
 
 
 class PluginTensorRegistry:

@@ -47,24 +47,17 @@ def _normalize_openai_messages(messages: list[dict[str, Any]]) -> list[dict[str,
             if copy.get("tool_calls"):
                 wire_calls: list[dict[str, Any]] = []
                 for tc in copy["tool_calls"]:
-                    if isinstance(tc, dict) and "function" in tc:
+                    if isinstance(tc, ToolCall):
+                        wire_calls.append(tc.to_openai_dict())
+                    elif isinstance(tc, dict) and "function" in tc:
                         wire_calls.append(tc)
                     elif isinstance(tc, dict):
-                        raw_args = tc.get("arguments", {})
-                        args_str = (
-                            raw_args
-                            if isinstance(raw_args, str)
-                            else json.dumps(raw_args, ensure_ascii=False)
-                        )
                         wire_calls.append(
-                            {
-                                "id": str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"),
-                                "type": "function",
-                                "function": {
-                                    "name": str(tc.get("name", "")),
-                                    "arguments": args_str,
-                                },
-                            }
+                            ToolCall(
+                                id=str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"),
+                                name=str(tc.get("name", "")),
+                                arguments=parse_tool_arguments(tc.get("arguments", {})),
+                            ).to_openai_dict()
                         )
                 copy["tool_calls"] = wire_calls
         normalized.append(copy)

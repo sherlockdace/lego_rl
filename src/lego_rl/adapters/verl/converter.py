@@ -117,13 +117,12 @@ class VerlTrajectoryConverter:
 
         rm_scores = np.zeros(resp_len, dtype=np.float32)
         if self._place_step_rewards and sub.turn_spans:
-            distributed = 0.0
             for span in sub.turn_spans:
                 if span.end_idx > span.start_idx and span.step_reward != 0.0:
                     rm_scores[span.end_idx - 1] += np.float32(span.step_reward)
-                    distributed += span.step_reward
-            terminal_residual = float(sub.reward) - distributed
-            rm_scores[-1] += np.float32(terminal_residual)
+            if sub.is_final_sub_trajectory:
+                terminal_residual = float(sub.reward) - float(sub.total_episode_step_reward)
+                rm_scores[-1] += np.float32(terminal_residual)
         else:
             rm_scores[-1] = np.float32(sub.reward)
         return rm_scores
@@ -138,8 +137,11 @@ class VerlTrajectoryConverter:
         """Build ``(field_dict, tag_dict)`` matching ``AgentLoopWorkerTQ`` & ``tq_schema``."""
         prompts = np.asarray(sub.prompt_ids, dtype=np.int64)
         responses = np.asarray(sub.response_ids, dtype=np.int64)
-        response_mask = np.asarray(sub.response_mask, dtype=np.int64)
-        loss_mask = response_mask.copy() if sub.trainable else np.zeros_like(response_mask)
+        raw_response_mask = np.asarray(sub.response_mask, dtype=np.int64)
+        # Upstream verl V1 computes policy gradients from `response_mask`, so zero both
+        # `response_mask` and `loss_mask` whenever `sub.trainable` is False.
+        response_mask = raw_response_mask if sub.trainable else np.zeros_like(raw_response_mask)
+        loss_mask = response_mask.copy()
 
         input_ids = np.concatenate([prompts, responses], axis=0)
         position_ids = np.arange(len(input_ids), dtype=np.int64)

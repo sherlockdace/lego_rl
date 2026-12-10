@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from pydantic import BaseModel, Field
 
@@ -60,6 +60,7 @@ class EvalRunner:
         tasks: Sequence[TaskSpec],
         config: RolloutConfig,
         *,
+        domain_configs: Mapping[str, RolloutConfig] | None = None,
         max_concurrency: int = 16,
     ) -> EvalReport:
         """Execute all ``tasks`` concurrently and compute global + per-domain metrics."""
@@ -71,8 +72,9 @@ class EvalRunner:
 
         async def _run_one(task: TaskSpec) -> tuple[TaskSpec, GroupRolloutResult]:
             builder = self._resolve_builder(task)
+            task_cfg = domain_configs.get(task.domain, config) if domain_configs else config
             async with semaphore:
-                result = await self._coordinator.run_group(task, builder, config)
+                result = await self._coordinator.run_group(task, builder, task_cfg, partition="eval")
             return task, result
 
         pairs = await asyncio.gather(*[_run_one(task) for task in tasks])

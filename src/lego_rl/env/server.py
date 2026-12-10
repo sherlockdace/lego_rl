@@ -14,6 +14,8 @@ training workers never leak sandboxes or stateful environment sessions.
 from __future__ import annotations
 
 import asyncio
+import inspect
+import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -39,6 +41,7 @@ from lego_rl.env.protocol import (
     VerifyStatus,
 )
 
+logger = logging.getLogger(__name__)
 TaskLoader = Callable[[str], TaskSpec | Awaitable[TaskSpec]]
 
 
@@ -46,7 +49,7 @@ class CreateSessionRequest(BaseModel):
     task: TaskSpec | None = None
     task_id: str | None = None
     seed: int | None = None
-    lease_ttl_s: float = Field(default=600.0, gt=0)
+    lease_ttl_s: float | None = Field(default=None, gt=0)
 
 
 class CreateSessionResponse(BaseModel):
@@ -100,6 +103,12 @@ class RemoteEnvServer:
         max_step_cache_size: int = 2,
         clock: Callable[[], float] = time.time,
     ) -> None:
+        if max_sessions <= 0:
+            raise ValueError(f"max_sessions must be positive, got {max_sessions}")
+        if default_lease_ttl_s <= 0:
+            raise ValueError(f"default_lease_ttl_s must be positive, got {default_lease_ttl_s}")
+        if reaper_interval_s <= 0:
+            raise ValueError(f"reaper_interval_s must be positive, got {reaper_interval_s}")
         if max_step_cache_size < 0:
             raise ValueError(f"max_step_cache_size must be >= 0, got {max_step_cache_size}")
         self._env_factory = env_factory
@@ -112,6 +121,7 @@ class RemoteEnvServer:
         self._clock = clock
 
         self._sessions: dict[str, _SessionEntry] = {}
+        self._inflight_creates = 0
         self._reaped_count = 0
         self._total_steps = 0
         self._total_step_latency_ms = 0.0
@@ -132,22 +142,23 @@ class RemoteEnvServer:
                 return
             entry.closed = True
             entry.step_cache.clear()
-            await entry.env.close()
+            try:
+                await entry.env.close()
+            except Exception:
+                logger.exception("Error closing remote environment session '%s'", entry.session_id)
 
     async def reap_expired_sessions(self) -> int:
         """Close and evict every session whose lease TTL has elapsed."""
         now = self._clock()
-        expired_ids = [sid for sid, entry in self._sessions.items() if entry.expires_at <= now]
+        expired_ids = [sid for sid, entry in list(self._sessions.items()) if entry.expires_at <= now]
         reaped = 0
         for sid in expired_ids:
             entry = self._sessions.pop(sid, None)
             if entry is None:
                 continue
-            try:
-                await self._close_entry(entry)
-            finally:
-                reaped += 1
-                self._reaped_count += 1
+            await self._close_entry(entry)
+            reaped += 1
+            self._reaped_count += 1
         return reaped
 
     async def close_all_sessions(self) -> None:
@@ -159,16 +170,51 @@ class RemoteEnvServer:
 
     async def _resolve_task(self, req: CreateSessionRequest) -> TaskSpec:
         if req.task_id is not None and self._task_loader is not None:
-            loaded = self._task_loader(req.task_id)
-            if isinstance(loaded, TaskSpec):
+            try:
+                loaded = self._task_loader(req.task_id)
+                if inspect.isawaitable(loaded):
+                    loaded = await loaded
                 return loaded
-            return await loaded
+            except KeyError as exc:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Unknown task_id: {req.task_id!r}",
+                ) from exc
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Failed to load task_id {req.task_id!r}: {exc}",
+                ) from exc
         if req.task is not None:
             return req.task
         raise HTTPException(
             status_code=400,
             detail="Either 'task' or a server-resolvable 'task_id' must be provided.",
         )
+
+    @asynccontextmanager
+    async def _acquire_live_session(self, session_id: str):
+        """Acquire ``entry.lock``, reaping on TTL expiry and extending lease TTL when valid."""
+        entry = self._sessions.get(session_id)
+        if entry is None:
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found or expired.")
+        if entry.expires_at <= self._clock():
+            popped = self._sessions.pop(session_id, None)
+            if popped is not None:
+                await self._close_entry(popped)
+                self._reaped_count += 1
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found or expired.")
+
+        async with entry.lock:
+            if entry.closed or entry.expires_at <= self._clock():
+                if self._sessions.pop(session_id, None) is not None:
+                    self._reaped_count += 1
+                await self._close_entry(entry)
+                raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found or expired.")
+            entry.expires_at = self._clock() + entry.lease_ttl_s
+            yield entry
 
     def _build_app(self) -> FastAPI:
         @asynccontextmanager
@@ -180,44 +226,57 @@ class RemoteEnvServer:
                     try:
                         await asyncio.wait_for(stop_event.wait(), timeout=self._reaper_interval_s)
                     except TimeoutError:
-                        await self.reap_expired_sessions()
+                        try:
+                            await self.reap_expired_sessions()
+                        except Exception:
+                            logger.exception("Unhandled error during RemoteEnvServer session reap")
 
             reaper_task = asyncio.create_task(_reaper_loop())
             try:
                 yield
             finally:
                 stop_event.set()
-                await reaper_task
-                await self.close_all_sessions()
+                try:
+                    await reaper_task
+                finally:
+                    await self.close_all_sessions()
 
         app = FastAPI(title="lego-rl Remote Env Server", lifespan=lifespan)
 
         @app.post("/v1/sessions", response_model=CreateSessionResponse)
         async def create_session(req: CreateSessionRequest) -> CreateSessionResponse:
             await self.reap_expired_sessions()
-            if len(self._sessions) >= self._max_sessions:
+            if len(self._sessions) + self._inflight_creates >= self._max_sessions:
                 raise HTTPException(
                     status_code=503,
                     detail=f"RemoteEnvServer capacity exhausted ({self._max_sessions} active sessions).",
                 )
 
-            task = await self._resolve_task(req)
-            env = self._env_factory()
+            self._inflight_creates += 1
             try:
-                obs, tools = await env.reset(task, seed=req.seed)
-            except Exception as exc:
-                await env.close()
-                raise HTTPException(status_code=500, detail=f"Environment reset failed: {exc}") from exc
+                task = await self._resolve_task(req)
+                env = self._env_factory()
+                try:
+                    obs, tools = await env.reset(task, seed=req.seed)
+                except Exception as exc:
+                    try:
+                        await env.close()
+                    except Exception:
+                        logger.exception("Error closing failed reset environment")
+                    raise HTTPException(status_code=500, detail=f"Environment reset failed: {exc}") from exc
 
-            ttl = req.lease_ttl_s or self._default_lease_ttl_s
-            expires_at = self._clock() + ttl
-            session_id = uuid.uuid4().hex
-            self._sessions[session_id] = _SessionEntry(
-                session_id=session_id,
-                env=env,
-                lease_ttl_s=ttl,
-                expires_at=expires_at,
-            )
+                ttl = req.lease_ttl_s if req.lease_ttl_s is not None else self._default_lease_ttl_s
+                expires_at = self._clock() + ttl
+                session_id = uuid.uuid4().hex
+                self._sessions[session_id] = _SessionEntry(
+                    session_id=session_id,
+                    env=env,
+                    lease_ttl_s=ttl,
+                    expires_at=expires_at,
+                )
+            finally:
+                self._inflight_creates -= 1
+
             return CreateSessionResponse(
                 session_id=session_id,
                 observation=obs,
@@ -228,16 +287,7 @@ class RemoteEnvServer:
 
         @app.post("/v1/sessions/{session_id}/step", response_model=StepResult)
         async def step_session(session_id: str, req: StepSessionRequest) -> StepResult:
-            entry = self._sessions.get(session_id)
-            if entry is None:
-                raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found or expired.")
-
-            async with entry.lock:
-                if entry.closed:
-                    raise HTTPException(
-                        status_code=404, detail=f"Session '{session_id}' not found or expired."
-                    )
-                entry.expires_at = self._clock() + entry.lease_ttl_s
+            async with self._acquire_live_session(session_id) as entry:
                 if req.turn_index is not None and req.turn_index in entry.step_cache:
                     return entry.step_cache[req.turn_index]
 
@@ -260,16 +310,7 @@ class RemoteEnvServer:
 
         @app.post("/v1/sessions/{session_id}/verify", response_model=RewardResult)
         async def verify_session(session_id: str, req: VerifySessionRequest) -> RewardResult:
-            entry = self._sessions.get(session_id)
-            if entry is None:
-                raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found or expired.")
-
-            async with entry.lock:
-                if entry.closed:
-                    raise HTTPException(
-                        status_code=404, detail=f"Session '{session_id}' not found or expired."
-                    )
-                entry.expires_at = self._clock() + entry.lease_ttl_s
+            async with self._acquire_live_session(session_id) as entry:
                 try:
                     return await entry.env.verify(req.trajectory_summary)
                 except Exception as exc:
@@ -332,7 +373,11 @@ class RemoteEnvClient(Environment):
         seed: int | None = None,
     ) -> tuple[Observation, list[ToolSchema]]:
         if self._session_id is not None:
-            await self.close()
+            await self._close_remote_session()
+        if self._client.is_closed:
+            if self._external_client:
+                raise RuntimeError("External http_client passed to RemoteEnvClient is closed.")
+            self._client = httpx.AsyncClient(base_url=self._base_url, timeout=self._timeout_s)
 
         payload = CreateSessionRequest(
             task=None if self._use_task_id_only else task,
@@ -353,8 +398,10 @@ class RemoteEnvClient(Environment):
             raise RuntimeError("RemoteEnvClient.reset() must be called before step().")
 
         turn_index = self._turn_index
-        self._turn_index += 1
-        return await self.step_with_turn_index(action, turn_index=turn_index)
+        res = await self.step_with_turn_index(action, turn_index=turn_index)
+        if res.status != StepStatus.INFRA_ERROR:
+            self._turn_index += 1
+        return res
 
     async def step_with_turn_index(self, action: Action, *, turn_index: int) -> StepResult:
         """Execute a step with an explicit idempotency ``turn_index``."""
@@ -375,7 +422,7 @@ class RemoteEnvClient(Environment):
                 )
             resp.raise_for_status()
             return StepResult.model_validate(resp.json())
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, ValueError) as exc:
             return StepResult(
                 status=StepStatus.INFRA_ERROR,
                 done=True,
@@ -410,25 +457,37 @@ class RemoteEnvClient(Environment):
                 status=VerifyStatus.TIMEOUT,
                 diagnostics={"error": str(exc)},
             )
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, ValueError) as exc:
             return RewardResult(
                 reward=0.0,
                 status=VerifyStatus.INFRA_ERROR,
                 diagnostics={"error": str(exc)},
             )
 
-    async def close(self) -> None:
+    async def _close_remote_session(self) -> None:
         session_id = self._session_id
         session_base_url = self._session_base_url
         self._session_id = None
         self._session_base_url = self._base_url
-        if session_id is not None:
+        if session_id is not None and not self._client.is_closed:
             try:
                 await self._client.delete(f"{session_base_url}/v1/sessions/{session_id}")
             except httpx.HTTPError:
                 pass
-        if not self._external_client:
+
+    async def close(self) -> None:
+        await self._close_remote_session()
+        if not self._external_client and not self._client.is_closed:
             await self._client.aclose()
+
+    async def aclose(self) -> None:
+        await self.close()
+
+    async def __aenter__(self) -> RemoteEnvClient:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
 
 
 class RemoteEnvGroupBuilder(EnvGroupBuilder):

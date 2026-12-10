@@ -59,10 +59,38 @@ class ExecResult(BaseModel):
 
 def truncate_output(raw: bytes, max_bytes: int) -> tuple[str, bool]:
     """Decode ``raw`` bytes while enforcing an upper byte bound."""
+    if max_bytes < 0:
+        raise ValueError(f"max_bytes must be >= 0, got {max_bytes}")
     if len(raw) <= max_bytes:
         return raw.decode("utf-8", errors="replace"), False
     clipped = raw[:max_bytes].decode("utf-8", errors="replace")
     return f"{clipped}\n...[truncated to {max_bytes} bytes]", True
+
+
+async def read_stream_bounded(
+    stream: asyncio.StreamReader | None,
+    max_bytes: int,
+    *,
+    chunk_size: int = 65536,
+) -> bytes:
+    """Drain ``stream`` completely while retaining at most ``max_bytes + 1`` bytes in RAM.
+
+    Prevents unbounded memory OOM when a subprocess floods stdout/stderr (e.g. ``yes``).
+    Retaining ``max_bytes + 1`` bytes preserves exact ``len(raw) > max_bytes`` detection
+    for :func:`truncate_output`.
+    """
+    if stream is None:
+        return b""
+    cap = max(0, max_bytes) + 1
+    buf = bytearray()
+    while True:
+        chunk = await stream.read(chunk_size)
+        if not chunk:
+            break
+        remaining = cap - len(buf)
+        if remaining > 0:
+            buf.extend(chunk[:remaining])
+    return bytes(buf)
 
 
 class SandboxProvider(ABC):
@@ -202,23 +230,40 @@ class LocalSubprocessSandboxProvider(SandboxProvider):
             except ProcessLookupError:
                 pass
 
+        async def _communicate_bounded() -> tuple[bytes, bytes, int]:
+            out_b, err_b, _ = await asyncio.gather(
+                read_stream_bounded(proc.stdout, entry.spec.max_output_bytes),
+                read_stream_bounded(proc.stderr, entry.spec.max_output_bytes),
+                proc.wait(),
+            )
+            rc = proc.returncode if proc.returncode is not None else -1
+            return out_b, err_b, rc
+
         timed_out = False
         try:
-            stdout_raw, stderr_raw = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
-            exit_code = proc.returncode if proc.returncode is not None else -1
+            stdout_raw, stderr_raw, exit_code = await asyncio.wait_for(
+                _communicate_bounded(),
+                timeout=timeout_s,
+            )
         except TimeoutError:
             timed_out = True
             _kill_process_tree()
             try:
-                stdout_raw, stderr_raw = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+                stdout_raw, stderr_raw, _ = await asyncio.wait_for(
+                    _communicate_bounded(),
+                    timeout=5.0,
+                )
             except TimeoutError:
                 stdout_raw, stderr_raw = b"", b""
-                await proc.wait()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except TimeoutError:
+                    pass
             exit_code = -1
         except asyncio.CancelledError:
             _kill_process_tree()
             try:
-                await asyncio.wait_for(proc.wait(), timeout=5.0)
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
             except TimeoutError:
                 pass
             raise
@@ -250,7 +295,7 @@ class LocalSubprocessSandboxProvider(SandboxProvider):
         del dirty
         entry = self._entries.pop(handle.sandbox_id, None)
         if entry is not None:
-            shutil.rmtree(entry.root_dir, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, entry.root_dir, True)
 
     async def reap_expired(self) -> int:
         """Destroy any local sandboxes whose lease TTL has elapsed."""

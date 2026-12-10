@@ -68,6 +68,8 @@ class PackedSubTrajectory(BaseModel):
     group_id: str
     task_id: str
     sub_trajectory_index: int = 0
+    is_final_sub_trajectory: bool = True
+    total_episode_step_reward: float = 0.0
     role: TrajectoryRole = TrajectoryRole.PRIMARY
     parent_episode_id: str | None = None
     branch_turn_index: int | None = None
@@ -103,8 +105,20 @@ def _pack_routed_experts(
     prompt_len: int,
     response_len: int,
 ) -> np.ndarray | None:
-    """Align per-turn MoE ``routed_experts`` onto ``(prompt_len + response_len, *tail)``."""
-    present = [(turn, span) for turn, span in zip(segment, turn_spans, strict=True) if turn.sampling.routed_experts is not None]
+    """Align per-turn MoE ``routed_experts`` onto ``(prompt_len + response_len, *tail)``.
+
+    Handles both:
+    - Real vLLM/SGLang Router Replay outputs spanning ``turn_prompt_len + n_gen - 1``
+      (or ``turn_prompt_len + n_gen``) rows from sequence position 0, preserving
+      earlier turns' prefix routing on multi-turn re-prefill (matching upstream
+      ``verl`` ``ToolAgentLoop`` + ``AgentLoopOutput.as_dict()``).
+    - Generation-only outputs spanning ``n_gen`` rows placed at ``[abs_start:abs_end]``.
+    """
+    present = [
+        (turn, span)
+        for turn, span in zip(segment, turn_spans, strict=True)
+        if turn.sampling.routed_experts is not None
+    ]
     if not present:
         return None
 
@@ -112,35 +126,28 @@ def _pack_routed_experts(
     tail_shape = first_arr.shape[1:]
     total_len = prompt_len + response_len
     aligned = np.zeros((total_len, *tail_shape), dtype=np.int16)
+    filled_len = 0
 
-    for idx, (turn, span) in enumerate(present):
+    for turn, span in present:
         arr = np.asarray(turn.sampling.routed_experts, dtype=np.int16)
         n_gen = len(turn.sampling.gen_token_ids)
         turn_prompt_len = len(turn.sampling.prompt_token_ids)
-        if arr.shape[0] == turn_prompt_len + n_gen:
-            # Full-prefix engine output (vLLM/SGLang): copy prompt/observation rows up to
-            # this turn's start on the first available turn or whenever new obs preceded it,
-            # and place this turn's generated tokens at exact absolute offset.
-            if idx == 0:
-                copy_prefix = min(prompt_len, arr.shape[0], total_len)
-                aligned[:copy_prefix] = arr[:copy_prefix]
-            abs_start = prompt_len + span.start_idx
-            abs_end = min(prompt_len + span.end_idx, total_len)
-            if idx > 0:
-                prev_end = prompt_len + present[idx - 1][1].end_idx
-                if abs_start > prev_end and abs_start <= arr.shape[0]:
-                    aligned[prev_end:abs_start] = arr[prev_end:abs_start]
-            if abs_end > abs_start:
-                aligned[abs_start:abs_end] = arr[turn_prompt_len : turn_prompt_len + (abs_end - abs_start)]
-        elif arr.shape[0] == n_gen:
+        # Generation-only rows (distinguished from full-prefix `turn_prompt_len + n_gen - 1`,
+        # which can only equal `n_gen` when `turn_prompt_len == 1`).
+        is_gen_only = arr.shape[0] == n_gen and turn_prompt_len != 1
+        if is_gen_only:
             abs_start = prompt_len + span.start_idx
             abs_end = min(prompt_len + span.end_idx, total_len)
             if abs_end > abs_start:
                 aligned[abs_start:abs_end] = arr[: abs_end - abs_start]
+                filled_len = max(filled_len, abs_end)
         else:
-            # Fallback matching upstream verl AgentLoopOutput.as_dict() prefix alignment.
-            num_rows = min(arr.shape[0], total_len)
-            aligned[:num_rows] = arr[:num_rows]
+            # Incremental prefix-preserving concatenation: keep routes already recorded on
+            # earlier turns and fill only newly observed/generated positions `[filled_len:copy_end]`.
+            copy_end = min(arr.shape[0], total_len)
+            if copy_end > filled_len:
+                aligned[filled_len:copy_end] = arr[filled_len:copy_end]
+                filled_len = copy_end
 
     return aligned
 
@@ -219,7 +226,12 @@ class TrajectoryPacker:
                 segments.append([curr])
         return segments
 
-    def pack_trajectory(self, trajectory: Trajectory) -> list[PackedSubTrajectory]:
+    def pack_trajectory(
+        self,
+        trajectory: Trajectory,
+        *,
+        max_response_tokens: int | None = None,
+    ) -> list[PackedSubTrajectory]:
         """Pack a single valid ``Trajectory`` into one or more ``PackedSubTrajectory`` items."""
         if trajectory.meta.status == TrajectoryStatus.INFRA_ERROR:
             raise ValueError(
@@ -229,10 +241,22 @@ class TrajectoryPacker:
         if not trajectory.turns:
             return []
 
+        effective_limit = (
+            max_response_tokens if max_response_tokens is not None else self._max_response_tokens
+        )
         segments = self.split_by_prefix_continuity(trajectory.turns)
+        total_segments = len(segments)
         packed: list[PackedSubTrajectory] = []
         for idx, segment in enumerate(segments):
-            packed.append(self._pack_segment(trajectory, segment, sub_index=idx))
+            packed.append(
+                self._pack_segment(
+                    trajectory,
+                    segment,
+                    sub_index=idx,
+                    is_final=(idx == total_segments - 1),
+                    max_response_tokens=effective_limit,
+                )
+            )
         return packed
 
     def pack_group(
@@ -272,6 +296,8 @@ class TrajectoryPacker:
         segment: list[TurnEvent],
         *,
         sub_index: int,
+        is_final: bool = True,
+        max_response_tokens: int | None = None,
     ) -> PackedSubTrajectory:
         prompt_ids = np.asarray(segment[0].sampling.prompt_token_ids, dtype=np.int64)
 
@@ -352,8 +378,9 @@ class TrajectoryPacker:
         )
 
         status = trajectory.meta.status
-        if self._max_response_tokens is not None and len(response_ids) > self._max_response_tokens:
-            limit = self._max_response_tokens
+        effective_max = max_response_tokens if max_response_tokens is not None else self._max_response_tokens
+        if effective_max is not None and len(response_ids) > effective_max:
+            limit = effective_max
             response_ids = response_ids[:limit]
             response_mask = response_mask[:limit]
             if rollout_logprobs is not None:
@@ -436,6 +463,8 @@ class TrajectoryPacker:
             group_id=trajectory.meta.group_id,
             task_id=trajectory.meta.task_id,
             sub_trajectory_index=sub_index,
+            is_final_sub_trajectory=is_final,
+            total_episode_step_reward=trajectory.total_step_reward,
             role=trajectory.meta.role,
             parent_episode_id=trajectory.meta.parent_episode_id,
             branch_turn_index=trajectory.meta.branch_turn_index,

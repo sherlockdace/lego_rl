@@ -1,18 +1,45 @@
-"""Shared shell/bash tool-execution and hidden-test upload helpers for sandbox environments."""
+"""Composable sandbox tool, file-staging, and ``SandboxEnvironment`` building blocks.
+
+Provides policy-free sandbox lifecycle and tool execution bricks:
+- ``BASH_TOOL_SCHEMA`` & ``execute_bash_tool_calls``: structured bash tool execution
+  separating command timeouts (``StepStatus.TIMEOUT``) and argument errors
+  (``StepStatus.TASK_ERROR``) from sandbox RPC faults (``StepStatus.INFRA_ERROR``).
+- ``upload_files``: bulk file uploader skipping ``None``-padded Parquet fields.
+- ``SandboxEnvironment``: composable ``Environment`` brick managing sandbox acquire /
+  setup / tool dispatch / ``VerifyContext`` wiring / idempotent release, while
+  delegating all task grading to a pluggable ``Verifier``.
+"""
 
 from __future__ import annotations
 
 import base64
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+import inspect
 from typing import Any
 
 from lego_rl.env.protocol import (
     Action,
+    Environment,
     Observation,
+    RewardResult,
     StepResult,
     StepStatus,
+    TaskSpec,
     ToolSchema,
+    TrajectorySummary,
+    VerifyStatus,
 )
-from lego_rl.sandbox.spi import SandboxHandle, SandboxProvider
+from lego_rl.env.tools import (
+    ToolContext,
+    ToolDefinition,
+    ToolEnvironment,
+    ToolError,
+    build_tool_definition,
+)
+from lego_rl.env.verifier import VerifierLike, VerifyContext
+from lego_rl.sandbox.spi import SandboxHandle, SandboxProvider, SandboxSpec
+
+SandboxSetupHook = Callable[[SandboxProvider, SandboxHandle, TaskSpec], Awaitable[None]]
 
 BASH_TOOL_SCHEMA = ToolSchema(
     name="bash",
@@ -25,21 +52,37 @@ BASH_TOOL_SCHEMA = ToolSchema(
 )
 
 
-async def upload_hidden_tests(
+async def upload_files(
     provider: SandboxProvider,
     handle: SandboxHandle,
-    hidden_tests: dict[str, str | None],
+    files: Mapping[str, str | bytes | None],
+    *,
+    base64_encoded: bool = False,
 ) -> None:
-    """Upload base64-encoded hidden test files into ``handle`` strictly during ``verify()``."""
-    for rel_path, b64_content in hidden_tests.items():
-        if b64_content is None:
-            # Skip None entries padded by PyArrow/Parquet struct union schemas.
+    """Upload a mapping of ``{relative_path: content}`` into ``handle``.
+
+    Skips ``None`` values (e.g. ``None``-padded struct columns produced by PyArrow/Parquet
+    across heterogeneous rows).
+    """
+    for rel_path, content in files.items():
+        if content is None:
             continue
-        await provider.upload_bytes(
-            handle,
-            rel_path,
-            base64.b64decode(b64_content.encode("ascii")),
-        )
+        if isinstance(content, bytes):
+            raw = base64.b64decode(content) if base64_encoded else content
+        else:
+            raw = base64.b64decode(content.encode("ascii")) if base64_encoded else content.encode("utf-8")
+        await provider.upload_bytes(handle, str(rel_path), raw)
+
+
+def format_exec_observation(stdout: str, stderr: str, exit_code: int) -> str:
+    """Format ``ExecResult`` fields into a concise model-facing tool output string."""
+    parts: list[str] = []
+    if stdout:
+        parts.append(stdout)
+    if stderr:
+        parts.append(f"[stderr]\n{stderr}")
+    parts.append(f"[exit_code={exit_code}]")
+    return "\n".join(parts)
 
 
 async def execute_bash_tool_calls(
@@ -49,68 +92,145 @@ async def execute_bash_tool_calls(
     *,
     exec_timeout_s: float,
 ) -> StepResult:
-    """Execute ``bash`` tool calls inside a sandbox with structured timeout/infra classification."""
-    if not action.tool_calls:
-        return StepResult(observation=Observation(messages=[]), done=True, status=StepStatus.OK)
+    """Execute ``bash`` tool calls inside ``handle`` using ``ToolEnvironment``'s unified dispatcher."""
 
-    messages: list[dict[str, Any]] = []
-    status = StepStatus.OK
-    error_detail: str | None = None
-
-    for call in action.tool_calls:
-        if call.name != "bash":
-            if status == StepStatus.OK:
-                status = StepStatus.TASK_ERROR
-            error_detail = f"Unknown tool: {call.name}"
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": call.id,
-                    "name": call.name,
-                    "content": f"Error: {error_detail}",
-                }
-            )
-            continue
-
-        command = str(call.arguments.get("command", ""))
-        try:
-            exec_res = await provider.exec(
-                handle,
-                command,
-                timeout_s=exec_timeout_s,
-            )
-        except Exception as exc:
-            return StepResult(
-                status=StepStatus.INFRA_ERROR,
-                done=True,
-                error_detail=f"Sandbox exec infrastructure failure: {exc}",
-            )
-
+    async def _bash(command: str) -> str:
+        if not isinstance(command, str):
+            raise ToolError("Tool 'bash' requires a string 'command' argument.")
+        exec_res = await provider.exec(handle, command, timeout_s=exec_timeout_s)
         if exec_res.timed_out:
-            status = StepStatus.TIMEOUT
-            error_detail = f"Command timed out after {exec_timeout_s}s"
-            content = f"{exec_res.stdout}\n{exec_res.stderr}\n[Error: {error_detail}]".strip()
-        else:
-            parts = []
-            if exec_res.stdout:
-                parts.append(exec_res.stdout)
-            if exec_res.stderr:
-                parts.append(f"[stderr]\n{exec_res.stderr}")
-            parts.append(f"[exit_code={exec_res.exit_code}]")
-            content = "\n".join(parts)
+            raise TimeoutError(
+                f"{exec_res.stdout}\n{exec_res.stderr}\n[Command timed out after {exec_timeout_s}s]".strip()
+            )
+        return format_exec_observation(exec_res.stdout, exec_res.stderr, exec_res.exit_code)
 
-        messages.append(
-            {
-                "role": "tool",
-                "tool_call_id": call.id,
-                "name": call.name,
-                "content": content,
-            }
-        )
-
-    return StepResult(
-        observation=Observation(messages=messages),
-        done=False,
-        status=status,
-        error_detail=error_detail,
+    dispatcher = ToolEnvironment(
+        tools=[ToolDefinition(schema=BASH_TOOL_SCHEMA, handler=_bash, inject_context=False)]
     )
+    await dispatcher.reset(TaskSpec(task_id="bash-step", prompt=[]))
+    return await dispatcher.step(action)
+
+
+class SandboxEnvironment(Environment):
+    """Composable sandbox-backed ``Environment`` brick with zero hardcoded scoring policy.
+
+    - Acquires an isolated ``SandboxHandle`` on ``reset()`` and runs optional ``prepare_sandbox``.
+    - Exposes ``bash`` (when ``include_bash_tool=True``) plus any custom ``extra_tools``.
+    - Populates ``VerifyContext`` with ``sandbox_provider`` and ``sandbox_handle`` so any
+      plugged-in ``Verifier`` (post-rollout command verifier, ``CleanRoomVerifier``, custom
+      database/file checker, or external judge) can inspect or stage the sandbox.
+    - Guarantees idempotent ``release()`` on ``close()`` or initialization failure.
+    """
+
+    def __init__(
+        self,
+        sandbox_provider: SandboxProvider,
+        *,
+        verifier: VerifierLike,
+        prepare_sandbox: SandboxSetupHook | None = None,
+        exec_timeout_s: float = 30.0,
+        include_bash_tool: bool = True,
+        extra_tools: Sequence[ToolDefinition | Callable[..., Any]] = (),
+    ) -> None:
+        self._provider = sandbox_provider
+        self._prepare_sandbox = prepare_sandbox
+        self._exec_timeout_s = exec_timeout_s
+        self._handle: SandboxHandle | None = None
+
+        all_tools: list[ToolDefinition] = []
+        if include_bash_tool:
+            all_tools.append(
+                ToolDefinition(
+                    schema=BASH_TOOL_SCHEMA,
+                    handler=self._run_bash_tool,
+                    inject_context=True,
+                )
+            )
+        for item in extra_tools:
+            all_tools.append(item if isinstance(item, ToolDefinition) else build_tool_definition(item))
+
+        self._inner = ToolEnvironment(tools=all_tools, verifier=verifier)
+
+    @property
+    def sandbox_handle(self) -> SandboxHandle | None:
+        return self._handle
+
+    @property
+    def state(self) -> dict[str, Any]:
+        return self._inner.state
+
+    async def _run_bash_tool(self, ctx: ToolContext, **kwargs: Any) -> str:
+        del ctx
+        if self._handle is None:
+            raise RuntimeError("No active sandbox handle.")
+        raw_command = kwargs.get("command")
+        if not isinstance(raw_command, str):
+            raise ToolError("Tool 'bash' requires a string 'command' argument.")
+        exec_res = await self._provider.exec(
+            self._handle,
+            raw_command,
+            timeout_s=self._exec_timeout_s,
+        )
+        if exec_res.timed_out:
+            raise TimeoutError(
+                f"{exec_res.stdout}\n{exec_res.stderr}\n[Command timed out after {self._exec_timeout_s}s]".strip()
+            )
+        return format_exec_observation(exec_res.stdout, exec_res.stderr, exec_res.exit_code)
+
+    async def reset(
+        self,
+        task: TaskSpec,
+        seed: int | None = None,
+    ) -> tuple[Observation, list[ToolSchema]]:
+        if self._handle is not None:
+            await self.close()
+
+        spec = SandboxSpec.model_validate(task.sandbox_spec) if task.sandbox_spec else SandboxSpec()
+        handle = await self._provider.acquire(spec)
+        try:
+            if self._prepare_sandbox is not None:
+                maybe = self._prepare_sandbox(self._provider, handle, task)
+                if inspect.isawaitable(maybe):
+                    await maybe
+            obs, tools = await self._inner.reset(task, seed=seed)
+        except BaseException:
+            await self._provider.release(handle, dirty=True)
+            raise
+
+        self._handle = handle
+        self._inner.state["sandbox_id"] = handle.sandbox_id
+        obs.info["sandbox_id"] = handle.sandbox_id
+        return obs, tools
+
+    async def step(self, action: Action) -> StepResult:
+        if self._handle is None:
+            raise RuntimeError("SandboxEnvironment.reset() must be called before step().")
+        return await self._inner.step(action)
+
+    async def verify(self, trajectory_summary: TrajectorySummary) -> RewardResult:
+        active_task = self._inner.task
+        if active_task is None or self._handle is None:
+            return RewardResult(
+                reward=0.0,
+                status=VerifyStatus.INFRA_ERROR,
+                diagnostics={"error": "No active sandbox for verification."},
+            )
+        ctx = VerifyContext(
+            task=active_task,
+            summary=trajectory_summary,
+            state=self._inner.state,
+            sandbox_provider=self._provider,
+            sandbox_handle=self._handle,
+        )
+        try:
+            return await self._inner.verify_episode(ctx)
+        finally:
+            if ctx.rollout_sandbox_released:
+                self._handle = None
+
+    async def close(self) -> None:
+        handle = self._handle
+        self._handle = None
+        await self._inner.close()
+        if handle is not None:
+            await self._provider.release(handle, dirty=True)

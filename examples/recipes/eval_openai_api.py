@@ -20,6 +20,8 @@ import os
 import tempfile
 from pathlib import Path
 
+from examples.environments.calculator_math.env import CalculatorMathEnv
+from examples.environments.terminal_bench.env import HarborTaskAdapter, HarborTaskEnvironment
 from lego_rl.bridge import (
     EvalRunner,
     GroupRolloutCoordinator,
@@ -27,12 +29,8 @@ from lego_rl.bridge import (
     RolloutConfig,
     SimpleUTF8TokenBuilder,
 )
-from lego_rl.env import CalculatorMathEnv, DefaultEnvGroupBuilder, EnvRegistry, TaskSpec
-from lego_rl.sandbox import (
-    HarborTaskAdapter,
-    HarborTaskEnvironment,
-    LocalSubprocessSandboxProvider,
-)
+from lego_rl.env import DefaultEnvGroupBuilder, EnvRegistry, TaskSpec
+from lego_rl.sandbox import LocalSubprocessSandboxProvider
 
 
 def _create_sample_harbor_task(root: Path) -> TaskSpec:
@@ -116,17 +114,20 @@ async def run_eval(args: argparse.Namespace) -> None:
             default_sampling_params=sampling_params,
         ) as policy:
             coordinator = GroupRolloutCoordinator(policy, tokenizer)
-            runner = EvalRunner(coordinator, env_registry=registry)
-            report = await runner.evaluate(
-                tasks,
-                RolloutConfig(
-                    group_size=args.group_size,
-                    min_group_size=1,
-                    max_turns=6,
-                    infra_error_retries=1,
-                ),
-                max_concurrency=2,
-            )
+            try:
+                runner = EvalRunner(coordinator, env_registry=registry)
+                report = await runner.evaluate(
+                    tasks,
+                    RolloutConfig(
+                        group_size=args.group_size,
+                        min_group_size=1,
+                        max_turns=6,
+                        infra_error_retries=1,
+                    ),
+                    max_concurrency=2,
+                )
+            finally:
+                await coordinator.aclose()
 
         trajectory_details = []
         for gr in report.group_results:
@@ -162,7 +163,7 @@ async def run_eval(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Live multi-turn eval with DeepSeek / OpenAI API.")
-    parser.add_argument("--base-url", default="https://api.deepseek.com")
+    parser.add_argument("--base-url", default="https://api.deepseek.com/v1")
     parser.add_argument("--model", default="deepseek-chat")
     parser.add_argument("--api-key", default=None)
     parser.add_argument("--group-size", type=int, default=1)

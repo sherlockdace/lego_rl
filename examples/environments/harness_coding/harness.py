@@ -2,11 +2,9 @@
 
 Demonstrates plugging a black-box multi-turn coding agent (that talks ONLY to an
 OpenAI-compatible ``/v1/chat/completions`` endpoint with ``stream=True``) into
-``lego-rl`` + ``verl`` V1 GRPO / Score Centering via ``lego_rl.environment.type=harness``:
-
-- Uses ``SandboxedAgentHarness`` + ``CleanRoomArtifactVerifier`` (anti-hacking Mode 2).
-- Works with any OpenAI-compatible external agent (OpenAI SDK, SWE-agent, OpenHands,
-  Codex CLI, Claude Code proxy) via URL-scoped ``OPENAI_BASE_URL=.../sessions/{sid}/v1``.
+``lego-rl`` + ``verl`` V1 via ``lego_rl.environment.type=harness``:
+- Reuses the exact same ``CleanRoomVerifier`` and workspace setup hooks from
+  ``examples.environments.python_bugfix.env`` inside ``SandboxedAgentHarness``!
 """
 
 from __future__ import annotations
@@ -16,6 +14,10 @@ from typing import Any
 
 import httpx
 
+from examples.environments.python_bugfix.env import (
+    create_clean_room_verifier,
+    prepare_bugfix_workspace,
+)
 from lego_rl.bridge import AgentHarness, HarnessContext, SandboxedAgentHarness
 from lego_rl.sandbox import (
     BASH_TOOL_SCHEMA,
@@ -31,8 +33,6 @@ async def run_streaming_openai_coding_agent(ctx: HarnessContext) -> None:
     messages: list[dict[str, Any]] = list(ctx.task.prompt)
     tools = [BASH_TOOL_SCHEMA.to_openai_dict()]
 
-    # Uses ASGI transport in pure-CPU tests when ctx.asgi_app is present and base_url
-    # is virtual, or real HTTP loopback when LocalHarnessProxy TCP server is running.
     use_asgi = ctx.asgi_app is not None and ctx.base_url.startswith("http://harness.local")
     client_kwargs: dict[str, Any] = (
         {"transport": httpx.ASGITransport(app=ctx.asgi_app), "base_url": ctx.base_url}
@@ -63,7 +63,10 @@ async def run_streaming_openai_coding_agent(ctx: HarnessContext) -> None:
                 if payload == "[DONE]":
                     break
                 chunk = json.loads(payload)
-                delta = chunk["choices"][0].get("delta") or {}
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
                 if delta.get("content"):
                     content_parts.append(str(delta["content"]))
                 for tc in delta.get("tool_calls") or ():
@@ -88,7 +91,29 @@ async def run_streaming_openai_coding_agent(ctx: HarnessContext) -> None:
                 break
 
             for tc in tool_calls:
-                args = json.loads(tc["function"]["arguments"] or "{}")
+                fn_name = str(tc.get("function", {}).get("name") or "")
+                try:
+                    args = json.loads(tc["function"]["arguments"] or "{}")
+                except (json.JSONDecodeError, TypeError) as exc:
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "name": fn_name,
+                            "content": f"Error: invalid JSON tool arguments: {exc}",
+                        }
+                    )
+                    continue
+                if not isinstance(args, dict):
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "name": fn_name,
+                            "content": "Error: tool arguments must decode to a JSON object.",
+                        }
+                    )
+                    continue
                 cmd = str(args.get("command", ""))
                 exec_res = await ctx.sandbox_provider.exec(ctx.sandbox_handle, cmd, timeout_s=30.0)
                 tool_out = f"{exec_res.stdout}\n{exec_res.stderr}\n[exit_code={exec_res.exit_code}]".strip()
@@ -96,6 +121,7 @@ async def run_streaming_openai_coding_agent(ctx: HarnessContext) -> None:
                     {
                         "role": "tool",
                         "tool_call_id": tc["id"],
+                        "name": fn_name,
                         "content": tool_out,
                     }
                 )
@@ -107,8 +133,10 @@ def create_harness(
 ) -> AgentHarness:
     """Factory plugged into ``verl`` V1 via ``lego_rl.environment.type=harness``."""
     provider = sandbox_provider or LocalSubprocessSandboxProvider()
+    verifier = create_clean_room_verifier(verify_provider or provider)
     return SandboxedAgentHarness(
         provider,
         run_streaming_openai_coding_agent,
-        verify_provider=verify_provider or provider,
+        verifier=verifier,
+        prepare_rollout=prepare_bugfix_workspace,
     )

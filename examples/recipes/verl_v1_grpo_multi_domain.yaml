@@ -16,7 +16,8 @@
 #       ++actor_rollout_ref.rollout.agent.agent_loop_manager_class=lego_rl.adapters.verl.manager.LegoAgentLoopManager \
 #       +lego_rl.tool_parser=hermes \
 #       +lego_rl.sandbox.provider=local \
-#       +lego_rl.environment.type=calculator_math
+#       +lego_rl.environment.type=custom \
+#       +lego_rl.environment.factory=examples.environments.calculator_math.env.create_env
 
 data:
   train_files: data/train.parquet
@@ -25,6 +26,7 @@ data:
   max_prompt_length: 2048
   max_response_length: 1024
   truncation: left
+  return_raw_chat: true
 
 algorithm:
   adv_estimator: grpo
@@ -89,14 +91,23 @@ lego_rl:
   tool_parser: hermes
   environments:
     math:
-      type: calculator_math
+      type: custom
+      factory: examples.environments.calculator_math.env.create_env
+      rollout:
+        max_turns: 4
+        episode_timeout_s: 60.0
     terminal_bench:
-      type: harbor_task
-      exec_timeout_s: 30.0
-      verify_timeout_s: 60.0
+      type: custom
+      factory: examples.environments.terminal_bench.env.create_env
+      rollout:
+        max_turns: 8
+        verify_timeout_s: 60.0
     python_bugfix:
-      type: clean_room_coding
-      exec_timeout_s: 30.0
+      type: custom
+      factory: examples.environments.python_bugfix.env.create_env
+      rollout:
+        max_turns: 10
+        episode_timeout_s: 300.0
   sandbox:
     # Use "local" on Colab Pro (no Docker); switch to "harbor" / "warm_pool" / "k8s" on clusters
     provider: local

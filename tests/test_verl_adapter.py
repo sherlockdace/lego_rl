@@ -1,19 +1,24 @@
-"""Pure-CPU contract tests for the thin verl V1 adapter layer.
+"""Pure-CPU contract tests for the thin ``verl`` V1 adapter layer (``lego_rl.adapters.verl``).
 
 Verifies exact ``verl 0.11.0.dev`` integration contracts without requiring
 ``verl``, ``torch``, ``ray``, or GPUs installed:
-- ``VerlPolicyClient`` (``LLMServerClient.generate`` -> ``TokenOutput`` + ``global_steps``)
-- ``VerlContinuousTokenBuilder`` (wrapping ``ContinuousTokenBuilder``)
-- ``VerlTrajectoryConverter`` (``tq_schema`` fields, ``loss_mask``, ``rm_scores``, staleness tags)
-- ``LegoAgentLoopManager`` & ``LegoRolloutWorker`` (Partial-Group Fallback, ``INFRA_ERROR``
-  exclusion, multi-domain routing, and ``PROMPT_FINISHED`` / ``PROMPT_FAILURE`` lifecycle)
+- ``VerlPolicyClient`` (``global_steps``, ``enable_tool_parser`` gating, aborted generation, provenance)
+- ``VerlContinuousTokenBuilder`` (boundary token trimming & concurrent ``tools`` isolation)
+- ``VerlTrajectoryConverter`` (``tq_schema`` fields, ``loss_mask``, ``rm_scores``, top-k tensors)
+- ``LegoRolloutWorker`` & ``LegoAgentLoopManager`` (multi-domain ``RolloutConfig``, Partial-Group Fallback,
+  ``PROMPT_FAILURE``, ``NonTensorData`` unwrapping, validation overrides)
+- ``factory.py`` (4 universal modes ``custom`` / ``custom_group`` / ``remote_http`` / ``harness`` +
+  ``sandbox_provider`` / ``verify_provider`` signature injection)
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
+from pathlib import Path
 from typing import Any
 
+import httpx
 import numpy as np
 import pytest
 
@@ -27,14 +32,25 @@ from lego_rl.adapters.verl import (
     VerlContinuousTokenBuilder,
     VerlPolicyClient,
     VerlTrajectoryConverter,
+    build_domain_rollout_configs_from_verl_config,
+    build_env_registry_from_lego_config,
+    build_rollout_configs_from_verl_config,
+    create_verl_workers,
     session_key,
     trajectory_key,
 )
-from lego_rl.bridge import RolloutConfig, SamplingRequest, SimpleUTF8TokenBuilder
+from lego_rl.bridge import (
+    AgentHarness,
+    HarnessContext,
+    RolloutConfig,
+    SamplingRequest,
+    SandboxedAgentHarness,
+    SimpleUTF8TokenBuilder,
+)
 from lego_rl.env import (
     Action,
-    CalculatorMathEnv,
     DefaultEnvGroupBuilder,
+    EnvGroupBuilder,
     EnvRegistry,
     Environment,
     Observation,
@@ -42,11 +58,98 @@ from lego_rl.env import (
     StepResult,
     StepStatus,
     TaskSpec,
-    ToolCall,
+    ToolEnvironment,
     ToolSchema,
     TrajectorySummary,
+    tool,
 )
 from lego_rl.provenance import MemoryProvenanceStore
+from lego_rl.sandbox import SandboxProvider
+
+
+class _SimpleMathEnv(ToolEnvironment):
+    def __init__(self) -> None:
+        super().__init__(
+            verifier=lambda ctx: RewardResult(
+                reward=1.0 if str(ctx.task.ground_truth.get("answer")) in ctx.summary.final_text else 0.0,
+                success=str(ctx.task.ground_truth.get("answer")) in ctx.summary.final_text,
+            )
+        )
+
+    @tool
+    def calculate(self, expression: str) -> str:
+        """Evaluate arithmetic."""
+        return str(eval(expression, {"__builtins__": {}}, {}))
+
+
+class _InjectedCustomEnv(Environment):
+    def __init__(
+        self,
+        *,
+        sandbox_provider: SandboxProvider | None = None,
+        verify_provider: SandboxProvider | None = None,
+        bonus: float = 0.0,
+    ) -> None:
+        self.sandbox_provider = sandbox_provider
+        self.verify_provider = verify_provider
+        self.bonus = bonus
+
+    async def reset(self, task: TaskSpec, seed: int | None = None) -> tuple[Observation, list[ToolSchema]]:
+        return Observation(messages=list(task.prompt)), []
+
+    async def step(self, action: Action) -> StepResult:
+        return StepResult(done=True)
+
+    async def verify(self, summary: TrajectorySummary) -> RewardResult:
+        ok = self.sandbox_provider is not None and self.verify_provider is not None
+        return RewardResult(reward=(1.0 if ok else 0.0) + self.bonus, success=ok)
+
+
+def make_injected_env(
+    *,
+    sandbox_provider: SandboxProvider | None = None,
+    verify_provider: SandboxProvider | None = None,
+    bonus: float = 0.0,
+) -> Environment:
+    return _InjectedCustomEnv(
+        sandbox_provider=sandbox_provider,
+        verify_provider=verify_provider,
+        bonus=bonus,
+    )
+
+
+def make_custom_group_builder(*, tag: str = "default") -> EnvGroupBuilder:
+    class _TaggedEnv(Environment):
+        async def reset(self, task: TaskSpec, seed: int | None = None) -> tuple[Observation, list[ToolSchema]]:
+            return Observation(messages=list(task.prompt)), []
+
+        async def step(self, action: Action) -> StepResult:
+            return StepResult(done=True)
+
+        async def verify(self, summary: TrajectorySummary) -> RewardResult:
+            return RewardResult(reward=1.0 if tag == "ok" else 0.0, success=(tag == "ok"))
+
+    return DefaultEnvGroupBuilder(_TaggedEnv)
+
+
+def make_test_harness(sandbox_provider: SandboxProvider | None = None) -> AgentHarness:
+    assert sandbox_provider is not None
+
+    async def _agent(ctx: HarnessContext) -> None:
+        assert ctx.asgi_app is not None
+        transport = httpx.ASGITransport(app=ctx.asgi_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://harness.local") as http:
+            r = await http.post(
+                f"/sessions/{ctx.session_id}/v1/chat/completions",
+                json={"messages": list(ctx.task.prompt), "temperature": 0.0},
+            )
+            assert r.status_code == 200
+
+    return SandboxedAgentHarness(
+        sandbox_provider,
+        _agent,
+        verifier=lambda _ctx: RewardResult(reward=1.0, success=True),
+    )
 
 
 @dataclass
@@ -59,10 +162,12 @@ class _FakeTokenOutput:
 
 
 class _FakeLLMServerClient:
-    def __init__(self, tokenizer: SimpleUTF8TokenBuilder, *, global_steps: int = 42) -> None:
+    def __init__(self, tokenizer: SimpleUTF8TokenBuilder, *, global_steps: int = 42, reply: str = "ANSWER: 12") -> None:
         self._tokenizer = tokenizer
         self._global_steps = global_steps
+        self._reply = reply
         self.calls: list[dict[str, Any]] = []
+        self.abort_next = False
 
     async def generate(
         self,
@@ -75,7 +180,10 @@ class _FakeLLMServerClient:
         self.calls.append(
             {"request_id": request_id, "prompt_ids": list(prompt_ids), "sampling_params": dict(sampling_params)}
         )
-        token_ids = self._tokenizer.encode_text("ANSWER: 12")
+        if self.abort_next:
+            self.abort_next = False
+            return _FakeTokenOutput(token_ids=[], stop_reason="aborted")
+        token_ids = self._tokenizer.encode_text(self._reply)
         n = len(token_ids)
         return _FakeTokenOutput(
             token_ids=token_ids,
@@ -88,98 +196,143 @@ class _FakeLLMServerClient:
                 "max_global_steps": self._global_steps,
                 "response_topk_ids": np.ones((n, 4), dtype=np.int32),
                 "response_topk_log_probs": np.full((n, 4), -0.5, dtype=np.float32),
+                "response_support_complete": np.ones(n, dtype=np.bool_),
             },
         )
 
 
-async def test_verl_policy_client_extracts_global_steps_and_stores_heavy_provenance() -> None:
+async def test_verl_policy_client_provenance_abort_and_tool_parser_gating() -> None:
     tokenizer = SimpleUTF8TokenBuilder()
     store = MemoryProvenanceStore()
     fake_llm = _FakeLLMServerClient(tokenizer, global_steps=42)
-    client = VerlPolicyClient(fake_llm, tokenizer, provenance_store=store)
 
-    # Untruncated sampling (top_p=1.0, top_k=-1) -> sampling_logprobs == rollout_logprobs
-    out1 = await client.sample_turn(
+    @dataclass
+    class _FakeFunctionCall:
+        name: str
+        arguments: str
+
+    class _FakeVerlToolParser:
+        stop_token_ids = [999]
+        extract_calls = 0
+
+        async def extract_tool_calls(self, token_ids: list[int]) -> tuple[str, list[_FakeFunctionCall]]:
+            self.extract_calls += 1
+            return "cleaned", [_FakeFunctionCall(name="calculate", arguments='{"expression": "6+6"}')]
+
+    verl_tp = _FakeVerlToolParser()
+    client = VerlPolicyClient(fake_llm, tokenizer, provenance_store=store, verl_tool_parser=verl_tp)
+
+    # 1. enable_tool_parser=True -> injects stop_token_ids & extracts tool calls
+    out_tools = await client.sample_turn(
         SamplingRequest(
-            request_id="req-1",
+            request_id="req-tools",
             prompt_token_ids=[1, 2, 3],
             sampling_params={"temperature": 1.0, "top_p": 1.0, "top_k": -1},
+            enable_tool_parser=True,
             record_rollout_logprobs=True,
             record_sampling_logprobs=True,
             record_stability_info=True,
         ),
         turn_index=0,
     )
-    assert out1.text == "ANSWER: 12"
-    assert out1.stop_reason == "stop"
-    assert out1.record.policy_version == 42
-    assert out1.record.rollout_logprobs is not None
-    assert out1.record.sampling_logprobs == out1.record.rollout_logprobs
-    assert out1.record.provenance_ref is not None
-    hydrated = await store.get(out1.record.provenance_ref)
-    assert hydrated is not None
-    assert "routed_experts" in hydrated
-    assert "response_topk_log_probs" in hydrated
+    assert fake_llm.calls[-1]["sampling_params"].get("stop_token_ids") == [999]
+    assert verl_tp.extract_calls == 1
+    assert out_tools.tool_calls[0].name == "calculate"
+    assert out_tools.record.policy_version == 42
+    assert out_tools.record.sampling_logprobs == out_tools.record.rollout_logprobs
+    assert out_tools.record.provenance_ref is not None
+    hydrated = await store.get(out_tools.record.provenance_ref)
+    assert hydrated is not None and "routed_experts" in hydrated and "response_topk_log_probs" in hydrated
 
-    # Truncated sampling (top_p=0.9) without engine sampling_log_probs -> honestly None
-    out2 = await client.sample_turn(
+    # 2. enable_tool_parser=False (tool-less domain on shared worker) -> NO stop_token_ids & NO extract_tool_calls!
+    out_plain = await client.sample_turn(
         SamplingRequest(
-            request_id="req-2",
+            request_id="req-plain",
             prompt_token_ids=[1, 2, 3],
             sampling_params={"temperature": 1.0, "top_p": 0.9, "top_k": 50},
+            enable_tool_parser=False,
             record_rollout_logprobs=True,
             record_sampling_logprobs=True,
         ),
         turn_index=0,
     )
-    assert out2.record.sampling_logprobs is None
+    assert "stop_token_ids" not in fake_llm.calls[-1]["sampling_params"]
+    assert verl_tp.extract_calls == 1  # unchanged!
+    assert out_plain.tool_calls == []
+    assert out_plain.text == "ANSWER: 12"
+    assert out_plain.record.sampling_logprobs is None  # top_p=0.9 without engine sampling_log_probs
+
+    # 3. Aborted engine output raises RuntimeError (classified as INFRA_ERROR by EpisodeRunner)
+    fake_llm.abort_next = True
+    with pytest.raises(RuntimeError, match="aborted"):
+        await client.sample_turn(
+            SamplingRequest(request_id="req-abort", prompt_token_ids=[1], sampling_params={}),
+            turn_index=0,
+        )
 
 
-def test_verl_continuous_token_builder_adapter() -> None:
+def test_verl_continuous_token_builder_boundary_trim_and_tools_isolation() -> None:
     @dataclass(frozen=True)
     class _MergeRes:
         token_ids: list[int]
+        removed_prefix_token_count: int = 0
 
     class _FakeVerlCTBuilder:
         def __init__(self) -> None:
             self.tokenizer = SimpleUTF8TokenBuilder()
+            self.seen_tools: list[Any] = []
 
         def build_initial_tokens(self, messages, *, tools=None):
+            self.seen_tools.append(tools)
             return [1, 2, 3]
 
         def merge_assistant_tokens(self, runtime_token_ids, assistant_token_ids):
-            return _MergeRes(token_ids=list(runtime_token_ids) + list(assistant_token_ids))
+            # Simulate boundary trailing newline trim of 1 token from assistant_token_ids
+            return _MergeRes(
+                token_ids=list(runtime_token_ids) + list(assistant_token_ids[:-1]),
+                removed_prefix_token_count=1,
+            )
 
         def merge_context_tokens(self, previous_messages, updated_messages, runtime_token_ids, *, tools=None):
-            return _MergeRes(token_ids=list(runtime_token_ids) + [90, 91])
+            self.seen_tools.append(tools)
+            return _MergeRes(
+                token_ids=list(runtime_token_ids) + [90, 91],
+                removed_prefix_token_count=1,
+            )
 
-    ct = VerlContinuousTokenBuilder(_FakeVerlCTBuilder())
-    init_ids = ct.encode_messages([{"role": "user", "content": "hi"}])
-    assert init_ids == [1, 2, 3]
+    fake_ct = _FakeVerlCTBuilder()
+    ct = VerlContinuousTokenBuilder(fake_ct)
+
+    tools_schema = [ToolSchema(name="calc", description="math", parameters={})]
+    init_with_tools = ct.encode_messages([{"role": "user", "content": "hi"}], tools=tools_schema)
+    init_without_tools = ct.encode_messages([{"role": "user", "content": "hi"}], tools=None)
+    assert init_with_tools == [1, 2, 3] and init_without_tools == [1, 2, 3]
+    assert fake_ct.seen_tools[0] is not None
+    assert fake_ct.seen_tools[1] is None
 
     upd = ct.append_turn(
         [1, 2, 3],
-        [10, 11],
+        [10, 11, 12],
         [{"role": "tool", "content": "ok"}],
         history_messages=[
             {"role": "user", "content": "hi"},
             {"role": "assistant", "content": "call"},
             {"role": "tool", "content": "ok"},
         ],
+        tools=tools_schema,
     )
+    assert upd.trimmed_gen_tokens == 1
     assert upd.obs_token_ids == [90, 91]
-    assert upd.next_prompt_ids == [1, 2, 3, 10, 11, 90, 91]
-    assert upd.is_prefix_continuous([1, 2, 3], [10, 11]) is True
+    assert upd.is_prefix_continuous([1, 2, 3], [10, 11, 12]) is True
 
 
-async def test_lego_agent_loop_manager_e2e_tq_schema_and_partial_group_fallback() -> None:
+async def test_lego_agent_loop_manager_multi_domain_partial_fallback_and_prompt_failure() -> None:
     tokenizer = SimpleUTF8TokenBuilder()
     store = MemoryProvenanceStore()
     tq_backend = InMemoryTransferQueueBackend()
     fake_llm = _FakeLLMServerClient(tokenizer, global_steps=15)
     policy = VerlPolicyClient(fake_llm, tokenizer, provenance_store=store)
 
-    # Flaky env where 1 out of 3 rollouts suffers persistent INFRA_ERROR -> Partial-Group Fallback keeps 2!
     created = {"n": 0}
 
     class _PartiallyFlakyEnv(Environment):
@@ -194,11 +347,28 @@ async def test_lego_agent_loop_manager_e2e_tq_schema_and_partial_group_fallback(
                 return StepResult(status=StepStatus.INFRA_ERROR, done=True, error_detail="pod evicted")
             return StepResult(observation=Observation(messages=[]), done=True)
 
-        async def verify(self, trajectory_summary: TrajectorySummary) -> RewardResult:
-            return RewardResult(reward=1.0, success=True, components={"acc": 1.0})
+        async def verify(self, summary: TrajectorySummary) -> RewardResult:
+            return RewardResult(reward=1.0, success=True)
 
-        async def close(self) -> None:
-            pass
+    class _TurnTrackingEnv(Environment):
+        async def reset(self, task: TaskSpec, seed: int | None = None) -> tuple[Observation, list[ToolSchema]]:
+            return Observation(messages=list(task.prompt)), []
+
+        async def step(self, action: Action) -> StepResult:
+            return StepResult(observation=Observation(messages=[{"role": "user", "content": "next"}]), done=False)
+
+        async def verify(self, summary: TrajectorySummary) -> RewardResult:
+            return RewardResult(reward=float(summary.num_turns), success=True)
+
+    class _AlwaysInfraErrorEnv(Environment):
+        async def reset(self, task: TaskSpec, seed: int | None = None) -> tuple[Observation, list[ToolSchema]]:
+            raise RuntimeError("cluster down")
+
+        async def step(self, action: Action) -> StepResult:
+            return StepResult(status=StepStatus.INFRA_ERROR, done=True)
+
+        async def verify(self, summary: TrajectorySummary) -> RewardResult:
+            return RewardResult(reward=0.0)
 
     def make_flaky() -> Environment:
         i = created["n"]
@@ -206,23 +376,37 @@ async def test_lego_agent_loop_manager_e2e_tq_schema_and_partial_group_fallback(
         return _PartiallyFlakyEnv(i)
 
     registry = EnvRegistry()
-    registry.register_env("math", CalculatorMathEnv)
+    registry.register_env("math", _SimpleMathEnv)
     registry.register_env("flaky", make_flaky)
+    registry.register_env("single_turn", _TurnTrackingEnv)
+    registry.register_env("dead", _AlwaysInfraErrorEnv)
+
+    base_cfg = RolloutConfig(
+        group_size=3,
+        min_group_size=2,
+        max_turns=3,
+        baseline_probe_count=1,
+        infra_error_retries=0,
+        record_rollout_logprobs=True,
+        record_sampling_logprobs=True,
+        record_stability_info=True,
+        sampling_params={"temperature": 1.0, "top_p": 1.0, "top_k": -1},
+    )
+    single_turn_cfg = RolloutConfig(
+        group_size=2,
+        min_group_size=2,
+        max_turns=1,
+        max_response_tokens=8,
+        infra_error_retries=0,
+        record_rollout_logprobs=True,
+    )
 
     worker = LegoRolloutWorker(
         policy_client=policy,
         tokenizer=tokenizer,
         tq_backend=tq_backend,
-        rollout_config=RolloutConfig(
-            group_size=3,
-            min_group_size=2,
-            baseline_probe_count=1,
-            infra_error_retries=0,
-            record_rollout_logprobs=True,
-            record_sampling_logprobs=True,
-            record_stability_info=True,
-            sampling_params={"temperature": 1.0, "top_p": 1.0, "top_k": -1},
-        ),
+        rollout_config=base_cfg,
+        domain_rollout_configs={"single_turn": single_turn_cfg},
         env_registry=registry,
         provenance_store=store,
         converter=VerlTrajectoryConverter(use_torch=False),
@@ -230,101 +414,135 @@ async def test_lego_agent_loop_manager_e2e_tq_schema_and_partial_group_fallback(
     )
     manager = LegoAgentLoopManager.create(llm_client=fake_llm, workers=[worker])
 
-    # Synchronous non-blocking dispatch matching verl V1 StreamingDataloader!
-    prompts = [
-        {
-            "uid": "uid-math",
-            "data_source": "math",
-            "global_steps": 15,
-            "raw_prompt": [{"role": "user", "content": "What is 6 + 6?"}],
-            "reward_model": {"ground_truth": {"answer": 12}},
-        },
-        {
-            "uid": "uid-flaky",
-            "data_source": "flaky",
-            "global_steps": 15,
-            "raw_prompt": [{"role": "user", "content": "Run sandbox"}],
-        },
-    ]
-    manager.generate_sequences(prompts)
+    manager.generate_sequences(
+        [
+            {
+                "uid": "uid-math",
+                "data_source": "math",
+                "global_steps": 15,
+                "raw_prompt": [{"role": "user", "content": "What is 6 + 6?"}],
+                "reward_model": {"ground_truth": {"answer": 12}},
+            },
+            {
+                "uid": "uid-flaky",
+                "data_source": "flaky",
+                "global_steps": 15,
+                "raw_prompt": [{"role": "user", "content": "Run sandbox"}],
+            },
+            {
+                "uid": "uid-single",
+                "data_source": "single_turn",
+                "global_steps": 15,
+                "raw_prompt": [{"role": "user", "content": "One shot"}],
+            },
+            {
+                "uid": "uid-dead",
+                "data_source": "dead",
+                "global_steps": 15,
+                "raw_prompt": [{"role": "user", "content": "Crash"}],
+            },
+        ]
+    )
     await manager.wait_all()
 
     train_tags = tq_backend.tags["train"]
     train_fields = tq_backend.fields["train"]
 
-    # Both groups succeed (flaky group via Partial-Group Fallback: 2 valid primaries + 1 probe)
     assert train_tags["uid-math"]["status"] == PROMPT_FINISHED
     assert train_tags["uid-flaky"]["status"] == PROMPT_FINISHED
+    assert train_tags["uid-single"]["status"] == PROMPT_FINISHED
+    assert train_tags["uid-dead"]["status"] == PROMPT_FAILURE
 
-    # Math group: 3 trainable primaries + 1 non-trainable probe -> 4 sessions
+    # Math group: 3 primaries + 1 non-trainable probe (loss_mask == 0)
     for s in range(4):
         assert train_tags[session_key("uid-math", s)]["status"] == SESSION_FINISHED
-        tkey = trajectory_key("uid-math", s, 0)
-        assert train_tags[tkey]["min_global_steps"] == 15
-        assert train_tags[tkey]["max_global_steps"] == 15
-        f = train_fields[tkey]
+        f = train_fields[trajectory_key("uid-math", s, 0)]
         assert len(f["input_ids"]) == len(f["prompts"]) + len(f["responses"])
         assert len(f["rollout_log_probs"]) == len(f["responses"])
-        assert len(f["sampling_logprobs"]) == len(f["responses"])
-        assert f["extra_fields"]["sub_trajectory_index"] == 0
-        assert pytest.approx(float(f["rm_scores"][-1])) == 1.0
+        assert "routed_experts" in f and "rollout_topk_log_probs" in f
+    assert np.all(train_fields[trajectory_key("uid-math", 3, 0)]["loss_mask"] == 0)
 
-    # Verify probe trajectory carries loss_mask == 0 while primary carries loss_mask == response_mask!
-    probe_entry = train_fields[trajectory_key("uid-math", 3, 0)]
-    assert probe_entry["extra_fields"]["role"] == "baseline_probe"
-    assert np.all(probe_entry["loss_mask"] == 0)
-
-    # Flaky group: slot 0 INFRA_ERROR was excluded (only 2 primaries + 1 probe = 3 sessions written)
+    # Flaky group: slot 0 INFRA_ERROR excluded -> 2 primaries + 1 probe = 3 sessions
     assert session_key("uid-flaky", 2) in train_tags
     assert session_key("uid-flaky", 3) not in train_tags
 
+    # Domain rollout override: single_turn ran max_turns=1 (reward == 1.0) & max_response_tokens=8
+    single_f = train_fields[trajectory_key("uid-single", 0, 0)]
+    assert pytest.approx(float(single_f["rm_scores"][-1])) == 1.0
+    assert len(single_f["responses"]) <= 8
 
-async def test_lego_agent_loop_manager_publishes_prompt_failure_below_min_group_size() -> None:
+    await manager.aclose()
+
+
+async def test_nontensor_val_unwrap_uid_guard_and_universal_factory_wiring(tmp_path: Path) -> None:
     tokenizer = SimpleUTF8TokenBuilder()
-    tq_backend = InMemoryTransferQueueBackend()
-    fake_llm = _FakeLLMServerClient(tokenizer, global_steps=5)
-    policy = VerlPolicyClient(fake_llm, tokenizer)
-
-    class _AlwaysInfraErrorEnv(Environment):
-        async def reset(self, task: TaskSpec, seed: int | None = None) -> tuple[Observation, list[ToolSchema]]:
-            raise RuntimeError("cluster unavailable")
-
-        async def step(self, action: Action) -> StepResult:
-            return StepResult(status=StepStatus.INFRA_ERROR, done=True)
-
-        async def verify(self, trajectory_summary: TrajectorySummary) -> RewardResult:
-            return RewardResult(reward=0.0)
-
-        async def close(self) -> None:
-            pass
-
-    worker = LegoRolloutWorker(
-        policy_client=policy,
-        tokenizer=tokenizer,
-        tq_backend=tq_backend,
-        rollout_config=RolloutConfig(group_size=2, min_group_size=2, infra_error_retries=0),
-        default_group_builder=DefaultEnvGroupBuilder(_AlwaysInfraErrorEnv),
-        converter=VerlTrajectoryConverter(use_torch=False),
-    )
-    manager = LegoAgentLoopManager.create(llm_client=fake_llm, workers=[worker])
-    manager.generate_sequences(
-        [{"uid": "uid-dead", "global_steps": 5, "raw_prompt": [{"role": "user", "content": "hi"}]}]
-    )
-    await manager.wait_all()
-
-    assert tq_backend.tags["train"]["uid-dead"]["status"] == PROMPT_FAILURE
-    assert trajectory_key("uid-dead", 0, 0) not in tq_backend.fields.get("train", {})
-
-
-async def test_verl_adapter_nontensor_unwrap_val_override_uid_guard_and_factory() -> None:
-    tokenizer = SimpleUTF8TokenBuilder()
-    tq_backend = InMemoryTransferQueueBackend()
     fake_llm = _FakeLLMServerClient(tokenizer, global_steps=9)
-    policy = VerlPolicyClient(fake_llm, tokenizer)
+    tq_backend = InMemoryTransferQueueBackend()
+
+    # 1. No environment configured -> explicit ValueError
+    with pytest.raises(ValueError, match="at least one environment"):
+        build_env_registry_from_lego_config({})
+
+    # 2. Universal factory wiring: custom (with sandbox_provider & verify_provider injection),
+    #    custom_group, remote_http, harness, plus per-domain rollout overrides!
+    verl_cfg = {
+        "actor_rollout_ref": {
+            "model": {"path": "fake-model"},
+            "rollout": {
+                "n": 4,
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "top_k": -1,
+                "calculate_log_probs": True,
+                "topk_log_probs": 4,
+                "response_length": 256,
+                "val_kwargs": {"n": 1, "temperature": 0.0},
+                "agent": {"num_workers": 1},
+            },
+        },
+        "lego_rl": {
+            "tool_parser": None,
+            "sandbox": {"provider": "local", "base_dir": str(tmp_path / "sbx")},
+            "verify_sandbox": {"provider": "local", "base_dir": str(tmp_path / "verify_sbx")},
+            "rollout": {"group_size": 2, "min_group_size": 2, "max_turns": 4},
+            "environments": {
+                "injected": {
+                    "factory": f"{__name__}:make_injected_env",
+                    "kwargs": {"bonus": 0.5},
+                    "rollout": {"max_turns": 1, "max_response_tokens": 64},
+                },
+                "grouped": {
+                    "type": "custom_group",
+                    "factory": f"{__name__}:make_custom_group_builder",
+                    "kwargs": {"tag": "ok"},
+                },
+                "remote_svc": {
+                    "endpoint": "http://127.0.0.1:59999",
+                },
+                "harness_dom": {
+                    "harness": f"{__name__}:make_test_harness",
+                    "enforce_sampling_params": True,
+                    "use_tcp_server": False,
+                },
+            },
+        },
+    }
+
+    base_train_cfg, base_val_cfg = build_rollout_configs_from_verl_config(verl_cfg)
+    dom_train, _dom_val = build_domain_rollout_configs_from_verl_config(verl_cfg, base_train_cfg, base_val_cfg)
+    assert dom_train["injected"].max_turns == 1
+    assert dom_train["injected"].max_response_tokens == 64
+
+    workers = create_verl_workers(
+        verl_cfg,
+        fake_llm,
+        use_ray=False,
+        tq_backend=tq_backend,
+        tokenizer=tokenizer,
+    )
+    manager = LegoAgentLoopManager.create(config=verl_cfg, workers=workers)
 
     class NonTensorData:
-        """Mimics tensordict.NonTensorData (which has both .data AND .shape!)."""
-
         def __init__(self, data: Any) -> None:
             self.data = data
             self.shape = ()
@@ -338,51 +556,185 @@ async def test_verl_adapter_nontensor_unwrap_val_override_uid_guard_and_factory(
 
     class _FakeTensorDict(dict):
         def __len__(self) -> int:
-            return 1
+            return 3
 
         def chunk(self, n: int) -> list[_FakeTensorDict]:
             return [self]
 
-    def build_workers(_cfg: Any, _llm: Any) -> list[LegoRolloutWorker]:
-        return [
-            LegoRolloutWorker(
-                policy_client=policy,
-                tokenizer=tokenizer,
-                tq_backend=tq_backend,
-                rollout_config=RolloutConfig(group_size=4, min_group_size=4),
-                val_rollout_config=RolloutConfig(group_size=1, min_group_size=1),
-                default_group_builder=DefaultEnvGroupBuilder(CalculatorMathEnv),
-                converter=VerlTrajectoryConverter(use_torch=False),
-            )
-        ]
-
-    # Manager created with worker_factory (mirrors StreamingDataloader.init_agent_loop_manager)
-    manager = LegoAgentLoopManager.create(
-        config={"lego_rl": {}},
-        llm_client=fake_llm,
-        worker_factory=build_workers,
-    )
-
     val_batch = _FakeTensorDict(
         {
             "validate": NonTensorData(True),
-            "uid": NonTensorStack(["val-uid-1"]),
-            "global_steps": NonTensorStack([9]),
-            "raw_prompt": NonTensorStack([[{"role": "user", "content": "6+6"}]]),
-            "reward_model": NonTensorStack([{"ground_truth": {"answer": 12}}]),
+            "uid": NonTensorStack(["val-inj", "val-grp", "val-har"]),
+            "data_source": NonTensorStack(["injected", "grouped", "harness_dom"]),
+            "global_steps": NonTensorStack([9, 9, 9]),
+            "raw_prompt": NonTensorStack(
+                [
+                    [{"role": "user", "content": "check providers"}],
+                    [{"role": "user", "content": "check group"}],
+                    [{"role": "user", "content": "check harness"}],
+                ]
+            ),
         }
     )
     manager.generate_sequences(val_batch)
     await manager.wait_all()
 
-    # Validation batch wrote to 'val' partition with val_rollout_config group_size=1!
-    assert tq_backend.tags["val"]["val-uid-1"]["status"] == PROMPT_FINISHED
-    assert session_key("val-uid-1", 0) in tq_backend.tags["val"]
-    assert session_key("val-uid-1", 1) not in tq_backend.tags["val"]
+    assert tq_backend.tags["val"]["val-inj"]["status"] == PROMPT_FINISHED
+    assert tq_backend.tags["val"]["val-grp"]["status"] == PROMPT_FINISHED
+    assert tq_backend.tags["val"]["val-har"]["status"] == PROMPT_FINISHED
+    assert pytest.approx(float(tq_backend.fields["val"]["val-inj_0_0"]["rm_scores"][-1])) == 1.5
+    assert pytest.approx(float(tq_backend.fields["val"]["val-grp_0_0"]["rm_scores"][-1])) == 1.0
+    assert pytest.approx(float(tq_backend.fields["val"]["val-har_0_0"]["rm_scores"][-1])) == 1.0
 
-    # Underscore in uid violates verl tq_schema.uid_of() and MUST be rejected cleanly.
+    # Underscore in uid violates verl tq_schema.uid_of()
     with pytest.raises(ValueError, match="forbids '_'"):
         await manager.workers[0]._run_prompt_group(
-            {"uid": "bad_uid", "raw_prompt": [{"role": "user", "content": "x"}]},
+            {"uid": "bad_uid", "data_source": "injected", "raw_prompt": [{"role": "user", "content": "x"}]},
             partition_id="train",
         )
+
+    await manager.aclose()
+
+
+async def test_verl_debug_jsonl_logger_and_cli_check_data(tmp_path: Path) -> None:
+    from lego_rl.cli import async_main, check_datasets
+
+    # 1. lego_rl.debug.dump_jsonl_dir wires RolloutJsonlLogger through create_verl_workers
+    tokenizer = SimpleUTF8TokenBuilder()
+    fake_llm = _FakeLLMServerClient(tokenizer, global_steps=11, reply="ANSWER: 12")
+    tq_backend = InMemoryTransferQueueBackend()
+    dump_dir = tmp_path / "verl_debug_dumps"
+
+    verl_cfg = {
+        "actor_rollout_ref": {
+            "model": {"path": "fake-model"},
+            "rollout": {"n": 1, "agent": {"num_workers": 1}},
+        },
+        "lego_rl": {
+            "tool_parser": None,
+            "environment": {"domain": "math", "factory": f"{__name__}:_SimpleMathEnv"},
+            "debug": {"dump_jsonl_dir": str(dump_dir), "sample_rate": 1.0},
+        },
+    }
+    workers = create_verl_workers(verl_cfg, fake_llm, use_ray=False, tq_backend=tq_backend, tokenizer=tokenizer)
+    manager = LegoAgentLoopManager.create(config=verl_cfg, workers=workers)
+    manager.generate_sequences(
+        [
+            {
+                "uid": "dbg-1",
+                "data_source": "math",
+                "global_steps": 11,
+                "raw_prompt": [{"role": "user", "content": "6+6"}],
+                "reward_model": {"ground_truth": {"answer": 12}},
+            }
+        ]
+    )
+    await manager.wait_all()
+    await manager.aclose()
+
+    dumped_files = list(dump_dir.glob("train-pid*.jsonl"))
+    assert len(dumped_files) == 1
+    rec = json.loads(dumped_files[0].read_text(encoding="utf-8").strip())
+    assert rec["group_id"] == "dbg-1" and rec["step"] == 11 and rec["reward"] == 1.0
+
+    # 2. `lego-rl check-data` passes on valid multi-domain dataset + live env.reset() dry-run
+    good_jsonl = tmp_path / "good.jsonl"
+    good_rows = [
+        {
+            "uid": "row-001",
+            "data_source": "math",
+            "prompt": [{"role": "user", "content": "What is 6 + 6?"}],
+            "reward_model": {"ground_truth": {"answer": 12}},
+            "extra_info": {"task_id": "math-001"},
+        }
+    ]
+    good_jsonl.write_text("\n".join(json.dumps(r) for r in good_rows) + "\n", encoding="utf-8")
+
+    exit_ok = await async_main(
+        [
+            "check-data",
+            str(good_jsonl),
+            "--set",
+            f"+lego_rl.environments.math.factory={__name__}:_SimpleMathEnv",
+            "--json",
+        ]
+    )
+    assert exit_ok == 0
+
+    # Also validate built-in python_bugfix example JSONL + YAML config (exercises zero-dep YAML loader + sandbox reset)
+    repo_root = Path(__file__).resolve().parents[1]
+    bugfix_report = await check_datasets(
+        [repo_root / "examples/environments/python_bugfix/data/example.jsonl"],
+        config={
+            "data": {"return_raw_chat": True},
+            "transfer_queue": {"enable": True},
+            "lego_rl": {
+                "environment": {
+                    "domain": "python_bugfix",
+                    "factory": "examples.environments.python_bugfix.env:create_env",
+                },
+                "sandbox": {"provider": "local", "base_dir": str(tmp_path / "check_sbx")},
+            },
+        },
+        dry_run_reset=1,
+    )
+    assert bugfix_report.ok is True
+    assert bugfix_report.dry_run_domains["python_bugfix"] == ["bash"]
+
+    # 3. `lego-rl check-data` catches bad uids ('_'), unregistered domains, missing prompts, and bad verl flags
+    bad_jsonl = tmp_path / "bad.jsonl"
+    bad_rows = [
+        {
+            "uid": "bad_uid_1",
+            "data_source": "unknown_domain",
+            "prompt": [{"role": "user", "content": "hi"}],
+            "reward_model": {"ground_truth": {"answer": 1}},
+        },
+        {
+            "uid": "bad-2",
+            "data_source": "math",
+            "prompt": [],
+        },
+    ]
+    bad_jsonl.write_text("\n".join(json.dumps(r) for r in bad_rows) + "\n", encoding="utf-8")
+
+    bad_report = await check_datasets(
+        [bad_jsonl],
+        config={
+            "data": {"return_raw_chat": False},
+            "transfer_queue": {"enable": False},
+            "algorithm": {"rollout_correction": {"score_centering": True}},
+            "actor_rollout_ref": {"rollout": {"name": "sglang", "topk_log_probs": 0}},
+            "lego_rl": {"environments": {"math": {"factory": f"{__name__}:_SimpleMathEnv"}}},
+        },
+    )
+    assert bad_report.ok is False
+    codes = {i.code for i in bad_report.errors}
+    assert {
+        "uid_contains_underscore",
+        "unregistered_domain",
+        "missing_prompt",
+        "verl_return_raw_chat_false",
+        "verl_transfer_queue_disabled",
+        "score_centering_requires_vllm",
+        "score_centering_missing_topk",
+    } <= codes
+    assert await async_main(["check-data", str(bad_jsonl)]) == 1
+
+
+def test_cli_sync_entrypoint(tmp_path: Path) -> None:
+    from lego_rl.cli import main as cli_main
+
+    repo_root = Path(__file__).resolve().parents[1]
+    assert cli_main(["--version"]) == 0
+    code = cli_main(
+        [
+            "check-data",
+            str(repo_root / "examples/environments/python_bugfix/data/example.jsonl"),
+            "--config",
+            str(repo_root / "examples/environments/python_bugfix/configs/verl_grpo.yaml"),
+            "--set",
+            f"+lego_rl.sandbox.base_dir={tmp_path / 'cli_sbx'}",
+        ]
+    )
+    assert code == 0

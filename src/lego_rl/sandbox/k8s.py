@@ -1,6 +1,6 @@
 """Hardened Kubernetes ``SandboxProvider`` for physically isolated CPU sandbox clusters.
 
-Enforces production security defaults from ``docs/05-sandbox-management.md``:
+Enforces production security defaults from ``docs/architecture/05-sandbox-management.md``:
 - Hardened runtimeClassName (``gvisor`` / ``kata`` / ``firecracker`` — never bare runc by default)
 - Default-deny egress labeling (``network_mode="none"``) for Kubernetes NetworkPolicy
 - Explicit CPU, memory, and ephemeral-storage cgroup limits
@@ -15,6 +15,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import inspect
+import math
+import re
 import shlex
 import time
 import uuid
@@ -42,6 +44,7 @@ class K8sPodBackend(Protocol):
         command: str,
         *,
         timeout_s: float,
+        stdin_data: bytes | None = None,
     ) -> tuple[bytes, bytes, int, bool]: ...
 
     async def delete_pod(self, namespace: str, pod_name: str) -> None: ...
@@ -72,18 +75,23 @@ class _KubernetesClientBackend:
         pod_name = manifest["metadata"]["name"]
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, lambda: self._v1.create_namespaced_pod(namespace=namespace, body=manifest))
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            pod = await loop.run_in_executor(
-                None, lambda: self._v1.read_namespaced_pod(name=pod_name, namespace=namespace)
-            )
-            phase = getattr(getattr(pod, "status", None), "phase", None)
-            if phase == "Running":
-                return
-            if phase in ("Failed", "Succeeded"):
-                raise RuntimeError(f"Sandbox pod '{pod_name}' terminated during startup (phase={phase}).")
-            await asyncio.sleep(0.25)
-        raise TimeoutError(f"Sandbox pod '{pod_name}' did not reach Running within {timeout_s}s.")
+        try:
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                pod = await loop.run_in_executor(
+                    None, lambda: self._v1.read_namespaced_pod(name=pod_name, namespace=namespace)
+                )
+                phase = getattr(getattr(pod, "status", None), "phase", None)
+                if phase == "Running":
+                    return
+                if phase in ("Failed", "Succeeded"):
+                    raise RuntimeError(f"Sandbox pod '{pod_name}' terminated during startup (phase={phase}).")
+                await asyncio.sleep(0.25)
+            raise TimeoutError(f"Sandbox pod '{pod_name}' did not reach Running within {timeout_s}s.")
+        except BaseException:
+            # Never leak Pending/Failed `sleep infinity` pods on startup timeout, error, or cancel.
+            await self.delete_pod(namespace, pod_name)
+            raise
 
     async def exec_in_pod(
         self,
@@ -115,7 +123,7 @@ class _KubernetesClientBackend:
             timed_out = False
             try:
                 if stdin_data is not None:
-                    text_in = stdin_data.decode("ascii")
+                    text_in = stdin_data.decode("utf-8", errors="surrogateescape")
                     for offset in range(0, len(text_in), 32768):
                         ws.write_stdin(text_in[offset : offset + 32768])
                     close_stdin = getattr(ws, "close_stdin", None)
@@ -161,6 +169,14 @@ class _KubernetesClientBackend:
             pass
 
 
+_K8S_LABEL_INVALID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _sanitize_k8s_label_token(raw: str) -> str:
+    cleaned = _K8S_LABEL_INVALID_RE.sub("-", raw).strip("-._")[:63].rstrip("-._")
+    return cleaned or "default"
+
+
 def build_hardened_pod_manifest(
     pod_name: str,
     spec: SandboxSpec,
@@ -177,7 +193,9 @@ def build_hardened_pod_manifest(
         "lego-rl.io/network-mode": spec.network_mode,
     }
     for k, v in spec.labels.items():
-        labels[f"lego-rl.io/{k}"] = str(v)
+        safe_key = _sanitize_k8s_label_token(str(k))
+        safe_val = _sanitize_k8s_label_token(str(v))
+        labels[f"lego-rl.io/{safe_key}"] = safe_val
 
     cpu_str = f"{spec.cpu_cores:g}"
     mem_str = f"{spec.memory_mb}Mi"
@@ -187,6 +205,7 @@ def build_hardened_pod_manifest(
     pod_spec: dict[str, Any] = {
         "restartPolicy": "Never",
         "automountServiceAccountToken": False,
+        "activeDeadlineSeconds": max(60, math.ceil(spec.lease_ttl_s * 2)),
         "containers": [
             {
                 "name": container_name,
@@ -237,7 +256,9 @@ class K8sSandboxProvider(SandboxProvider):
     ) -> None:
         self._namespace = namespace
         self._runtime_class_name = runtime_class_name
-        self._node_selector = dict(node_selector or {"lego-rl.io/pool": "cpu-sandbox"})
+        self._node_selector = (
+            {"lego-rl.io/pool": "cpu-sandbox"} if node_selector is None else dict(node_selector)
+        )
         self._backend = backend
         self._in_cluster = in_cluster
         self._clock = clock
@@ -252,6 +273,12 @@ class K8sSandboxProvider(SandboxProvider):
     def active_count(self) -> int:
         return len(self._specs)
 
+    def _get_spec(self, handle: SandboxHandle) -> SandboxSpec:
+        spec = self._specs.get(handle.sandbox_id)
+        if spec is None:
+            raise KeyError(f"Kubernetes sandbox pod '{handle.sandbox_id}' is not active.")
+        return spec
+
     async def acquire(self, spec: SandboxSpec, timeout_s: float = 60.0) -> SandboxHandle:
         pod_name = f"lego-sbx-{uuid.uuid4().hex[:12]}"
         manifest = build_hardened_pod_manifest(
@@ -261,7 +288,15 @@ class K8sSandboxProvider(SandboxProvider):
             runtime_class_name=self._runtime_class_name,
             node_selector=self._node_selector,
         )
-        await self._get_backend().create_pod(self._namespace, manifest, timeout_s=timeout_s)
+        backend = self._get_backend()
+        try:
+            await backend.create_pod(self._namespace, manifest, timeout_s=timeout_s)
+        except BaseException:
+            try:
+                await backend.delete_pod(self._namespace, pod_name)
+            except Exception:
+                pass
+            raise
         self._specs[pod_name] = spec
         return SandboxHandle(
             sandbox_id=pod_name,
@@ -279,7 +314,7 @@ class K8sSandboxProvider(SandboxProvider):
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
-        spec = self._specs[handle.sandbox_id]
+        spec = self._get_spec(handle)
         prefix_parts: list[str] = []
         if cwd:
             prefix_parts.append(f"cd {shlex.quote(cwd)}")
@@ -318,6 +353,7 @@ class K8sSandboxProvider(SandboxProvider):
         # does not reliably close stdin on all client/apiserver versions.
         if "stdin_data" in exec_params and len(b64) > 32768:
             sentinel = "__LEGO_RL_B64_EOF__"
+            wrapped_b64 = "\n".join(b64[i : i + 4096] for i in range(0, len(b64), 4096))
             cmd = (
                 f"mkdir -p \"$(dirname {quoted_path})\" && "
                 f"sed -n '/^{sentinel}$/q;p' | base64 -d > {quoted_path}"
@@ -327,7 +363,7 @@ class K8sSandboxProvider(SandboxProvider):
                 handle.sandbox_id,
                 cmd,
                 timeout_s=30.0,
-                stdin_data=f"{b64}\n{sentinel}\n".encode("ascii"),
+                stdin_data=f"{wrapped_b64}\n{sentinel}\n".encode("ascii"),
             )
             if rc != 0 or timed_out:
                 raise RuntimeError(
@@ -354,29 +390,45 @@ class K8sSandboxProvider(SandboxProvider):
         )
         if init_res.exit_code != 0 or init_res.timed_out:
             raise RuntimeError(f"Failed to initialize upload '{remote_path}': {init_res.stderr}")
-        for offset in range(0, len(b64), chunk_size):
-            chunk = b64[offset : offset + chunk_size]
-            chunk_res = await self.exec(
+        try:
+            for offset in range(0, len(b64), chunk_size):
+                chunk = b64[offset : offset + chunk_size]
+                chunk_res = await self.exec(
+                    handle,
+                    f"printf '%s' {shlex.quote(chunk)} >> {quoted_tmp}",
+                    timeout_s=30.0,
+                )
+                if chunk_res.exit_code != 0 or chunk_res.timed_out:
+                    raise RuntimeError(f"Failed to stream chunk for '{remote_path}': {chunk_res.stderr}")
+            fin_res = await self.exec(
                 handle,
-                f"printf '%s' {shlex.quote(chunk)} >> {quoted_tmp}",
+                f"base64 -d < {quoted_tmp} > {quoted_path}",
                 timeout_s=30.0,
             )
-            if chunk_res.exit_code != 0 or chunk_res.timed_out:
-                raise RuntimeError(f"Failed to stream chunk for '{remote_path}': {chunk_res.stderr}")
-        fin_res = await self.exec(
-            handle,
-            f"base64 -d < {quoted_tmp} > {quoted_path} && rm -f {quoted_tmp}",
-            timeout_s=30.0,
-        )
-        if fin_res.exit_code != 0 or fin_res.timed_out:
-            raise RuntimeError(f"Failed to decode uploaded '{remote_path}': {fin_res.stderr}")
+            if fin_res.exit_code != 0 or fin_res.timed_out:
+                raise RuntimeError(f"Failed to decode uploaded '{remote_path}': {fin_res.stderr}")
+        finally:
+            try:
+                await self.exec(handle, f"rm -f {quoted_tmp}", timeout_s=10.0)
+            except Exception:
+                pass
 
     async def download_bytes(self, handle: SandboxHandle, remote_path: str) -> bytes:
+        self._get_spec(handle)
         quoted_path = shlex.quote(remote_path)
-        res = await self.exec(handle, f"base64 < {quoted_path}", timeout_s=30.0)
-        if res.exit_code != 0 or res.timed_out:
-            raise RuntimeError(f"Failed to download '{remote_path}' from pod '{handle.sandbox_id}': {res.stderr}")
-        return base64.b64decode("".join(res.stdout.split()).encode("ascii"))
+        # Invoke backend.exec_in_pod directly so spec.max_output_bytes command truncation
+        # never corrupts files larger than 48 KB!
+        stdout_raw, stderr_raw, rc, timed_out = await self._get_backend().exec_in_pod(
+            self._namespace,
+            handle.sandbox_id,
+            f"base64 < {quoted_path}",
+            timeout_s=60.0,
+        )
+        if rc != 0 or timed_out:
+            err_msg = stderr_raw.decode("utf-8", errors="replace")
+            raise RuntimeError(f"Failed to download '{remote_path}' from pod '{handle.sandbox_id}': {err_msg}")
+        b64_clean = b"".join(stdout_raw.split())
+        return base64.b64decode(b64_clean, validate=True)
 
     async def release(self, handle: SandboxHandle, *, dirty: bool = True) -> None:
         del dirty

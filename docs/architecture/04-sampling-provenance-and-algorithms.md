@@ -33,7 +33,7 @@
 
 > **法则 1（边界隔离）**：所有采样概率、专家路由、版本号、额外采样关系**严禁进入 `Environment` / `Sandbox`**。环境只收发语义级的 `Action` 和 `Observation`。
 >
-> **法则 2（分级存储）**：按张量体积分为 **Inline 标量层** 与 **Sidecar 引用层（`ProvenanceStore`）**，重张量绝不走控制面拷贝。
+> **法则 2（原生零拷贝优先 + 可选侧车）**：所有 `verl` 原生采样张量（`rollout_log_probs`、`routed_experts`、`rollout_topk_ids`、`rollout_topk_log_probs`、`rollout_support_complete`）对齐后直通写入 `verl` 零拷贝 `TransferQueue`；可选的 `ProvenanceStore` 侧车仅保留给 `TransferQueue` 之外的非 `verl` 自定义调试/大对象。
 >
 > **法则 3（Token-In-Token-Out 严格对齐）**：所有多轮轨迹在 `TrajectoryPacker` 阶段以 `response_ids` 为唯一时间轴基准进行对齐、mask、切片与断言校验。
 
@@ -60,20 +60,26 @@ flowchart LR
 ```
 
 #### 第一层：Rollout 内存态 — `TurnSamplingRecord`（位于 `lego_rl.provenance`）
-每一轮调用 `PolicySamplingClient.sample_turn()` 时，客户端为本次生成分配全局唯一 **`sequence_id`**，并记录：
+每一轮调用 `AbstractPolicyClient.sample_turn()`（如 `VerlPolicyClient`）时，客户端为本次生成分配全局唯一 **`sequence_id`**，并记录：
 
 ```python
 class TurnSamplingRecord(BaseModel):
     sequence_id: str                        # 全局唯一采样事件 ID（类 Tinker sequence_id）
     turn_index: int                         # 本轨迹第几轮
     policy_version: int                     # 生成本轮时的模型权重版本 step
+    min_policy_version: int | None = None   # 跨步异步生成时的最小权重版本
+    max_policy_version: int | None = None   # 跨步异步生成时的最大权重版本
     prompt_token_ids: list[int]             # 输入给推理引擎的精确 token IDs
     gen_token_ids: list[int]                # 推理引擎输出的精确 token IDs
-    rollout_logprobs: list[float] | None    # 原始模型 log π_sampler(y_t | y_<t)
-    sampling_logprobs: list[float] | None   # 经 temp/top-p/top-k 截断后的真实采样分布概率
-    scalar_extras: dict[str, list[float]]   # 其他轻量逐 token 标量，如 {"token_entropy": [...]}
-    provenance_ref: ProvenanceRef | None    # 指向 Sidecar 重张量的轻量引用
-    finish_reason: str
+    rollout_logprobs: list[float] | None = None   # 原始模型 log π_sampler(y_t | y_<t)
+    sampling_logprobs: list[float] | None = None  # 经截断后的采样分布概率（若引擎提供或未截断）
+    scalar_extras: dict[str, list[float]] = {}    # 其他轻量逐 token 标量，如 {"token_entropy": [...]}
+    routed_experts: Any | None = None       # MoE Router Replay 专家索引（多轮增量保留前缀）
+    topk_ids: Any | None = None             # Score Centering 采样器 top-k token IDs [n_gen, K]
+    topk_logprobs: Any | None = None        # Score Centering 采样器 top-k logprobs [n_gen, K]
+    support_complete: Any | None = None     # top-k 是否已覆盖完整截断支撑集 [n_gen]
+    provenance_ref: ProvenanceRef | None = None   # 指向可选 Sidecar 外部对象的轻量引用
+    finish_reason: str = "stop"
 ```
 
 #### 第二层：`verl` 原生零拷贝数据面（`TransferQueue`）与可选 `ProvenanceStore`
@@ -124,7 +130,7 @@ class TurnSamplingRecord(BaseModel):
 - **`lego-rl` 强制规则**：
   1. `ConversationTokenBuilder.append_turn()` 始终保留历史精确 `token_ids`（绝不对过去模型输出做二次重分词），仅对新到达的环境观察做增量 delta 编码；如果模型自身模板（如剥离旧 `<think>`）或 `ContextCompactor` 改写了历史前缀，则返回更新后的 `next_prompt_ids`。
   2. `TrajectoryPacker` 在打包前校验 `new_prompt_ids` 是否严格等于 `prev_prompt_ids + prev_gen_ids + prev_obs_ids`（Prefix Continuity Check）；一旦检测到 prefix 断裂，**立即切分为一条新的 `SubTrajectory`**！
-  3. 同一 episode 产生的多条 `SubTrajectory` 共享同一个 `episode_id`，按 `tq_schema.trajectory_key(uid, session_id, i)` 批量写入 `TransferQueue`（`verl` V1 原生支持单 session 下挂载多条子轨迹）。**关键防偏差约束**：在 GRPO/RLOO 组内归一化时，Advantage **必须先按 `episode_id` 去重在 Episode 级计算一次**，再广播到同一 episode 下的各 `SubTrajectory`，防止被拆分为多段的轨迹在组内 baseline 中被重复加权。
+  3. 同一 episode 产生的多条 `SubTrajectory` 共享同一个 `session_id`（以及 `extra_fields["episode_id"]`），按 `tq_schema.trajectory_key(uid, session_id, i)` 批量写入 `TransferQueue`。**与上游 `verl` V1 的配合说明**：上游 `verl` V1 的 GRPO 多子轨迹路径（`verl/trainer/ppo/v1/utils.py`）原生按 `(uid, session_id)` 聚合：仅取该 session 最后一段子轨迹的分数参与组内 baseline 归一化，再将算出的 Advantage 广播回同一 session 下的所有 `SubTrajectory`（因此开启 Context Compaction 多子轨迹拆分时，推荐使用 `adv_estimator: grpo`；若使用自定义估计器，亦可直接依据 `session_id` 或 `extra_fields["episode_id"]` 做 Episode 级去重）。
   4. `PackedSubTrajectory` 保留每轮的 `TurnSpan(turn_index, start_idx, end_idx, step_reward)` 与 `parent_episode_id` / `branch_turn_index`，当触发长度截断时对所有 `align="response"` 张量、`provenance_spans` 与 `turn_spans` 执行**原子同步切片**并强制断言长度一致。
 
 ### 4.2 场景 B：额外采样（Extra Sampling / Baseline Probes / Tree Branching）
@@ -141,10 +147,13 @@ class TrajectoryRole(str, Enum):
 class TrajectoryMeta(BaseModel):
     episode_id: str
     group_id: str
+    task_id: str
     role: TrajectoryRole = TrajectoryRole.PRIMARY
     parent_episode_id: str | None = None
     branch_turn_index: int | None = None
-    trainable: bool = True            # BASELINE_PROBE 默认设为 False
+    trainable: bool = True            # role=BASELINE_PROBE 时自动默认设为 False
+    status: TrajectoryStatus = TrajectoryStatus.COMPLETED
+    error_detail: str | None = None
 ```
 
 - **传导方式**：

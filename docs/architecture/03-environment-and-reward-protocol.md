@@ -9,10 +9,10 @@
 1. **零训练框架依赖**：编写一个新环境只需要 `lego_rl.env`（纯 Python + `pydantic` / `asyncio`），绝不需要安装 `verl`、`torch`、`vllm` 或 `ray`。
 2. **双部署形态统一抽象**：
    - **In-Process Async Mode**：轻量环境（数学校验、逻辑推理、结构化格式、轻量规则/API 模拟）直接以 Python 协程运行，零网络开销。
-   - **Remote Env Server Mode**：有状态、多语言、重依赖或需要挂载大型沙箱的环境（SWE、Terminal、Browser、OS、数据库）可独立部署为无侵入的 HTTP/gRPC 微服务（类 NeMo-Gym `ResourcesServer`），训练侧通过 `RemoteEnvClient` 无缝调用——**对上层 `GroupRolloutCoordinator` 呈现完全一致的 `Environment` 接口**。
+   - **Remote Env Server Mode**：有状态、多语言、重依赖或需要挂载大型沙箱的环境（SWE、Terminal、Browser、OS、数据库）可独立部署为无侵入的 HTTP REST 微服务（类 NeMo-Gym `ResourcesServer`），训练侧通过 `RemoteEnvClient` 无缝调用——**对上层 `GroupRolloutCoordinator` 呈现完全一致的 `Environment` 接口**。
 3. **支持多样化 Reward 形态**：
    - **Outcome Reward（终态验证）**：轨迹结束后调用 `verify()`，支持单元测试执行、正则/符号数学校验、LLM-as-a-Judge 或多维 Rubric 组合。
-   - **Step / Process Reward（过程奖励）**：每次 `step()` 可返回可选的 `step_reward`（如工具调用语法正确性、中间子目标达成、时间/步数惩罚）。
+   - **Step / Process Reward（过程奖励）**：每次 `step()` 可返回可选的 `step_reward`（默认累加进轨迹总奖励 `rm_scores[-1]`；开启 `lego_rl.rollout.place_step_rewards=True` 时可按 `TurnSpan` 落于各轮末位 token）。
    - **Group-Level Reward（组级对比奖励）**：支持 `EnvGroupBuilder.compute_group_rewards()`（借鉴 Tinker Cookbook），用于需要组内横向比较或共享校验资源的场景（如 pairwise judge、多样性奖励、共享测试编译产物）。
 
 ---
@@ -22,41 +22,53 @@
 ### 2.1 数据契约（Pydantic Schema 概念定义）
 
 ```python
-# 仅作协议设计示意，非最终实现代码
+# 对应 src/lego_rl/env/protocol.py
 
 class TaskSpec(BaseModel):
-    task_id: str                        # 全局唯一任务 ID
-    domain: str                         # 领域标识，如 "terminal_bench", "swe", "math"
-    prompt: list[dict[str, Any]]        # 初始消息列表（system / user）
-    ground_truth: dict[str, Any] = {}   # 仅环境/Verifier可见，严禁泄露给模型
-    sandbox_spec: SandboxSpec | None = None
-    metadata: dict[str, Any] = {}       # 难度、数据源、标签等统计字段
+    task_id: str                                # 全局唯一任务 ID
+    domain: str = "default"                     # 领域标识，如 "terminal_bench", "swe", "math"
+    prompt: list[dict[str, Any]]                # 初始消息列表（system / user）
+    ground_truth: dict[str, Any] = {}           # 仅环境/Verifier可见，严禁泄露给模型
+    sandbox_spec: dict[str, Any] | None = None  # 可选沙箱规格（传给 SandboxSpec.model_validate）
+    metadata: dict[str, Any] = {}               # 难度、数据源、initial_files、setup_command 等
 
 class Observation(BaseModel):
-    messages: list[dict[str, Any]]      # 追加到对话上下文的观察消息（tool / user 角色）
-    raw_content: str | None = None      # 可选原始文本（调试/日志用）
-    attachments: list[dict] = []        # 预留多模态扩展（图片/截图引用）
+    messages: list[dict[str, Any]] = []         # 追加到对话上下文的观察消息（tool / user 角色）
+    raw_content: str | None = None              # 可选原始文本（调试/日志用）
+    attachments: list[dict[str, Any]] = []      # 预留多模态扩展（图片/截图引用）
     info: dict[str, Any] = {}
 
 class Action(BaseModel):
-    raw_text: str                       # 模型本轮解码的原始文本（不含 token_ids/logprobs！）
-    tool_calls: list[ToolCall] = []     # 解析后的结构化工具调用列表
-    stop_reason: str = "stop"           # "stop" | "tool_calls" | "length"
+    model_config = ConfigDict(extra="forbid")
+    raw_text: str                               # 模型本轮解码的原始文本（不含 token_ids/logprobs！）
+    tool_calls: list[ToolCall] = []             # 解析后的结构化工具调用列表
+    stop_reason: Literal["stop", "tool_calls", "length"] = "stop"
 
 class StepResult(BaseModel):
-    observation: Observation
-    step_reward: float = 0.0            # 过程奖励（默认 0.0）
-    done: bool = False                  # 是否终止 episode
-    status: StepStatus = StepStatus.OK  # OK | TASK_ERROR | TIMEOUT | INFRA_ERROR
+    model_config = ConfigDict(allow_inf_nan=False)
+    observation: Observation = Field(default_factory=Observation)
+    step_reward: float = 0.0                    # 过程奖励（默认 0.0）
+    done: bool = False                          # 是否终止 episode
+    status: StepStatus = StepStatus.OK          # OK | TASK_ERROR | TIMEOUT | INFRA_ERROR
     error_detail: str | None = None
-    metrics: dict[str, float] = {}      # 步级诊断指标（如命令耗时、退出码）
+    metrics: dict[str, float] = {}              # 步级诊断指标（如命令耗时、退出码）
 
 class RewardResult(BaseModel):
-    reward: float                       # 主标量奖励（供 RL 算法直接消费）
-    success: bool | None = None         # 可选二值成功标志（用于 Pass@K 统计）
-    components: dict[str, float] = {}   # 分项打分（如 {"tests": 0.8, "format": 0.2}）
-    status: VerifyStatus = VerifyStatus.OK  # OK | INFRA_ERROR | TIMEOUT
-    diagnostics: dict[str, Any] = {}    # 失败日志、测试输出摘要（用于离线归因分析）
+    model_config = ConfigDict(allow_inf_nan=False)
+    reward: float                               # 主标量奖励（供 RL 算法直接消费）
+    success: bool | None = None                 # 可选二值成功标志（用于 Pass@K 统计）
+    components: dict[str, float] = {}           # 分项打分（如 {"tests": 0.8, "format": 0.2}）
+    status: VerifyStatus = VerifyStatus.OK      # OK | INFRA_ERROR | TIMEOUT
+    diagnostics: dict[str, Any] = {}            # 失败日志、测试输出摘要（用于离线归因分析）
+
+class TrajectorySummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    task_id: str
+    messages: list[dict[str, Any]] = []
+    final_text: str = ""
+    num_turns: int = 0
+    step_rewards: list[float] = []
+    metadata: dict[str, Any] = {}
 ```
 
 > **架构红线**：注意 `Action` 中**故意不包含** `token_ids`、`logprobs`、`routed_experts` 或 `policy_version`。所有与模型内部概率和分词相关的信息全部留在 `lego-rl` 的 Bridge/Provenance 层，环境永远只看业务语义。
@@ -81,9 +93,9 @@ class Environment(ABC):
     async def verify(self, trajectory_summary: TrajectorySummary) -> RewardResult:
         """轨迹结束后执行最终验证与打分（如跑隐藏单元测试、校验最终状态）。"""
 
-    @abstractmethod
     async def close(self) -> None:
-        """幂等释放资源（归还/销毁沙箱、清理临时 Session 状态）。无论成功失败都必须被调用。"""
+        """幂等释放资源（归还/销毁沙箱、清理临时 Session 状态）。纯内存无状态环境默认空实现即可。"""
+        return None
 ```
 
 ### 2.3 组级工厂接口：`EnvGroupBuilder`（借鉴 Tinker Cookbook）
@@ -101,11 +113,11 @@ class EnvGroupBuilder(ABC):
     async def compute_group_rewards(
         self,
         task: TaskSpec,
-        results: list[RewardResult],
-        summaries: list[TrajectorySummary],
+        results: Sequence[RewardResult],
+        summaries: Sequence[TrajectorySummary],
     ) -> list[RewardResult]:
         """可选钩子：默认直接透传单条 RewardResult；可覆写实现 Pairwise Judge 或多样性加成。"""
-        return results
+        return list(results)
 ```
 
 ---
@@ -117,13 +129,13 @@ class EnvGroupBuilder(ABC):
 - 环境本身需要挂载远程沙箱集群或重型第三方服务（浏览器、代码库、评测沙箱）；
 - 希望由独立业务团队维护环境与 Verifier 服务，通过标准接口向多个训练任务供数。
 
-### 3.1 HTTP / JSON-RPC 标准端点
+### 3.1 HTTP REST 标准端点
 
-借鉴 NeMo-Gym 的 `seed_session` / `verify` 与会话隔离设计，Remote Env Server 只需暴露 5 个极简 REST（或 gRPC）端点：
+借鉴 NeMo-Gym 的 `seed_session` / `verify` 与会话隔离设计，Remote Env Server 只需暴露 5 个极简 REST 端点：
 
 | 方法与路径 | 功能 | 说明 |
 | :--- | :--- | :--- |
-| `POST /v1/sessions` | 对应 `reset()` | 传入 `TaskSpec` + `seed` + `lease_ttl_s`，创建隔离 Session，返回 `session_id`、`Observation`、`tools_schema`。 |
+| `POST /v1/sessions` | 对应 `reset()` | 传入 `TaskSpec`（或 `task_id`）+ `seed` + `lease_ttl_s`，创建隔离 Session，返回 `session_id`、`observation`、`tools`、`lease_expires_at`、`worker_url`。 |
 | `POST /v1/sessions/{id}/step` | 对应 `step()` | 传入 `Action`，路由至对应 Session 状态执行，返回 `StepResult`。 |
 | `POST /v1/sessions/{id}/verify` | 对应 `verify()` | 传入 `TrajectorySummary`，在服务端隔离状态中运行隐藏测试/校验，返回 `RewardResult`。 |
 | `DELETE /v1/sessions/{id}` | 对应 `close()` | 幂等销毁 Session 并释放底层沙箱。 |
@@ -132,7 +144,7 @@ class EnvGroupBuilder(ABC):
 ### 3.2 并发模型、参数说明与防泄漏机制（Session Lease）
 
 - **1 个远程服务支撑多任务高并发**：单个 `RemoteEnvServer` 进程内部以 `session_id -> _SessionEntry` 隔离并发 rollout，**不需要**为每个任务或每条 rollout 启动独立服务器。关键构造参数：
-  - `max_sessions`（默认 `1024`）：单副本最大并发活跃 session 数，超限返回 HTTP `429` 触发背压；
+  - `max_sessions`（默认 `1024`）：单副本最大并发活跃 session 数（含创建中会话），超限返回 HTTP `503` 触发背压；
   - `default_lease_ttl_s`（默认 `600.0`）：未显式指定时的默认会话租约秒数；
   - `reaper_interval_s`（默认 `5.0`）：后台孤儿清理循环扫描间隔；
   - `max_step_cache_size`（默认 `2`）：每 session 保留的最近 `turn_index` 幂等结果条数上限（防止长对话缓存无限增长）；
@@ -144,19 +156,32 @@ class EnvGroupBuilder(ABC):
 
 ---
 
-## 4. Verifier 与多维打分组合（Composable Verifiers）
+## 4. Verifier 极简契约与自由打分（NeMo-Gym 风格）
 
-参考 NeMo-Gym 的领域 Verifier 实践，`lego_rl.env.verifier` 提供可组合的打分器抽象，避免每个环境重复写样板代码：
+参考 NVIDIA NeMo-Gym `SimpleResourcesServer.verify()` 的设计哲学，`lego_rl.env.verifier` **绝不强加僵化的组合算子 DSL 或绑定特定业务打分公式**，而是只提供统一、零束缚的 `VerifyContext` 与极简 `Verifier` 接口：
+
+```python
+@dataclass(frozen=True)
+class VerifyContext:
+    task: TaskSpec
+    summary: TrajectorySummary
+    state: dict[str, Any] = field(default_factory=dict)
+    sandbox_provider: Any | None = None
+    sandbox_handle: Any | None = None
+
+class Verifier(ABC):
+    @abstractmethod
+    async def verify(self, ctx: VerifyContext) -> RewardResult: ...
+```
+
+任务开发者可以用任意原生 Python 控制流（`if/else`、`asyncio.gather`、权重加总、门控逻辑）自由编写打分函数（`CallableVerifier` 自动兼容单参数 `fn(ctx)` 与双参数 `fn(task, summary)` 的同步/异步函数）：
 
 1. **Deterministic Verifier（确定性验证器）**：
-   - 代码单元测试执行（`pytest` / 退出码 / 通过率）；
-   - 数学等价性校验（SymPy / 符号化简）；
-   - 文件系统 Diff / 目标状态断言（Terminal-Bench 风格 `test.sh`）；
-   - 格式与约束校验（JSON Schema / IFEval）。
-2. **Model-Based Verifier（Judge 验证器）**：
-   - 通过独立异步 Judge Endpoint（与训练 Policy 推理池隔离，避免争抢训练 GPU 显存与吞吐）进行 Rubric 打分，支持高并发批处理与缓存。
-3. **Weighted / Gated Composite Verifier（组合打分器）**：
-   - 支持门控逻辑（例如：格式错误直接归零，测试全过再加代码规范分），并将每一项得分写入 `RewardResult.components`，训练日志自动按维度及按任务域（`aggregate_metrics_by_domain`，借鉴 NeMo-Gym 的分域指标聚合）汇总上报。
+   - 代码单元测试执行（退出码 / 按通过率连续给分）、数学等价性校验、JSON Schema / IFEval 约束、Terminal-Bench 状态断言。
+2. **Model-Based Verifier（独立 Judge 验证器，参考示例 [`examples/verifiers/llm_judge.py`](../../examples/verifiers/llm_judge.py)）**：
+   - 通过独立异步 Judge Endpoint（与训练 Policy 推理池隔离，避免争抢训练 GPU 显存与吞吐）进行 Rubric 打分，保持严格的 `INFRA_ERROR` / `TIMEOUT` 故障隔离。
+3. **分项指标自动汇总**：
+   - 任何任务写入 `RewardResult.components`（如 `{"tests": 0.8, "format": 0.2}`）的细粒度分数，都会通过 `aggregate_metrics` 与 `aggregate_metrics_by_domain` 自动按域汇总上报，无需任何框架侧组合器包装。
 
 ### 4.1 Verifier 与 Rollout 的解耦及防 Reward Hacking 设计
 

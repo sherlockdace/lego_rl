@@ -49,8 +49,9 @@ from lego_rl.bridge.token_builder import (
     TokenizerProtocol,
     ensure_token_builder,
     invoke_append_turn,
+    truncate_prompt_tokens,
 )
-from lego_rl.env.protocol import ToolSchema
+from lego_rl.env.protocol import ToolSchema, tools_to_openai
 from lego_rl.provenance.records import (
     Trajectory,
     TrajectoryMeta,
@@ -74,6 +75,9 @@ class _HarnessSession:
     record_sampling_logprobs: bool = True
     record_stability_info: bool = False
     max_turns: int | None = None
+    max_prompt_tokens: int | None = None
+    max_response_tokens: int | None = None
+    prompt_truncation: str = "left"
     role: TrajectoryRole = TrajectoryRole.PRIMARY
     trainable: bool = True
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -83,6 +87,9 @@ class _HarnessSession:
     last_gen_ids: list[int] = field(default_factory=list)
     last_stop_reason: str = "stop"
     tools: list[ToolSchema] | None = None
+    accumulated_response_tokens: int = 0
+    truncated_by_budget: bool = False
+    last_error: str | None = None
 
 
 class LocalHarnessProxy:
@@ -217,6 +224,9 @@ class LocalHarnessProxy:
         record_sampling_logprobs: bool | None = None,
         record_stability_info: bool | None = None,
         max_turns: int | None = None,
+        max_prompt_tokens: int | None = None,
+        max_response_tokens: int | None = None,
+        prompt_truncation: str = "left",
         role: TrajectoryRole = TrajectoryRole.PRIMARY,
         trainable: bool = True,
     ) -> str:
@@ -243,10 +253,20 @@ class LocalHarnessProxy:
                 self._record_stability_info if record_stability_info is None else record_stability_info
             ),
             max_turns=max_turns,
+            max_prompt_tokens=max_prompt_tokens,
+            max_response_tokens=max_response_tokens,
+            prompt_truncation=prompt_truncation,
             role=role,
             trainable=trainable,
         )
         return sid
+
+    def get_session_diagnostics(self, session_id: str) -> tuple[bool, str | None]:
+        """Return ``(truncated_by_budget, last_error)`` for an active ``session_id``."""
+        sess = self._sessions.get(session_id)
+        if sess is None:
+            return False, None
+        return sess.truncated_by_budget, sess.last_error
 
     async def _delete_session_provenance(self, sess: _HarnessSession) -> None:
         if self._provenance_store is None:
@@ -330,9 +350,14 @@ class LocalHarnessProxy:
         error_detail: str | None = None,
     ) -> Trajectory:
         """Pop ``session_id`` and materialize its captured ``Trajectory``."""
-        sess = self._sessions.pop(session_id, None)
+        sess = self._sessions.get(session_id)
         if sess is None:
             raise KeyError(f"Harness session '{session_id}' not found.")
+        if sess.lock.locked():
+            raise RuntimeError(
+                f"Harness session '{session_id}' has an in-flight turn; use await afinish_session(...)."
+            )
+        self._sessions.pop(session_id, None)
         return self._materialize_session(
             sess,
             reward=reward,
@@ -444,6 +469,15 @@ class LocalHarnessProxy:
                     status_code=400,
                     detail=f"Harness session '{sid}' exceeded max_turns={sess.max_turns}.",
                 )
+            if (
+                sess.max_response_tokens is not None
+                and sess.accumulated_response_tokens >= sess.max_response_tokens
+            ):
+                sess.truncated_by_budget = True
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Harness session '{sid}' reached max_response_tokens={sess.max_response_tokens}.",
+                )
             sess.expires_at = self._clock() + sess.lease_ttl_s
             tools = parse_openai_tools(req.tools) or sess.tools
             sess.tools = tools
@@ -467,48 +501,85 @@ class LocalHarnessProxy:
                         history_messages=req.messages,
                         tools=tools,
                     )
+                    updated_sampling = sess.turns[-1].sampling
+                    if update.trimmed_gen_tokens > 0:
+                        updated_sampling = updated_sampling.trim_trailing_gen_tokens(update.trimmed_gen_tokens)
+                        sess.accumulated_response_tokens -= update.trimmed_gen_tokens
                     sess.turns[-1] = sess.turns[-1].model_copy(
-                        update={"obs_token_ids": update.obs_token_ids}
+                        update={
+                            "sampling": updated_sampling,
+                            "obs_token_ids": update.obs_token_ids,
+                        }
                     )
+                    sess.accumulated_response_tokens += len(update.obs_token_ids)
                     prompt_ids = update.next_prompt_ids
                 else:
                     # External agent rewrote/compacted history -> prefix break triggers SubTrajectory split.
                     prompt_ids = self._token_builder.encode_messages(req.messages, tools=tools)
 
+            if sess.max_prompt_tokens is not None and len(prompt_ids) > sess.max_prompt_tokens:
+                if not sess.turns:
+                    try:
+                        prompt_ids = truncate_prompt_tokens(
+                            prompt_ids,
+                            sess.max_prompt_tokens,
+                            sess.prompt_truncation,
+                        )
+                    except ValueError as exc:
+                        sess.last_error = str(exc)
+                        raise HTTPException(status_code=400, detail=sess.last_error) from exc
+                else:
+                    sess.truncated_by_budget = True
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Harness session '{sid}' exceeded max_prompt_tokens={sess.max_prompt_tokens}.",
+                    )
+
             sampling_params = self._resolve_sampling_params(sess, req)
             turn_index = len(sess.turns)
-            sample_out = await self._policy_client.sample_turn(
-                SamplingRequest(
-                    request_id=sid,
-                    prompt_token_ids=prompt_ids,
-                    sampling_params=sampling_params,
-                    record_rollout_logprobs=sess.record_rollout_logprobs,
-                    record_sampling_logprobs=sess.record_sampling_logprobs,
-                    record_stability_info=sess.record_stability_info,
-                ),
-                turn_index=turn_index,
-            )
+            allow_tools = req.tool_choice != "none"
+            try:
+                sample_out = await self._policy_client.sample_turn(
+                    SamplingRequest(
+                        request_id=sid,
+                        prompt_token_ids=prompt_ids,
+                        messages=list(req.messages),
+                        sampling_params=sampling_params,
+                        record_rollout_logprobs=sess.record_rollout_logprobs,
+                        record_sampling_logprobs=sess.record_sampling_logprobs,
+                        record_stability_info=sess.record_stability_info,
+                        enable_tool_parser=allow_tools,
+                        tools=tools_to_openai(tools) if allow_tools else None,
+                    ),
+                    turn_index=turn_index,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                sess.last_error = f"Policy sampling failed on turn {turn_index}: {exc}"
+                raise HTTPException(status_code=502, detail=sess.last_error) from exc
 
-            action = self._policy_client.to_action(sample_out, tool_parser=self._tool_parser)
+            action = self._policy_client.to_action(
+                sample_out,
+                tool_parser=self._tool_parser if allow_tools else None,
+            )
             assistant_msg: dict[str, Any] = {"role": "assistant", "content": sample_out.text}
             if action.tool_calls:
-                assistant_msg["tool_calls"] = [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {
-                            "name": tc.name,
-                            "arguments": json.dumps(tc.arguments, ensure_ascii=False),
-                        },
-                    }
-                    for tc in action.tool_calls
-                ]
+                assistant_msg["tool_calls"] = [tc.to_openai_dict() for tc in action.tool_calls]
 
+            finish_reason = (
+                "tool_calls"
+                if (action.tool_calls and sample_out.stop_reason == "stop")
+                else sample_out.stop_reason
+            )
             sess.turns.append(TurnEvent(sampling=sample_out.record, done=False))
+            sess.accumulated_response_tokens += len(sample_out.record.gen_token_ids)
+            if sample_out.stop_reason == "length":
+                sess.truncated_by_budget = True
             sess.last_messages = list(req.messages) + [assistant_msg]
             sess.last_prompt_ids = list(sample_out.record.prompt_token_ids)
             sess.last_gen_ids = list(sample_out.record.gen_token_ids)
-            sess.last_stop_reason = sample_out.stop_reason
+            sess.last_stop_reason = finish_reason
 
             completion_id = f"chatcmpl-{sample_out.record.sequence_id}"
             created = int(time.time())
@@ -525,7 +596,7 @@ class LocalHarnessProxy:
                     created=created,
                     model=req.model,
                     assistant_msg=assistant_msg,
-                    finish_reason=sample_out.stop_reason,
+                    finish_reason=finish_reason,
                     usage=usage,
                     include_usage=include_usage,
                 )
@@ -545,7 +616,7 @@ class LocalHarnessProxy:
                     {
                         "index": 0,
                         "message": assistant_msg,
-                        "finish_reason": sample_out.stop_reason,
+                        "finish_reason": finish_reason,
                     }
                 ],
                 "usage": usage,
@@ -587,7 +658,8 @@ class LocalHarnessProxy:
             req: ChatCompletionRequest,
             x_lego_session_id: str | None = Header(default=None),
         ) -> Any:
-            sid = x_lego_session_id or req.extra_body.get("session_id")
+            extra_sid = (req.model_extra or {}).get("session_id")
+            sid = x_lego_session_id or req.session_id or req.extra_body.get("session_id") or extra_sid
             return await self._handle_chat_completion(sid, req)
 
         @app.post("/sessions/{session_id}/v1/chat/completions")

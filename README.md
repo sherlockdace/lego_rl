@@ -6,14 +6,17 @@ English | [简体中文](README_CN.md)
 
 `lego-rl` is a lightweight, composable integration layer designed to cleanly fuse **completely decoupled RL environments and large-scale execution sandboxes** with the **latest `verl` training runtime**—without forking `verl`, duplicating RL training algorithms, or sacrificing Token-In-Token-Out (TITO) fidelity.
 
-> **Project Status**: Phases 0–3 are implemented and verified by **107 pure-CPU unit/contract tests** plus **11 real-GPU `verl` V1 E2E tests** (FSDP2 & Megatron-Core, SGLang, `sync` & `separate_async`, external CLI SSE harness, fault/straggler resilience, and live `EvalRunner` + `LLMJudgeVerifier`). New users should start with [`docs/guides/quickstart-and-env-guide.md`](docs/guides/quickstart-and-env-guide.md).
+> **Project Status**: Phases 0–3 are fully implemented and verified by a fast pure-CPU unit/contract suite (`uv run pytest`, <7s) plus an opt-in **real-GPU smoke suite** ([`tests/test_gpu_verl_e2e.py`](tests/test_gpu_verl_e2e.py): live SGLang `EvalRunner` + SSE `LocalHarnessProxy` + `LLMJudgeVerifier`, and multi-domain `verl` V1 `separate_async` GRPO + `TransferQueue`). New users should start with [`docs/guides/quickstart-and-env-guide.md`](docs/guides/quickstart-and-env-guide.md) *(docs in Chinese)*.
 
 ---
 
 ## Quick Start
 
 ```bash
-# 1. Install core dependencies (Python >= 3.12, uv-native)
+git clone https://github.com/sherlockdace/lego_rl.git
+cd lego_rl
+
+# 1. Install core dependencies (Python >= 3.12, uv-native, zero torch/verl/ray required)
 uv sync
 
 # 2. Run the full pure-CPU unit & contract test suite
@@ -28,7 +31,7 @@ uv sync --extra verl     # Upstream verl V1 training runtime integration
 - **1. 5-Minute Onboarding & Quickstart**: [`docs/guides/quickstart-and-env-guide.md`](docs/guides/quickstart-and-env-guide.md)
 - **2. Adapting Your Own Env, Harness, Service & Sandbox**: [`docs/guides/custom-integration-guide.md`](docs/guides/custom-integration-guide.md)
 - **3. Configuration & Concepts Reference**: [`docs/guides/configuration-reference.md`](docs/guides/configuration-reference.md)
-- **Examples Catalog (Environments & Recipes)**: [`examples/README.md`](examples/README.md) ([`deepcoder`](examples/environments/deepcoder/), [`harness_coding`](examples/environments/harness_coding/), [`python_bugfix`](examples/environments/python_bugfix/))
+- **Examples Catalog (Environments, Verifiers & Recipes)**: [`examples/README.md`](examples/README.md) ([`calculator_math`](examples/environments/calculator_math/), [`deepcoder`](examples/environments/deepcoder/), [`python_bugfix`](examples/environments/python_bugfix/), [`terminal_bench`](examples/environments/terminal_bench/), [`harness_coding`](examples/environments/harness_coding/))
 - **Multi-Domain Offline API Eval Recipe**: [`examples/recipes/eval_openai_api.py`](examples/recipes/eval_openai_api.py)
 - **`verl` V1 Multi-Domain Training Recipe**: [`examples/recipes/verl_v1_grpo_multi_domain.yaml`](examples/recipes/verl_v1_grpo_multi_domain.yaml)
 
@@ -59,7 +62,7 @@ flowchart TB
     subgraph BRIDGE["lego-rl Bridge & Provenance Plane"]
         Adapter["LegoAgentLoopManager\n(verl agent_loop_manager_class)"]
         Coord["GroupRolloutCoordinator (EnvGroupBuilder + Straggler Control)"]
-        Policy["PolicySamplingClient (TITO + Metadata Passthrough)"]
+        Policy["AbstractPolicyClient / VerlPolicyClient\n(TITO + Metadata Passthrough)"]
         Packer["TrajectoryPacker (Mask Align + SubTrajectory Split)"]
     end
 
@@ -84,7 +87,7 @@ flowchart TB
 
 ### Key Design Highlights
 
-- **Zero-Dependency Environment Layer (`lego_rl.env`)**: Inspired by **NeMo-Gym** (`ResourcesServer` + `/verify`) and **Tinker Cookbook** (`Env` / `EnvGroupBuilder`). Zero `verl` or `torch` dependencies—supports both in-process async environments and remote HTTP/gRPC Env Servers. Write once; run locally for unit tests, offline evals, and large-scale RL training.
+- **Zero-Dependency Environment Layer (`lego_rl.env`)**: Inspired by **NeMo-Gym** (`ResourcesServer` + `/verify`) and **Tinker Cookbook** (`Env` / `EnvGroupBuilder`). Zero `verl` or `torch` dependencies—supports both in-process async environments and remote HTTP REST Env Servers (`RemoteEnvServer`). Write once; run locally for unit tests, offline evals, and large-scale RL training.
 - **Lossless Rollout Provenance Passthrough (`lego_rl.provenance`)**: Keeps sampling control on the `verl` side and all RL loss/advantage math inside `verl`. Aligns per-token scalars (`rollout_logprobs`, `sampling_logprobs`, `token_policy_versions`) and native `verl` tensors directly into `TransferQueue`, while keeping `Environment` 100% unaware of training internals.
 - **Safe Multi-Turn & Extra Sampling (`lego_rl.bridge`)**: Enforces strict TITO alignment, automatic `SubTrajectory` splitting on context compaction, `TrajectoryGroup` modeling for extra/probe rollouts, group straggler timeouts, and strict **`INFRA_ERROR` isolation** (infrastructure failures are never turned into `reward = 0.0`).
 - **Pluggable Sandbox Management (`lego_rl.sandbox`)**: Defines a 5-primitive `SandboxProvider` SPI. Ships with **Harbor** as the Stage 1 default for rapid onboarding and Terminal-Bench compatibility, while allowing seamless migration to stateless code pools and physically isolated **K8s WarmPool Brokers** at 2,000–20,000+ concurrency with zero changes to environment code.
@@ -94,18 +97,15 @@ flowchart TB
 
 ## Documentation
 
+*(User guides and architecture specifications under `docs/` are written in Chinese.)*
+
 | Document | Description |
 | :--- | :--- |
 | [`docs/guides/quickstart-and-env-guide.md`](docs/guides/quickstart-and-env-guide.md) | **1. Beginner Onboarding & Quickstart**: 5-minute pure-CPU setup, 4 integration patterns overview, and `verl` V1 launch basics |
 | [`docs/guides/custom-integration-guide.md`](docs/guides/custom-integration-guide.md) | **2. Custom Env, Harness, Service & Sandbox Playbook**: Custom `Environment`/`EnvGroupBuilder` (`custom_group`), 5-endpoint REST spec for non-Python services, `LocalHarnessProxy` & `SubprocessAgentHarness` (CLI SSE), custom `SandboxProvider` SPI + `WarmPoolBroker`, and custom `Verifier`/Judge |
 | [`docs/guides/configuration-reference.md`](docs/guides/configuration-reference.md) | **3. Configuration & Concepts Reference**: Complete parameter dictionary for `lego_rl.*` & `verl` V1 (GRPO+TIS / Megatron / Score Centering), concurrency model, and Parquet schema |
-| [`docs/architecture/01-research-and-landscape.md`](docs/architecture/01-research-and-landscape.md) | Research synthesis (`verl`, `uni-agent`, `NeMo-Gym`, `Tinker`, `MAI-2 Rocket`, `Harbor`), hypothesis validation, and Borrow-vs-Skip boundaries |
-| [`docs/architecture/02-system-architecture.md`](docs/architecture/02-system-architecture.md) | Three-plane architecture, end-to-end sequence flow, package dependency rules, straggler control, and `infra_error` isolation |
-| [`docs/architecture/03-environment-and-reward-protocol.md`](docs/architecture/03-environment-and-reward-protocol.md) | Decoupled `Environment`, `EnvGroupBuilder`, `Remote Env Server` protocol, and composable `Verifier` / reward design |
-| [`docs/architecture/04-sampling-provenance-and-algorithms.md`](docs/architecture/04-sampling-provenance-and-algorithms.md) | Lossless rollout provenance passthrough, `TransferQueue` native tensor alignment, TITO alignment, and context compaction splitting |
-| [`docs/architecture/05-sandbox-management.md`](docs/architecture/05-sandbox-management.md) | Tiered execution model, Harbor evaluation & adapter design, `SandboxProvider` SPI, and large-scale K8s WarmPool governance |
-| [`docs/architecture/06-verl-integration-and-roadmap.md`](docs/architecture/06-verl-integration-and-roadmap.md) | New `verl` integration hooks, optional external harness proxy, configuration model, and Phase 0–3 roadmap |
-| [`AGENTS.md`](AGENTS.md) | Engineering invariants, dependency red lines, and workflow rules for contributors and AI agents |
+| [`docs/README.md`](docs/README.md) | **Full Documentation Index**: Complete catalog of user guides (`docs/guides/`) and architecture specs (`docs/architecture/01..06`) |
+| [`AGENTS.md`](AGENTS.md) | Engineering invariants, dependency red lines, GPU E2E test execution, and workflow rules for contributors and AI agents |
 
 ---
 
@@ -113,5 +113,5 @@ flowchart TB
 
 - **Phase 0 (Done) — Pure-CPU Contracts & Core Bridge**: `lego_rl.env`, `lego_rl.provenance`, `lego_rl.bridge`, mock policy/env tests, and import-boundary checks.
 - **Phase 1 (Done) — `verl` V1 Adapter, Harbor & Offline Eval**: `LegoAgentLoopManager` (`TransferQueue`/`tq_schema`), `VerlPolicyClient` (TITO), `VerlContinuousTokenBuilder`, `HarborSandboxProvider`, `LocalHarnessProxy`, `EvalRunner`, and `OpenAIPolicyClient`.
-- **Phase 2 (Done) — Native Multi-Turn Tensor Passthrough & Production Verifiers**: Aligned passthrough of `verl` native `routed_experts` and multi-turn `rollout_topk_*` tensors into `TransferQueue` (zero algorithm code), `CleanRoomCodingEnvironment` / `CleanRoomArtifactVerifier`, and async `LLMJudgeVerifier`.
+- **Phase 2 (Done) — Native Multi-Turn Tensor Passthrough & Composable Mechanism Bricks**: Aligned passthrough of `verl` native `routed_experts` and multi-turn `rollout_topk_*` tensors into `TransferQueue` (zero algorithm code), `ToolEnvironment` (`@tool`), `SandboxEnvironment`, policy-free two-stage `CleanRoomVerifier`, and example `LLMJudgeVerifier`.
 - **Phase 3 (Done) — Production-Scale Sandbox Fleet**: `StatelessCodePoolProvider` (SandboxFusion Tier-1), `WarmPoolBroker` / `WarmPoolSandboxProvider` (pre-warming, prefetch, backpressure, lease reaper, Prometheus `/metrics`), and hardened `K8sSandboxProvider` (gVisor/Kata + default-deny egress).

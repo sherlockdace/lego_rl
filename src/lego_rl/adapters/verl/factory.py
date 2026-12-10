@@ -1,18 +1,23 @@
 """Hydra-driven default worker factory for ``LegoAgentLoopManager``.
 
 Reads standard ``verl`` V1 config sections (``actor_rollout_ref.rollout``,
-``actor_rollout_ref.model``) together with the optional ``lego_rl`` section to
-construct either production Ray ``LegoRolloutWorker`` actors or pure-CPU local
-workers for unit/integration tests.
+``actor_rollout_ref.model``, ``data``) together with the domain-agnostic
+``lego_rl`` section to construct Ray or local ``LegoRolloutWorker`` instances.
+
+Supports 4 universal environment wiring modes (zero hardcoded task types):
+- ``custom``       : ``factory: <module.create_env>`` -> ``DefaultEnvGroupBuilder``
+- ``custom_group`` : ``factory: <module.create_group_builder>`` -> ``EnvGroupBuilder``
+- ``remote_http``  : ``endpoint: http://...`` -> ``RemoteEnvGroupBuilder``
+- ``harness``      : ``harness: <module.create_harness>`` -> ``HarnessEnvironment``
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import importlib
 import inspect
-import uuid
-from collections.abc import Mapping
 from typing import Any
+import uuid
 
 from lego_rl.adapters.verl.converter import VerlTrajectoryConverter
 from lego_rl.adapters.verl.llm_client import VerlContinuousTokenBuilder, VerlPolicyClient
@@ -25,18 +30,16 @@ from lego_rl.bridge.coordinator import RolloutConfig
 from lego_rl.bridge.harness_runner import HarnessEnvironment
 from lego_rl.bridge.packer import TrajectoryPacker
 from lego_rl.bridge.policy_client import HermesToolParser
-from lego_rl.env.examples import CalculatorMathEnv
+from lego_rl.bridge.rollout_logger import RolloutDebugConfig, RolloutJsonlLogger
 from lego_rl.env.protocol import DefaultEnvGroupBuilder, EnvGroupBuilder
 from lego_rl.env.registry import EnvRegistry
 from lego_rl.env.server import RemoteEnvGroupBuilder
 from lego_rl.provenance.store import MemoryProvenanceStore
-from lego_rl.sandbox.clean_room import CleanRoomCodingEnvironment
 from lego_rl.sandbox.code_pool import StatelessCodePoolProvider
-from lego_rl.sandbox.harbor import HarborSandboxProvider, HarborTaskEnvironment
+from lego_rl.sandbox.harbor import HarborSandboxProvider
 from lego_rl.sandbox.k8s import K8sSandboxProvider
 from lego_rl.sandbox.spi import LocalSubprocessSandboxProvider, SandboxProvider
 from lego_rl.sandbox.warm_pool import WarmPoolSandboxProvider
-
 
 _MISSING = object()
 
@@ -74,7 +77,10 @@ def _cfg_get(obj: Any, key: str, default: Any = None, *, preserve_none: bool = F
 
 
 def _import_symbol(fqn: str) -> Any:
-    module_path, attr_name = fqn.rsplit(".", 1)
+    if ":" in fqn:
+        module_path, attr_name = fqn.split(":", 1)
+    else:
+        module_path, attr_name = fqn.rsplit(".", 1)
     return getattr(importlib.import_module(module_path), attr_name)
 
 
@@ -152,6 +158,104 @@ def build_rollout_configs_from_verl_config(config: Any) -> tuple[RolloutConfig, 
     return train_cfg, val_cfg
 
 
+def _apply_rollout_overrides(
+    base_cfg: RolloutConfig,
+    override_cfg: Any,
+    *,
+    is_val: bool = False,
+) -> RolloutConfig:
+    """Overlay per-domain ``rollout`` overrides onto ``base_cfg``."""
+    if override_cfg is None:
+        return base_cfg
+
+    updates: dict[str, Any] = {}
+    int_fields = ("max_turns", "infra_error_retries", "max_prompt_tokens", "max_response_tokens", "max_staleness")
+    float_fields = (
+        "reset_timeout_s",
+        "step_timeout_s",
+        "verify_timeout_s",
+        "episode_timeout_s",
+        "infra_retry_backoff_s",
+    )
+    for key in int_fields:
+        if _cfg_has(override_cfg, key):
+            raw = _cfg_get(override_cfg, key, None, preserve_none=True)
+            updates[key] = int(raw) if raw is not None else None
+    for key in float_fields:
+        if _cfg_has(override_cfg, key):
+            raw = _cfg_get(override_cfg, key, None)
+            if raw is not None:
+                updates[key] = float(raw)
+
+    if not is_val:
+        if _cfg_has(override_cfg, "group_size"):
+            updates["group_size"] = int(_cfg_get(override_cfg, "group_size"))
+        if _cfg_has(override_cfg, "min_group_size"):
+            raw_min = _cfg_get(override_cfg, "min_group_size", None, preserve_none=True)
+            updates["min_group_size"] = int(raw_min) if raw_min is not None else None
+        if _cfg_has(override_cfg, "oversample_size"):
+            raw_over = _cfg_get(override_cfg, "oversample_size", None, preserve_none=True)
+            updates["oversample_size"] = int(raw_over) if raw_over is not None else None
+        if _cfg_has(override_cfg, "baseline_probe_count"):
+            updates["baseline_probe_count"] = int(_cfg_get(override_cfg, "baseline_probe_count", 0))
+
+        sp = dict(base_cfg.sampling_params)
+        sp_changed = False
+        for sp_key, cast_fn in (("temperature", float), ("top_p", float), ("top_k", int)):
+            if _cfg_has(override_cfg, sp_key):
+                sp[sp_key] = cast_fn(_cfg_get(override_cfg, sp_key))
+                sp_changed = True
+        extra_sp = _cfg_get(override_cfg, "sampling_params", None)
+        if isinstance(extra_sp, Mapping) or hasattr(extra_sp, "items"):
+            sp.update(dict(extra_sp.items()))
+            sp_changed = True
+        if sp_changed:
+            updates["sampling_params"] = sp
+
+    return base_cfg.model_copy(update=updates) if updates else base_cfg
+
+
+def build_rollout_debug_config_from_verl_config(config: Any) -> RolloutDebugConfig:
+    """Build ``RolloutDebugConfig`` from ``lego_rl.debug``."""
+    debug_cfg = _cfg_get(_cfg_get(config, "lego_rl"), "debug")
+    if debug_cfg is None:
+        return RolloutDebugConfig()
+    raw_dir = _cfg_get(debug_cfg, "dump_jsonl_dir", None)
+    raw_file = _cfg_get(debug_cfg, "file_path", None)
+    raw_max_rec = _cfg_get(debug_cfg, "max_records", None)
+    return RolloutDebugConfig(
+        dump_jsonl_dir=str(raw_dir) if raw_dir else None,
+        file_path=str(raw_file) if raw_file else None,
+        sample_rate=float(_cfg_get(debug_cfg, "sample_rate", 0.05)),
+        always_log_errors=bool(_cfg_get(debug_cfg, "always_log_errors", True)),
+        always_log_unsuccessful=bool(_cfg_get(debug_cfg, "always_log_unsuccessful", False)),
+        include_messages=bool(_cfg_get(debug_cfg, "include_messages", True)),
+        max_message_chars=int(_cfg_get(debug_cfg, "max_message_chars", 16384)),
+        max_records=int(raw_max_rec) if raw_max_rec is not None else None,
+    )
+
+
+def build_domain_rollout_configs_from_verl_config(
+    config: Any,
+    base_train_cfg: RolloutConfig,
+    base_val_cfg: RolloutConfig,
+) -> tuple[dict[str, RolloutConfig], dict[str, RolloutConfig]]:
+    """Build per-domain ``(train_configs, val_configs)`` from ``lego_rl.environments.<domain>.rollout``."""
+    lego_cfg = _cfg_get(config, "lego_rl")
+    multi_envs = _cfg_get(lego_cfg, "environments")
+    domain_train: dict[str, RolloutConfig] = {}
+    domain_val: dict[str, RolloutConfig] = {}
+    if multi_envs is None or not hasattr(multi_envs, "items"):
+        return domain_train, domain_val
+
+    for domain, sub_cfg in multi_envs.items():
+        dom_rollout = _cfg_get(sub_cfg, "rollout", None)
+        if dom_rollout is not None:
+            domain_train[str(domain)] = _apply_rollout_overrides(base_train_cfg, dom_rollout, is_val=False)
+            domain_val[str(domain)] = _apply_rollout_overrides(base_val_cfg, dom_rollout, is_val=True)
+    return domain_train, domain_val
+
+
 def _build_sandbox_provider(sandbox_cfg: Any) -> SandboxProvider:
     provider_type = str(_cfg_get(sandbox_cfg, "provider", "local"))
     if provider_type == "local":
@@ -171,18 +275,72 @@ def _build_sandbox_provider(sandbox_cfg: Any) -> SandboxProvider:
             timeout_s=float(_cfg_get(sandbox_cfg, "timeout_s", 60.0)),
         )
     if provider_type == "k8s":
+        raw_selector = _cfg_get(sandbox_cfg, "node_selector", None)
+        node_selector = (
+            {str(k): str(v) for k, v in raw_selector.items()}
+            if isinstance(raw_selector, Mapping) or hasattr(raw_selector, "items")
+            else None
+        )
         return K8sSandboxProvider(
             namespace=str(_cfg_get(sandbox_cfg, "namespace", "lego-rl-sandboxes")),
             runtime_class_name=str(_cfg_get(sandbox_cfg, "runtime_class_name", "gvisor")),
+            node_selector=node_selector,
             in_cluster=bool(_cfg_get(sandbox_cfg, "in_cluster", False)),
         )
     raise ValueError(f"Unsupported sandbox provider type: {provider_type!r}")
 
 
-def _build_single_group_builder(env_cfg: Any, sandbox_cfg: Any) -> EnvGroupBuilder:
-    env_type = str(_cfg_get(env_cfg, "type", "calculator_math"))
-    if env_type == "calculator_math":
-        return DefaultEnvGroupBuilder(CalculatorMathEnv)
+def _resolve_factory_sandbox_kwargs(
+    target_callable: Any,
+    env_cfg: Any,
+    sandbox_cfg: Any,
+    default_verify_sandbox_cfg: Any = None,
+) -> dict[str, Any]:
+    """Build kwargs for ``target_callable`` (merging ``env_cfg.kwargs`` + sandbox injection)."""
+    params = inspect.signature(target_callable).parameters
+    kwargs: dict[str, Any] = {}
+
+    raw_user_kwargs = _cfg_get(env_cfg, "kwargs", None)
+    if isinstance(raw_user_kwargs, Mapping) or hasattr(raw_user_kwargs, "items"):
+        for k, v in raw_user_kwargs.items():
+            kwargs[str(k)] = v
+
+    if "sandbox_provider" in params and sandbox_cfg is not None:
+        kwargs.setdefault("sandbox_provider", _build_sandbox_provider(sandbox_cfg))
+
+    verify_sandbox_cfg = _cfg_get(env_cfg, "verify_sandbox", default_verify_sandbox_cfg)
+    if "verify_provider" in params and "verify_provider" not in kwargs:
+        if verify_sandbox_cfg is not None:
+            kwargs["verify_provider"] = _build_sandbox_provider(verify_sandbox_cfg)
+        elif "sandbox_provider" in kwargs:
+            kwargs["verify_provider"] = kwargs["sandbox_provider"]
+        elif sandbox_cfg is not None:
+            kwargs["verify_provider"] = _build_sandbox_provider(sandbox_cfg)
+    return kwargs
+
+
+def _infer_env_type(env_cfg: Any) -> str:
+    explicit = _cfg_get(env_cfg, "type", None)
+    if explicit is not None:
+        return str(explicit)
+    if _cfg_get(env_cfg, "harness", None) is not None:
+        return "harness"
+    if _cfg_get(env_cfg, "endpoint", None) is not None:
+        return "remote_http"
+    if _cfg_get(env_cfg, "factory", None) is not None:
+        return "custom"
+    raise ValueError(
+        "lego_rl environment config must specify 'type' ('custom' | 'custom_group' | "
+        "'remote_http' | 'harness') or provide 'factory' / 'endpoint' / 'harness'."
+    )
+
+
+def _build_single_group_builder(
+    env_cfg: Any,
+    sandbox_cfg: Any,
+    default_verify_sandbox_cfg: Any = None,
+) -> EnvGroupBuilder:
+    env_type = _infer_env_type(env_cfg)
     if env_type == "remote_http":
         return RemoteEnvGroupBuilder(
             base_url=str(_cfg_get(env_cfg, "endpoint")),
@@ -190,43 +348,11 @@ def _build_single_group_builder(env_cfg: Any, sandbox_cfg: Any) -> EnvGroupBuild
             timeout_s=float(_cfg_get(env_cfg, "timeout_s", 60.0)),
             use_task_id_only=bool(_cfg_get(env_cfg, "use_task_id_only", False)),
         )
-    if env_type == "harbor_task":
-        provider = _build_sandbox_provider(sandbox_cfg)
-        exec_timeout_s = float(_cfg_get(env_cfg, "exec_timeout_s", 30.0))
-        verify_timeout_s = float(_cfg_get(env_cfg, "verify_timeout_s", 120.0))
-        return DefaultEnvGroupBuilder(
-            lambda: HarborTaskEnvironment(
-                provider,
-                exec_timeout_s=exec_timeout_s,
-                verify_timeout_s=verify_timeout_s,
-            )
-        )
-    if env_type == "clean_room_coding":
-        provider = _build_sandbox_provider(sandbox_cfg)
-        verify_sandbox_cfg = _cfg_get(env_cfg, "verify_sandbox", None)
-        verify_provider = (
-            _build_sandbox_provider(verify_sandbox_cfg) if verify_sandbox_cfg is not None else provider
-        )
-        exec_timeout_s = float(_cfg_get(env_cfg, "exec_timeout_s", 30.0))
-        return DefaultEnvGroupBuilder(
-            lambda: CleanRoomCodingEnvironment(
-                provider,
-                verify_provider=verify_provider,
-                exec_timeout_s=exec_timeout_s,
-            )
-        )
     if env_type == "harness":
         harness_factory = _import_symbol(str(_cfg_get(env_cfg, "harness")))
-        params = inspect.signature(harness_factory).parameters
-        kwargs: dict[str, Any] = {}
-        if sandbox_cfg is not None and "sandbox_provider" in params:
-            kwargs["sandbox_provider"] = _build_sandbox_provider(sandbox_cfg)
-        verify_sandbox_cfg = _cfg_get(env_cfg, "verify_sandbox", None)
-        if "verify_provider" in params:
-            if verify_sandbox_cfg is not None:
-                kwargs["verify_provider"] = _build_sandbox_provider(verify_sandbox_cfg)
-            elif "sandbox_provider" in kwargs:
-                kwargs["verify_provider"] = kwargs["sandbox_provider"]
+        kwargs = _resolve_factory_sandbox_kwargs(
+            harness_factory, env_cfg, sandbox_cfg, default_verify_sandbox_cfg
+        )
         enforce_sp = bool(_cfg_get(env_cfg, "enforce_sampling_params", True))
         use_tcp = bool(_cfg_get(env_cfg, "use_tcp_server", True))
         proxy_host = str(_cfg_get(env_cfg, "proxy_host", "127.0.0.1"))
@@ -244,29 +370,35 @@ def _build_single_group_builder(env_cfg: Any, sandbox_cfg: Any) -> EnvGroupBuild
         )
     if env_type == "custom":
         factory = _import_symbol(str(_cfg_get(env_cfg, "factory")))
-        if sandbox_cfg is not None and "sandbox_provider" in inspect.signature(factory).parameters:
-            provider = _build_sandbox_provider(sandbox_cfg)
-            return DefaultEnvGroupBuilder(lambda f=factory, p=provider: f(sandbox_provider=p))
-        return DefaultEnvGroupBuilder(factory)
+        kwargs = _resolve_factory_sandbox_kwargs(factory, env_cfg, sandbox_cfg, default_verify_sandbox_cfg)
+        return DefaultEnvGroupBuilder(lambda f=factory, kw=kwargs: f(**kw))
     if env_type == "custom_group":
         builder_factory = _import_symbol(str(_cfg_get(env_cfg, "factory")))
-        if sandbox_cfg is not None and "sandbox_provider" in inspect.signature(builder_factory).parameters:
-            provider = _build_sandbox_provider(sandbox_cfg)
-            return builder_factory(sandbox_provider=provider)
-        return builder_factory()
-    raise ValueError(f"Unsupported lego_rl.environment.type: {env_type!r}")
+        kwargs = _resolve_factory_sandbox_kwargs(
+            builder_factory, env_cfg, sandbox_cfg, default_verify_sandbox_cfg
+        )
+        return builder_factory(**kwargs)
+    raise ValueError(
+        f"Unsupported lego_rl.environment.type: {env_type!r}. "
+        "Supported universal types: 'custom', 'custom_group', 'remote_http', 'harness'."
+    )
 
 
 def build_env_registry_from_lego_config(lego_cfg: Any) -> tuple[EnvRegistry, str | None]:
     """Construct an ``EnvRegistry`` and default domain name from ``config.lego_rl``."""
     registry = EnvRegistry()
     sandbox_cfg = _cfg_get(lego_cfg, "sandbox")
+    verify_sandbox_cfg = _cfg_get(lego_cfg, "verify_sandbox")
     default_env_name: str | None = None
 
     single_env = _cfg_get(lego_cfg, "environment")
     if single_env is not None:
         domain = str(_cfg_get(single_env, "domain", "default"))
-        builder = _build_single_group_builder(single_env, sandbox_cfg)
+        builder = _build_single_group_builder(
+            single_env,
+            _cfg_get(single_env, "sandbox", sandbox_cfg),
+            verify_sandbox_cfg,
+        )
         registry.register_group_builder(domain, lambda b=builder: b)
         default_env_name = domain
 
@@ -274,14 +406,20 @@ def build_env_registry_from_lego_config(lego_cfg: Any) -> tuple[EnvRegistry, str
     if multi_envs is not None:
         items = multi_envs.items() if hasattr(multi_envs, "items") else ()
         for domain, sub_cfg in items:
-            builder = _build_single_group_builder(sub_cfg, _cfg_get(sub_cfg, "sandbox", sandbox_cfg))
+            builder = _build_single_group_builder(
+                sub_cfg,
+                _cfg_get(sub_cfg, "sandbox", sandbox_cfg),
+                verify_sandbox_cfg,
+            )
             registry.register_group_builder(str(domain), lambda b=builder: b, overwrite=True)
             if default_env_name is None:
                 default_env_name = str(domain)
 
     if default_env_name is None:
-        registry.register_env("default", CalculatorMathEnv)
-        default_env_name = "default"
+        raise ValueError(
+            "config.lego_rl must configure at least one environment under "
+            "`lego_rl.environment` or `lego_rl.environments`."
+        )
 
     return registry, default_env_name
 
@@ -295,12 +433,16 @@ def _create_single_worker(
 ) -> LegoRolloutWorker:
     lego_cfg = _cfg_get(config, "lego_rl")
     train_cfg, val_cfg = build_rollout_configs_from_verl_config(config)
+    domain_train_cfgs, domain_val_cfgs = build_domain_rollout_configs_from_verl_config(
+        config, train_cfg, val_cfg
+    )
     registry, default_env_name = build_env_registry_from_lego_config(lego_cfg)
 
     model_cfg = _cfg_get(_cfg_get(config, "actor_rollout_ref"), "model")
     rollout_cfg = _cfg_get(_cfg_get(config, "actor_rollout_ref"), "rollout")
 
     resolved_tokenizer = tokenizer
+    hf_tok: Any | None = None
     verl_tool_parser = None
     fallback_tool_parser = None
 
@@ -309,6 +451,9 @@ def _create_single_worker(
 
         model_path = str(_cfg_get(model_cfg, "path"))
         hf_tok = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+        custom_chat_template = _cfg_get(model_cfg, "custom_chat_template", None)
+        if custom_chat_template is not None:
+            hf_tok.chat_template = str(custom_chat_template)
         hf_model_type = _cfg_get(model_cfg, "model_type", None)
         if hf_model_type is None:
             try:
@@ -328,20 +473,27 @@ def _create_single_worker(
             hf_model_type=str(hf_model_type) if hf_model_type is not None else None,
             chat_template_kwargs=resolved_chat_kwargs,
         )
-        if _cfg_has(lego_cfg, "tool_parser"):
-            parser_name = _cfg_get(lego_cfg, "tool_parser", None, preserve_none=True)
-        else:
-            parser_name = _cfg_get(_cfg_get(rollout_cfg, "multi_turn"), "format")
-        if parser_name:
+
+    if _cfg_has(lego_cfg, "tool_parser"):
+        parser_name = _cfg_get(lego_cfg, "tool_parser", None, preserve_none=True)
+    else:
+        parser_name = _cfg_get(_cfg_get(rollout_cfg, "multi_turn"), "format")
+    if parser_name:
+        tok_for_parser = hf_tok
+        if tok_for_parser is None and hasattr(resolved_tokenizer, "_builder"):
+            tok_for_parser = getattr(resolved_tokenizer._builder, "tokenizer", None)
+        if tok_for_parser is not None:
             try:
                 from verl.experimental.agent_loop.tool_parser import (  # type: ignore[import-not-found]
                     ToolParser as VerlToolParser,
                 )
 
-                verl_tool_parser = VerlToolParser.get_tool_parser(str(parser_name), hf_tok)
+                verl_tool_parser = VerlToolParser.get_tool_parser(str(parser_name), tok_for_parser)
             except (ImportError, ValueError):
                 if str(parser_name) == "hermes":
                     fallback_tool_parser = HermesToolParser()
+        elif str(parser_name) == "hermes":
+            fallback_tool_parser = HermesToolParser()
 
     prov_cfg = _cfg_get(lego_cfg, "provenance")
     prov_store = (
@@ -354,12 +506,13 @@ def _create_single_worker(
         resolved_tokenizer,
         verl_tool_parser=verl_tool_parser,
         provenance_store=prov_store,
-        # Preserve special tokens only when a text-based fallback tool parser (e.g. Hermes)
-        # needs tags like <tool_call>; otherwise strip trailing EOS/im_end tokens cleanly.
         skip_special_tokens=fallback_tool_parser is None,
     )
-    max_resp = _cfg_get(rollout_cfg, "response_length", None)
-    packer = TrajectoryPacker(max_response_tokens=int(max_resp) if max_resp else None)
+    packer = TrajectoryPacker(max_response_tokens=train_cfg.max_response_tokens)
+    lego_rollout = _cfg_get(lego_cfg, "rollout")
+    place_step_rewards = bool(_cfg_get(lego_rollout, "place_step_rewards", False))
+    debug_cfg = build_rollout_debug_config_from_verl_config(config)
+    rollout_logger = RolloutJsonlLogger(debug_cfg) if debug_cfg.enabled else None
     backend = tq_backend if tq_backend is not None else VerlTransferQueueBackend()
 
     return LegoRolloutWorker(
@@ -368,12 +521,15 @@ def _create_single_worker(
         tq_backend=backend,
         rollout_config=train_cfg,
         val_rollout_config=val_cfg,
+        domain_rollout_configs=domain_train_cfgs,
+        domain_val_rollout_configs=domain_val_cfgs,
         env_registry=registry,
         default_env_name=default_env_name,
         provenance_store=prov_store,
         tool_parser=fallback_tool_parser,
         packer=packer,
-        converter=VerlTrajectoryConverter(),
+        converter=VerlTrajectoryConverter(place_step_rewards=place_step_rewards),
+        rollout_logger=rollout_logger,
     )
 
 
@@ -385,6 +541,9 @@ class _RayLegoRolloutWorkerImpl:
 
     async def generate_sequences(self, batch: Any) -> None:
         await self._worker.generate_sequences(batch)
+
+    async def aclose(self) -> None:
+        await self._worker.aclose()
 
 
 _RAY_WORKER_ACTOR_CLS: Any | None = None

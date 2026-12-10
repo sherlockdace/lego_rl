@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
@@ -58,11 +59,13 @@ class MemoryProvenanceStore(ProvenanceStore):
         default_ttl_s: float = 1800.0,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        if default_ttl_s <= 0:
-            raise ValueError(f"default_ttl_s must be positive, got {default_ttl_s}")
+        if not (math.isfinite(default_ttl_s) and default_ttl_s > 0):
+            raise ValueError(f"default_ttl_s must be finite and positive, got {default_ttl_s}")
         self._default_ttl_s = default_ttl_s
         self._clock = clock
         self._entries: dict[str, _StoredEntry] = {}
+        self._gc_interval_s = min(default_ttl_s, 30.0)
+        self._next_gc_ts: float | None = None
 
     @property
     def size(self) -> int:
@@ -78,9 +81,15 @@ class MemoryProvenanceStore(ProvenanceStore):
         ttl_s: float | None = None,
     ) -> ProvenanceRef:
         ttl = self._default_ttl_s if ttl_s is None else ttl_s
-        if ttl <= 0:
-            raise ValueError(f"ttl_s must be positive, got {ttl}")
-        expires_at = self._clock() + ttl
+        if not (math.isfinite(ttl) and ttl > 0):
+            raise ValueError(f"ttl_s must be finite and positive, got {ttl}")
+        now = self._clock()
+        if self._next_gc_ts is None:
+            self._next_gc_ts = now + self._gc_interval_s
+        elif now >= self._next_gc_ts:
+            await self.gc_expired()
+            self._next_gc_ts = now + self._gc_interval_s
+        expires_at = now + ttl
         ref = ProvenanceRef(
             sequence_id=sequence_id,
             backend="memory",
@@ -93,11 +102,23 @@ class MemoryProvenanceStore(ProvenanceStore):
         return ref
 
     async def get(self, ref: ProvenanceRef) -> dict[str, Any] | None:
+        if ref.backend != "memory":
+            return None
+        now = self._clock()
+        if ref.expires_at_ts <= now:
+            self._entries.pop(ref.sequence_id, None)
+            return None
         entry = self._entries.get(ref.sequence_id)
         if entry is None:
             return None
-        if entry.ref.expires_at_ts <= self._clock():
+        if entry.ref.expires_at_ts <= now:
             self._entries.pop(ref.sequence_id, None)
+            return None
+        if (
+            entry.ref.object_key != ref.object_key
+            or entry.ref.policy_version != ref.policy_version
+            or entry.ref.schema_name != ref.schema_name
+        ):
             return None
         return entry.payload
 

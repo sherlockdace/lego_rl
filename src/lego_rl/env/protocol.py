@@ -22,6 +22,17 @@ class ToolCall(BaseModel):
     name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
 
+    def to_openai_dict(self) -> dict[str, Any]:
+        """Serialize this tool call into OpenAI ``assistant.tool_calls`` wire format."""
+        return {
+            "id": self.id,
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "arguments": json.dumps(self.arguments, ensure_ascii=False),
+            },
+        }
+
 
 class ToolSchema(BaseModel):
     """JSON-Schema declaration of a tool exposed by an environment."""
@@ -51,6 +62,8 @@ def tools_to_openai(tools: Sequence[ToolSchema] | None) -> list[dict[str, Any]] 
 
 def parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
     """Normalize raw JSON-string or mapping tool arguments into a plain ``dict``."""
+    if raw_args is None:
+        return {}
     if isinstance(raw_args, str):
         stripped = raw_args.strip()
         if not stripped:
@@ -61,6 +74,8 @@ def parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
             return {"raw": raw_args}
     else:
         parsed = raw_args
+    if parsed is None:
+        return {}
     return parsed if isinstance(parsed, dict) else {"value": parsed}
 
 
@@ -116,6 +131,8 @@ class StepStatus(str, Enum):
 class StepResult(BaseModel):
     """Return contract of ``Environment.step()``."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     observation: Observation = Field(default_factory=Observation)
     step_reward: float = 0.0
     done: bool = False
@@ -135,6 +152,8 @@ class VerifyStatus(str, Enum):
 class RewardResult(BaseModel):
     """Structured reward and diagnostic payload returned by ``verify()``."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     reward: float
     success: bool | None = None
     components: dict[str, float] = Field(default_factory=dict)
@@ -148,6 +167,8 @@ class TrajectorySummary(BaseModel):
     Contains only business-level messages and rewards—never token IDs or
     sampling probabilities.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     task_id: str
     messages: list[dict[str, Any]] = Field(default_factory=list)
@@ -176,9 +197,12 @@ class Environment(ABC):
     async def verify(self, trajectory_summary: TrajectorySummary) -> RewardResult:
         """Compute terminal verifiable reward after the rollout finishes."""
 
-    @abstractmethod
     async def close(self) -> None:
-        """Idempotently release resources (sandboxes, sessions, temp files)."""
+        """Idempotently release resources (sandboxes, sessions, temp files).
+
+        Defaults to a no-op for stateless pure-Python environments.
+        """
+        return None
 
 
 class EnvGroupBuilder(ABC):
@@ -191,11 +215,11 @@ class EnvGroupBuilder(ABC):
     async def compute_group_rewards(
         self,
         task: TaskSpec,
-        results: list[RewardResult],
-        summaries: list[TrajectorySummary],
+        results: Sequence[RewardResult],
+        summaries: Sequence[TrajectorySummary],
     ) -> list[RewardResult]:
         """Optional hook for group-level reward adjustments (e.g. pairwise judge)."""
-        return results
+        return list(results)
 
 
 class DefaultEnvGroupBuilder(EnvGroupBuilder):

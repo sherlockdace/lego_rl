@@ -18,17 +18,19 @@ from lego_rl.env.protocol import ToolSchema, parse_tool_arguments
 class ChatCompletionRequest(BaseModel):
     """OpenAI-compatible ``/v1/chat/completions`` request payload."""
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="allow")
 
     model: str = "lego-rl-policy"
     messages: list[dict[str, Any]]
     tools: list[dict[str, Any]] | None = None
+    tool_choice: Any = None
     temperature: float | None = None
     top_p: float | None = None
     max_tokens: int | None = None
     max_completion_tokens: int | None = None
     stream: bool = False
     stream_options: dict[str, Any] | None = None
+    session_id: str | None = None
     extra_body: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -140,11 +142,19 @@ def build_sse_chunks(
         "model": model,
         "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
     }
-    if include_usage:
-        final_chunk["usage"] = usage
-
-    return [
+    frames = [
         f"data: {json.dumps(first_chunk, ensure_ascii=False)}\n\n",
         f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n",
-        "data: [DONE]\n\n",
     ]
+    if include_usage:
+        usage_chunk: dict[str, Any] = {
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [],
+            "usage": usage,
+        }
+        frames.append(f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n")
+    frames.append("data: [DONE]\n\n")
+    return frames

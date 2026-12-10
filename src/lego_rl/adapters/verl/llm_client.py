@@ -7,6 +7,7 @@ so pure-CPU contract tests run cleanly without GPU dependencies installed.
 
 from __future__ import annotations
 
+import inspect
 import uuid
 from typing import Any, Literal
 
@@ -33,6 +34,26 @@ def _is_untruncated_sampling(sampling_params: dict[str, Any]) -> bool:
     top_p = sampling_params.get("top_p", 1.0)
     top_k = sampling_params.get("top_k", -1)
     return float(top_p) >= 1.0 and (top_k is None or int(top_k) <= 0)
+
+
+def _convert_tools_for_verl_parser(raw_tools: list[dict[str, Any]] | None) -> list[Any] | None:
+    """Convert OpenAI tool dicts into ``verl`` ``OpenAIFunctionToolSchema`` instances when available."""
+    if not raw_tools:
+        return None
+    try:
+        from verl.experimental.agent_loop.tools.schemas import (  # type: ignore[import-not-found]
+            OpenAIFunctionToolSchema,
+        )
+
+        converted: list[Any] = []
+        for item in raw_tools:
+            try:
+                converted.append(OpenAIFunctionToolSchema.model_validate(item))
+            except Exception:
+                continue
+        return converted or None
+    except ImportError:
+        return raw_tools
 
 
 def _convert_verl_function_calls(fn_calls: Any) -> list[ToolCall]:
@@ -85,6 +106,13 @@ class VerlPolicyClient(AbstractPolicyClient):
         else:
             params.pop("logprobs", None)
 
+        use_tool_parser = self._verl_tool_parser is not None and request.enable_tool_parser
+        if use_tool_parser:
+            parser_stops = list(getattr(self._verl_tool_parser, "stop_token_ids", None) or [])
+            if parser_stops:
+                existing_stops = list(params.get("stop_token_ids") or [])
+                params["stop_token_ids"] = list(dict.fromkeys([*existing_stops, *parser_stops]))
+
         output = await self._llm_client.generate(
             request_id=request.request_id,
             prompt_ids=list(request.prompt_token_ids),
@@ -129,6 +157,26 @@ class VerlPolicyClient(AbstractPolicyClient):
         support_complete = extra_fields.get("response_support_complete")
 
         sequence_id = f"{request.request_id}:t{turn_index}:{uuid.uuid4().hex[:8]}"
+        stop_reason = _normalize_stop_reason(getattr(output, "stop_reason", None))
+        tool_calls: list[ToolCall] = []
+        if use_tool_parser and self._verl_tool_parser is not None:
+            extract_fn = self._verl_tool_parser.extract_tool_calls
+            extract_params = inspect.signature(extract_fn).parameters
+            supports_tools = "tools" in extract_params or any(
+                p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+                for p in extract_params.values()
+            )
+            if supports_tools and request.tools:
+                verl_tools = _convert_tools_for_verl_parser(request.tools)
+                text, fn_calls = await extract_fn(gen_ids, verl_tools)
+            else:
+                text, fn_calls = await extract_fn(gen_ids)
+            tool_calls = _convert_verl_function_calls(fn_calls)
+            if tool_calls and stop_reason == "stop":
+                stop_reason = "tool_calls"
+        else:
+            text = self._decode_tokens(gen_ids)
+
         prov_ref = None
         if request.record_stability_info and self._provenance_store is not None:
             heavy_payload: dict[str, Any] = {}
@@ -144,16 +192,6 @@ class VerlPolicyClient(AbstractPolicyClient):
                     schema_name=self._provenance_schema,
                     policy_version=policy_version,
                 )
-
-        stop_reason = _normalize_stop_reason(getattr(output, "stop_reason", None))
-        tool_calls: list[ToolCall] = []
-        if self._verl_tool_parser is not None:
-            text, fn_calls = await self._verl_tool_parser.extract_tool_calls(gen_ids)
-            tool_calls = _convert_verl_function_calls(fn_calls)
-            if tool_calls and stop_reason == "stop":
-                stop_reason = "tool_calls"
-        else:
-            text = self._decode_tokens(gen_ids)
 
         record = TurnSamplingRecord(
             sequence_id=sequence_id,
@@ -257,13 +295,28 @@ class VerlContinuousTokenBuilder:
         )
         next_ids = [int(t) for t in ctx_merge.token_ids]
         prefix = list(prev_prompt_ids) + list(gen_token_ids)
-        if next_ids[: len(prefix)] == prefix:
+        removed = int(getattr(ctx_merge, "removed_prefix_token_count", 0) or 0)
+        if removed == 0 and next_ids[: len(prefix)] == prefix:
             obs_ids = next_ids[len(prefix) :]
+            trimmed_gen = 0
+        elif (
+            0 < removed <= len(gen_token_ids)
+            and next_ids[: len(prefix) - removed] == prefix[: len(prefix) - removed]
+        ):
+            # Model-specific boundary token trimming (e.g. GLM / Gemma4 / DeepSeek):
+            # preserve prefix continuity by trimming trailing boundary tokens from gen_token_ids.
+            obs_ids = next_ids[len(prefix) - removed :]
+            trimmed_gen = removed
         else:
-            # Prefix was rewritten (e.g. template stripped thinking tokens);
+            # Prefix was rewritten (e.g. template stripped thinking tokens or context compacted);
             # TrajectoryPacker will automatically split a new SubTrajectory.
             obs_ids = []
-        return TurnTokenUpdate(obs_token_ids=obs_ids, next_prompt_ids=next_ids)
+            trimmed_gen = 0
+        return TurnTokenUpdate(
+            obs_token_ids=obs_ids,
+            next_prompt_ids=next_ids,
+            trimmed_gen_tokens=trimmed_gen,
+        )
 
     def decode(self, token_ids: list[int], *, skip_special_tokens: bool = True) -> str:
         tokenizer = self._builder.tokenizer

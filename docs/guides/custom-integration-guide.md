@@ -10,13 +10,13 @@
 
 | 你手里有什么 | 推荐接入方式 | Hydra `lego_rl` 配置 | 需要改 `verl` 吗 |
 | :--- | :--- | :--- | :---: |
-| 新的 Python 单/多轮任务（数学、工具调用、代码、问答） | 继承 `Environment`（4 个异步方法） | `environment.type: custom` | 否 |
+| 新的 Python 单/多轮任务（数学、工具调用、代码、问答） | 用 `ToolEnvironment` + `@tool`（或 `SandboxEnvironment` / 继承 `Environment`） | `environment.type: custom` | 否 |
 | 需要**组级相对打分**（如 pairwise/group judge）或组内共享初始化 | 继承 `EnvGroupBuilder`（重写 `make_envs` / `compute_group_rewards`） | `environment.type: custom_group` | 否 |
 | 重型 Python 依赖（SymPy/编译/数据库）或希望独立团队维护环境 | 用 `RemoteEnvServer` 包装为 HTTP 服务 | `environment.type: remote_http` | 否 |
 | **已有非 Python 远程环境服务**（Go / Rust / Java / Node 微服务） | 按第 2.2 节实现 5 个 REST 端点直连 | `environment.type: remote_http` | 否 |
 | **外部黑盒 CLI / SDK Agent**（Codex CLI / Claude Code / SWE-agent / OpenHands / 自研 OpenAI 循环） | 用 `SubprocessAgentHarness` 或 `SandboxedAgentHarness` 包装 | `environment.type: harness` | 否 |
 | **自己的云沙箱 / 内部容器平台**（自建 K8s / Firecracker / E2B / 内部 Sandbox 服务） | 实现 `SandboxProvider` 5 原语，直传环境或经 `WarmPoolBroker` 暴露 | `sandbox.provider: warm_pool`（或在自定义工厂内注入） | 否 |
-| 独立模型打分 / 内部评测打分 API | `LLMJudgeVerifier` / `CompositeVerifier` / 自定义 `Verifier` | 在 `Environment.verify()` 或 `AgentHarness` 中调用 | 否 |
+| 独立模型打分 / 内部评测打分 API | 自定义 `Verifier` / 原生 Python `verify(ctx)` 函数（参考 `examples/verifiers/llm_judge.py`） | 在 `ToolEnvironment`、`SandboxEnvironment` 或 `AgentHarness` 中传入 `verifier=` | 否 |
 
 ---
 
@@ -75,19 +75,23 @@ class MyToolEnv(Environment):
 
         assert self._handle is not None
         messages = []
+        status = StepStatus.OK
         for tc in action.tool_calls:
             if tc.name != "run_cmd":
                 # 模型调错工具属于模型能力错误 -> 返回 TASK_ERROR，不要标成 INFRA_ERROR
+                status = StepStatus.TASK_ERROR
                 messages.append(
                     {"role": "tool", "tool_call_id": tc.id, "name": tc.name, "content": f"Unknown tool: {tc.name}"}
                 )
                 continue
             cmd = str(tc.arguments.get("cmd", ""))
             res = await self._provider.exec(self._handle, cmd, timeout_s=20.0)
+            if res.timed_out:
+                status = StepStatus.TIMEOUT
             output = f"exit_code={res.exit_code}\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}"
             messages.append({"role": "tool", "tool_call_id": tc.id, "name": tc.name, "content": output})
 
-        return StepResult(observation=Observation(messages=messages), done=False, status=StepStatus.OK)
+        return StepResult(observation=Observation(messages=messages), done=False, status=status)
 
     async def verify(self, trajectory_summary: TrajectorySummary) -> RewardResult:
         assert self._task is not None
@@ -121,7 +125,7 @@ def create_my_env(sandbox_provider: SandboxProvider | None = None) -> Environmen
 +lego_rl.sandbox.provider=local
 ```
 
-> **如果环境不使用工具调用**（例如单轮代码生成、纯文本数学题），必须显式加 `+lego_rl.tool_parser=null`，否则 `verl` 侧可能默认回退为 `hermes` 解析器。
+> **关于无工具环境与多域混训**：当环境在 `reset()` 时返回空工具列表 `tools=[]` 时，`EpisodeRunner` 与 `VerlPolicyClient` 会自动在本轮跳过 `stop_token_ids` 注入与工具解析，因此在多域混合训练中无需担心有工具域的 `tool_parser` 污染无工具域；若整场单域训练完全不使用 tool calling，亦可直接设置 `+lego_rl.tool_parser=null`。
 
 ### 1.2 自定义组级编排与组级打分（`type: custom_group`）
 
@@ -150,14 +154,14 @@ class MyGroupBuilder(EnvGroupBuilder):
     async def compute_group_rewards(
         self,
         task: TaskSpec,
-        rewards: Sequence[RewardResult],
+        results: Sequence[RewardResult],
         summaries: Sequence[TrajectorySummary],
     ) -> list[RewardResult]:
         # 例如：按组内最短正确解法给额外奖励，并记录分项指标到 verl 日志
-        correct_lens = [len(s.final_text) for r, s in zip(rewards, summaries, strict=True) if r.success]
+        correct_lens = [len(s.final_text) for r, s in zip(results, summaries, strict=True) if r.success]
         min_len = min(correct_lens) if correct_lens else None
         out: list[RewardResult] = []
-        for r, s in zip(rewards, summaries, strict=True):
+        for r, s in zip(results, summaries, strict=True):
             bonus = 0.1 if (r.success and min_len is not None and len(s.final_text) == min_len) else 0.0
             out.append(
                 r.model_copy(
@@ -219,9 +223,10 @@ rows = [
 pq.write_table(pa.Table.from_pylist(rows), "train.parquet")
 ```
 
-> **两条必避深坑**：
+> **三条必避深坑**：
 > 1. **`uid` / `task_id` 严禁下划线 `_`**：`verl` V1 `tq_schema.uid_of()` 按首个 `_` 切分键名，统一用连字符 `-`（如 `sql-0001`）。
-> 2. **异构任务 Parquet 的 `None`-padding**：如果同一张 Parquet 表里不同题目的 `initial_files` 或 `hidden_tests` 字典 key 集合不同，PyArrow 会把每行缺失的 key 补成 `None`。自定义环境读取 `task.ground_truth` / `task.metadata` 里的嵌套字典时，务必过滤 `v is not None`（内置的 `CleanRoomCodingEnvironment` 与 `HarborTaskEnvironment` 已自动处理）。
+> 2. **异构任务 Parquet 的 `None`-padding**：如果同一张 Parquet 表里不同题目的 `initial_files` 或 `hidden_tests` 字典 key 集合不同，PyArrow 会把每行缺失的 key 补成 `None`。可使用内置的 `lego_rl.sandbox.upload_files()`（已自动跳过 `None` 值并支持 `base64_encoded=True`）。
+> 3. **使用 `CleanRoomVerifier` 时的基线约定**：若提取命令为默认的 `git diff`，请在 `prepare_sandbox` 与 `prepare_clean_room` 中运行 `git init && git add -A && git commit ...` 建立干净提交基线（完整模板参考 [`examples/environments/python_bugfix/env.py`](../../examples/environments/python_bugfix/env.py)）。
 
 ### 1.5 四步验证法（先 CPU 再 GPU，极速排错）
 
@@ -283,9 +288,9 @@ if __name__ == "__main__":
 
 | 方法与路径 | 请求体 JSON | 响应体 JSON（HTTP 200） |
 | :--- | :--- | :--- |
-| `POST /v1/sessions` | `{"task": <TaskSpec\|null>, "task_id": "sql-0001", "seed": 0, "lease_ttl_s": 600.0}` | `{"session_id": "s-1", "observation": {"messages": [...], "info": {}}, "tools": [<ToolSchema>...], "lease_expires_at": 1700000600.0, "worker_url": null}` |
-| `POST /v1/sessions/{session_id}/step` | `{"action": {"raw_text": "...", "tool_calls": [{"id": "c1", "name": "run_cmd", "arguments": {"cmd": "ls"}}]}, "turn_index": 0}` | `{"observation": {"messages": [{"role": "tool", "tool_call_id": "c1", "name": "run_cmd", "content": "..."}], "info": {}}, "step_reward": 0.0, "done": false, "status": "ok", "metrics": {}}` |
-| `POST /v1/sessions/{session_id}/verify` | `{"trajectory_summary": {"task_id": "sql-0001", "final_text": "...", "num_turns": 2, "messages": [...], "metadata": {}}}` | `{"reward": 1.0, "success": true, "components": {"accuracy": 1.0}, "status": "ok", "diagnostics": {}}` |
+| `POST /v1/sessions` | `{"task": <TaskSpec\|null>, "task_id": "sql-0001"\|null, "seed": 0, "lease_ttl_s": 600.0\|null}`（注：若传 `task_id` 且服务端配了 `task_loader`，优先由服务端加载；`lease_ttl_s` 为 `null` 时使用服务端 `default_lease_ttl_s`） | `{"session_id": "s-1", "observation": {"messages": [...], "info": {}}, "tools": [<ToolSchema>...], "lease_expires_at": 1700000600.0, "worker_url": null}` |
+| `POST /v1/sessions/{session_id}/step` | `{"action": {"raw_text": "...", "tool_calls": [{"id": "c1", "name": "run_cmd", "arguments": {"cmd": "ls"}}], "stop_reason": "tool_calls"}, "turn_index": 0}` | `{"observation": {"messages": [{"role": "tool", "tool_call_id": "c1", "name": "run_cmd", "content": "..."}], "info": {}}, "step_reward": 0.0, "done": false, "status": "ok", "metrics": {}}` |
+| `POST /v1/sessions/{session_id}/verify` | `{"trajectory_summary": {"task_id": "sql-0001", "final_text": "...", "num_turns": 2, "step_rewards": [], "messages": [...], "metadata": {}}}` | `{"reward": 1.0, "success": true, "components": {"accuracy": 1.0}, "status": "ok", "diagnostics": {}}` |
 | `DELETE /v1/sessions/{session_id}` | 无 | `{"closed": true, "session_id": "s-1"}`（必须幂等，已关闭返回 200） |
 | `GET /v1/health` | 无 | `{"status": "ok", "active_sessions": 12, "max_sessions": 1024, "reaped_sessions": 0, "avg_step_latency_ms": 18.5}` |
 
@@ -305,7 +310,8 @@ if __name__ == "__main__":
 
 ```text
 外部 CLI / Agent（只认 OPENAI_BASE_URL）
-   │  POST http://127.0.0.1:<随机端口>/sessions/{sid}/v1/chat/completions  (支持 stream=True SSE)
+   │  首选: POST http://127.0.0.1:<随机端口>/sessions/{sid}/v1/chat/completions  (支持 stream=True SSE)
+   │  备选: POST http://127.0.0.1:<随机端口>/v1/chat/completions + Header `X-Lego-Session-Id: {sid}` (或请求体 `session_id`)
    ▼
 LocalHarnessProxy（Worker 本机回环网关）
    │  1. 按语义前缀比对历史 messages：连续则沿用精确 TITO token_ids；发生 Context Compaction 则自动切分 SubTrajectory
@@ -352,6 +358,7 @@ def create_cli_harness() -> AgentHarness:
         verifier=verify_cli_output,
         timeout_s=180.0,
         fail_on_nonzero_exit=True,  # 非零退出自动映射为 INFRA_ERROR，不当成 0 分
+        max_output_bytes=65536,     # stdout/stderr 有界流式读取上限（默认 64KB，防子进程刷屏 OOM；大结果建议写沙箱文件校验）
     )
 ```
 
@@ -366,7 +373,7 @@ def create_cli_harness() -> AgentHarness:
 +lego_rl.environment.use_tcp_server=true
 ```
 
-> 完整真机 GPU 验证范例可参考 [`tests/test_gpu_verl_e2e.py`](../../tests/test_gpu_verl_e2e.py) 中的 `test_gpu_subprocess_cli_harness_sse`（Case 9）与 `test_gpu_context_compaction_and_rollout_is`（Case 7）。
+> 纯 CPU 子进程组强杀单测见 [`tests/test_bridge.py`](../../tests/test_bridge.py)，真机 SGLang SSE Harness 冒烟测试见 [`tests/test_gpu_verl_e2e.py`](../../tests/test_gpu_verl_e2e.py)。
 
 ### 3.3 方式 B：外部 Agent + 沙箱 + Clean-Room 防作弊（`SandboxedAgentHarness`）
 
@@ -451,18 +458,18 @@ class MyCloudSandboxProvider(SandboxProvider):
 
 1. **方式 1（最轻量）— 在自定义工厂函数内直接传入**：
    ```python
-   from lego_rl.sandbox import CleanRoomCodingEnvironment
+   from lego_rl.sandbox import SandboxEnvironment
    from my_infra.custom_sandbox import MyCloudSandboxProvider
 
    _PROVIDER = MyCloudSandboxProvider(api_base="http://my-sandbox-api", api_token="...")
 
    def create_coding_env():
-       return CleanRoomCodingEnvironment(_PROVIDER)
+       return SandboxEnvironment(_PROVIDER, verifier=my_verifier)
    ```
-   Hydra 配置只需 `+lego_rl.environment.type=custom +lego_rl.environment.factory=my_pkg.create_coding_env`。
+   Hydra 配置只需 `+lego_rl.environment.type=custom +lego_rl.environment.factory=my_pkg:create_coding_env`。
 
 2. **方式 2（推荐用于大规模集群）— 用 `WarmPoolBroker` 包装成共享温池服务**：
-   只要 8 行代码把你的 `MyCloudSandboxProvider` 套上 `WarmPoolBroker`，立刻获得**按镜像预热温池、HTTP 503 背压、孤儿租约自动回收（Lease Reaper）和 Prometheus `/metrics`**，并且全仓库所有内置环境（`clean_room_coding` / `harbor_task` / `harness` / `custom`）都能通过 `+lego_rl.sandbox.provider=warm_pool` 直接复用：
+   只要 8 行代码把你的 `MyCloudSandboxProvider` 套上 `WarmPoolBroker`，立刻获得**按镜像预热温池、HTTP 503 背压、孤儿租约自动回收（Lease Reaper）和 Prometheus `/metrics`**，并且所有接收 `sandbox_provider` 注入的环境与 `harness` 都能通过 `+lego_rl.sandbox.provider=warm_pool` 直接复用：
 
    ```python
    # serve_warm_pool.py
@@ -489,17 +496,21 @@ class MyCloudSandboxProvider(SandboxProvider):
    ```
 
 > **进阶：用 Go / Rust 实现高性能 WarmPool Broker**：只需实现 [`src/lego_rl/sandbox/warm_pool.py`](../../src/lego_rl/sandbox/warm_pool.py) 中定义的 8 个 REST 接口（`POST /v1/sandboxes/acquire`、`POST /v1/sandboxes/{id}/exec`、`PUT /v1/sandboxes/{id}/files`、`GET /v1/sandboxes/{id}/files?remote_path=...`、`DELETE /v1/sandboxes/{id}?dirty=true`、`POST /v1/prefetch`、`GET /v1/health`、`GET /metrics`），`WarmPoolSandboxProvider` 即可无缝切换，训练侧零改动。
+>
+> **无状态单文件判题捷径（`StatelessCodePoolProvider.run_code`）**：如果你的 Verifier 只需向 SandboxFusion 发送一次无状态代码执行请求（不需要多轮跨 `exec` 保留磁盘变更），可直接调用 `await code_pool.run_code(code, language="python", timeout_s=10.0, stdin="...", files={"helper.py": b"..."})`（20–200ms 延迟）。注意：通过 SPI `exec()` 调用 `StatelessCodePoolProvider` 时，每次 `/run_code` 均在独立临时环境中运行，**前一次 `exec()` 在远端磁盘上产生的文件变更不会跨 `exec()` 持久化**（仅 `upload_bytes()` 暂存的文件会随每次请求发送）。
 
 ---
 
-## 5. 接入你自己的打分 / Judge 服务
+## 5. 接入你自己的打分 / Judge 服务（NeMo-Gym 风格零束缚 `Verifier`）
 
-### 5.1 异步 `LLMJudgeVerifier`（外部 API 或本地 GPU SGLang/vLLM）
+`lego_rl.env` 只定义统一的 `VerifyContext(task, summary, state, sandbox_provider, sandbox_handle)` 与单方法 `Verifier.verify(ctx) -> RewardResult`（或任意普通 `def` / `async def` 函数），把打分策略 100% 交给具体任务。
 
-`LLMJudgeVerifier` 会向 `{base_url}/chat/completions` 发送 OpenAI 兼容请求并解析 JSON `{"score": ..., "passed": ..., "reason": ...}`：
+### 5.1 异步 `LLMJudgeVerifier` 示例（外部 API 或本地 GPU SGLang/vLLM）
+
+可直接使用或按业务提示词定制 [`examples/verifiers/llm_judge.py`](../../examples/verifiers/llm_judge.py)：
 
 ```python
-from lego_rl.env import LLMJudgeVerifier, TaskSpec, TrajectorySummary
+from examples.verifiers.llm_judge import LLMJudgeVerifier
 
 # 指向本地单卡 SGLang/vLLM 服务（注意 base_url 需包含 /v1）
 judge = LLMJudgeVerifier(
@@ -509,37 +520,43 @@ judge = LLMJudgeVerifier(
     rubric="Score 1.0 (passed=true) if final answer matches reference, else 0.0.",
     temperature=0.0,
     max_tokens=1024,
-    max_concurrency=32,   # 控制并发避免打爆 Judge 服务
+    score_min=0.0,            # 自动将模型输出的 score 裁剪至 [score_min, score_max]
+    score_max=1.0,
+    pass_threshold=0.5,       # 若 Judge JSON 未返回布尔 passed，则按 score >= pass_threshold 判定 success
+    max_concurrency=32,       # 异步信号量并发上限，避免打爆 Judge 服务
 )
 ```
 
-> **避坑**：HTTP 超时会自动返回 `VerifyStatus.TIMEOUT`，4xx/5xx 或无法解析 JSON 会返回 `VerifyStatus.INFRA_ERROR`，绝不会误标为 0 分。
+> **避坑**：HTTP 超时会自动返回 `VerifyStatus.TIMEOUT`；4xx/5xx、无法解析 JSON（自动剥离 `<think>...</think>` CoT 块后解析）或非有限数值（`NaN`/`Inf`/布尔值）均返回 `VerifyStatus.INFRA_ERROR`，绝不会误标为 0 分或满分。
 
-### 5.2 规则门控 + Judge 组合（`CompositeVerifier`）
+### 5.2 规则门控 + Judge 自由组合（原生 Python 函数）
 
-用 `gate=True` 把低成本格式/编译检查放在前面，不通过直接短路返回 `0.0`，省去大量 Judge 调用开销：
+用最直观的 Python `if` 把低成本格式/编译检查放在前面，不通过直接短路返回 `0.0`，省去大量 Judge 调用开销：
 
 ```python
-from lego_rl.env import CallableVerifier, CompositeVerifier, RewardResult, VerifierComponent
+from lego_rl.env import RewardResult, VerifyContext, VerifyStatus
 
-verifier = CompositeVerifier(
-    [
-        VerifierComponent(
-            name="format",
-            verifier=CallableVerifier(lambda task, summary: RewardResult(reward=1.0 if "ANSWER:" in summary.final_text else 0.0)),
-            weight=0.2,
-            gate=True,
-        ),
-        VerifierComponent(name="judge", verifier=judge, weight=0.8),
-    ]
-)
+
+async def gated_judge_verifier(ctx: VerifyContext) -> RewardResult:
+    if "ANSWER:" not in ctx.summary.final_text:
+        return RewardResult(reward=0.0, success=False, components={"format": 0.0, "judge": 0.0})
+
+    j_res = await judge.verify(ctx)
+    if j_res.status != VerifyStatus.OK:
+        return j_res  # 透传 INFRA_ERROR / TIMEOUT 以便框架重试隔离
+
+    return RewardResult(
+        reward=0.2 + 0.8 * j_res.reward,
+        success=j_res.success,
+        components={"format": 1.0, "judge": j_res.reward},
+    )
 ```
 
 ### 5.3 调用你自己的内部打分微服务（自定义 `Verifier`）
 
 ```python
 import httpx
-from lego_rl.env import RewardResult, TaskSpec, TrajectorySummary, Verifier, VerifyStatus
+from lego_rl.env import RewardResult, Verifier, VerifyContext, VerifyStatus
 
 
 class InternalGraderVerifier(Verifier):
@@ -547,11 +564,11 @@ class InternalGraderVerifier(Verifier):
         self._endpoint = endpoint
         self._client = httpx.AsyncClient(timeout=timeout_s)
 
-    async def verify(self, task: TaskSpec, summary: TrajectorySummary) -> RewardResult:
+    async def verify(self, ctx: VerifyContext) -> RewardResult:
         try:
             resp = await self._client.post(
                 self._endpoint,
-                json={"task_id": task.task_id, "response": summary.final_text},
+                json={"task_id": ctx.task.task_id, "response": ctx.summary.final_text},
             )
             if resp.status_code >= 500:
                 return RewardResult(reward=0.0, status=VerifyStatus.INFRA_ERROR, diagnostics={"http": resp.status_code})

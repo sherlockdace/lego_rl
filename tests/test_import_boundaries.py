@@ -20,6 +20,7 @@ FORBIDDEN_BY_PACKAGE: dict[str, set[str]] = {
         "vllm",
         "sglang",
         "numpy",
+        "lego_rl.sandbox",
         "lego_rl.provenance",
         "lego_rl.bridge",
         "lego_rl.adapters",

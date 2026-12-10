@@ -27,7 +27,7 @@
 | :--- | :--- | :--- |
 | **`agent_loop_manager_class` + `TransferQueue` (`tq_schema`)** (`verl.trainer.ppo.v1.streaming_dataloader` / `tq_schema`) | `LegoAgentLoopManager` (`lego_rl.adapters.verl.manager`) | 配置 `actor_rollout_ref.rollout.agent.agent_loop_manager_class` 即可零侵入挂载；实现 `create()` 与非阻塞 `generate_sequences(prompts: TensorDict) -> None`，驱动 `GroupRolloutCoordinator` 与 Ray Workers 执行全组调度、Harness 编排与 Partial-Group Fallback，并严格按 `tq_schema`（`{uid}` / `{uid}_{session_id}` / `{uid}_{session_id}_{index}`）向 `TransferQueue` 写入变长 `TensorDict` 与 staleness 标签（`min_global_steps` / `max_global_steps`）。 |
 | **`LLMServerClient` & `TokenOutput`** (`verl.workers.rollout.llm_server` / `replica`) | `VerlPolicyClient` (`lego_rl.adapters.verl.llm_client`) | 封装 `llm_client.generate(request_id, prompt_ids=..., sampling_params=...) -> TokenOutput`，利用 sticky session 共享 KV prefix cache，从 `TokenOutput.extra_fields["global_steps"]` 精确提取权重版本 `policy_version`，采集 `log_probs`、`routed_experts` 及 top-k/stability 元数据。 |
-| **`Continuous Token Builder` & `TransferQueue` TensorDict 契约** (`verl.utils.tokenizer.continuous_token_wiring` / `tq_schema`) | `VerlContinuousTokenBuilder` & `VerlTrajectoryConverter` (`lego_rl.adapters.verl`) | 封装 `verl` 原生 `ContinuousTokenBuilder`（`build_initial_tokens` / `merge_assistant_tokens` / `merge_context_tokens`）实现 `ConversationTokenBuilder` 协议；将对齐后的 `PackedSubTrajectory` 直接打包为符合 `verl` V1 `TransferQueue` 契约的变长 `TensorDict`（`prompts`, `responses`, `response_mask`, `loss_mask`, `input_ids`, `position_ids`, `rollout_log_probs`, `rm_scores`, `extra_fields` + `provenance_spans`）与 `tq_schema` tags（`min_global_steps` / `max_global_steps`）。 |
+| **`Continuous Token Builder` & `TransferQueue` TensorDict 契约** (`verl.utils.tokenizer.continuous_token_wiring` / `tq_schema`) | `VerlContinuousTokenBuilder` & `VerlTrajectoryConverter` (`lego_rl.adapters.verl`) | 封装 `verl` 原生 `ContinuousTokenBuilder`（`build_initial_tokens` / `merge_assistant_tokens` / `merge_context_tokens`，含模型特定边界 token 裁剪对齐）实现 `ConversationTokenBuilder` 协议；将对齐后的 `PackedSubTrajectory` 直接打包为符合 `verl` V1 `TransferQueue` 契约的变长 `TensorDict`（`prompts`, `responses`, `response_mask`, `loss_mask`, `input_ids`, `position_ids`, `rollout_log_probs`, `routed_experts`, `rollout_topk_*`, `rm_scores`, 以及含 `turn_provenance_refs` 的 `extra_fields`）与 `tq_schema` tags（`min_global_steps` / `max_global_steps`）。 |
 | **Worker 装配与 `verl` 工具解析复用** (`verl.experimental.agent_loop.tool_parser` / Hydra) | `factory.py` (`lego_rl.adapters.verl.factory`) | 默认 Hydra Worker 装配器，负责拉起 Ray/本地 `LegoRolloutWorker`、复用 `verl` 内置多家族 `ToolParser`，并直接把 `rollout_log_probs` 及 `verl` 原生多轮采样字段对齐写入 `TransferQueue`；**所有 RL 算法（Rollout IS/RS、Score Centering、PPO/GRPO/StableReinforce Loss 与 Advantage）100% 留给上游 `verl`，`lego-rl` 不实现 `loss_hooks`**。 |
 
 > **关键依赖兼容性提示（实测发现）**：上游 `verl 0.11.0.dev` 在 `verl/pyproject.toml` 中声明了 `requires-python = ">=3.10,<3.13"`（受 PyTorch / vLLM / SGLang 原生 wheel 栈约束）。`Remote Env Server` 等独立服务可以使用任意 Python 版本（如 3.13+），但 `lego-rl` 包本身需要能装进 `verl` 的 `.venv`（供 `adapters/verl` 被 import），因此 `lego-rl` 已在 `pyproject.toml` 中声明 `requires-python = ">=3.12"`（`.python-version = 3.12`，同时兼容 3.12 与 3.13+）。
@@ -41,7 +41,7 @@
 `lego-rl` 通过 **[`bridge/harness_proxy.py`](../../src/lego_rl/bridge/harness_proxy.py)**（`LocalHarnessProxy`）与 **[`bridge/harness_runner.py`](../../src/lego_rl/bridge/harness_runner.py)**（`AgentHarness` / `SandboxedAgentHarness` / `SubprocessAgentHarness` / `HarnessEnvironment`）完整兼容外部黑盒 Harness，并已通过 `lego_rl.environment.type: harness` 接入 `factory.py` 与 `LegoRolloutWorker`，同时保住核心架构底线：
 1. **紧贴训练侧启动本地回环代理**：`EpisodeRunner` 在 Worker 本机按需拉起共享 `LocalHarnessProxy`（随机端口 `127.0.0.1:0`），通过 URL 路由 `/sessions/{sid}/v1/chat/completions`（支持 `stream: true` SSE）直接转发给 `VerlPolicyClient`（走 `LLMServerClient` TITO），并支持强制以训练侧采样参数（含 `topk_log_probs`）覆盖外部 Agent 默认值。
 2. **语义前缀连续性与自动切分**：按语义规范化比对历史消息（兼容 OpenAI SDK 对 `content: null/""`、`tool_calls.index`、JSON 空白的微调），仅在发生真实 Context Compaction / 改写历史时触发 `TrajectoryPacker` 切分 `SubTrajectory`。
-3. **统一编排与洁净室验证**：通过 `SandboxedAgentHarness` 无缝衔接 `SandboxProvider` + `CleanRoomArtifactVerifier`，完整复用 `GroupRolloutCoordinator` 的 Partial-Group Fallback、超时与 `INFRA_ERROR` 重试。完整示例见 [`examples/environments/harness_coding/`](../../examples/environments/harness_coding/)。
+3. **统一编排与洁净室验证**：通过 `SandboxedAgentHarness` 无缝衔接 `SandboxProvider` + 策略无关的 `CleanRoomVerifier`（或任意自定义 `Verifier`），完整复用 `GroupRolloutCoordinator` 的 Partial-Group Fallback、超时与 `INFRA_ERROR` 重试。完整示例见 [`examples/environments/harness_coding/`](../../examples/environments/harness_coding/)。
 
 ---
 
@@ -59,9 +59,9 @@ actor_rollout_ref:
       agent_loop_manager_class: lego_rl.adapters.verl.manager.LegoAgentLoopManager
 
 lego_rl:
-  tool_parser: "hermes"                 # 复用 verl 原生 ToolParser（hermes / qwen / deepseek / ...）
+  tool_parser: "hermes"                 # 复用 verl 原生 ToolParser（无工具环境自动跳过解析，多域零冲突）
   environment:
-    type: "remote_http"                 # "calculator_math" | "remote_http" | "harbor_task" | "clean_room_coding" | "harness" | "custom" | "custom_group"
+    type: "remote_http"                 # 4 种通用接入模式: "custom" | "custom_group" | "remote_http" | "harness"
     endpoint: "http://env-server:8080"
     use_task_id_only: true
   sandbox:
@@ -84,7 +84,7 @@ lego_rl:
     ttl_s: 1800.0
 ```
 
-只要更换配置中的任意一块积木（例如把 `sandbox.provider` 从 `local` / `harbor` 换成 `warm_pool` / `k8s`，或把 `environment.type` 从 `harbor_task` 换成 `clean_room_coding` / `remote_http`），其余三层代码**零修改**。每个配置项的精确类型、默认值及 `verl` V1 Score Centering 必配清单见 [**`docs/guides/configuration-reference.md`**](../guides/configuration-reference.md)。
+只要更换配置中的任意一块积木（例如把 `sandbox.provider` 从 `local` / `harbor` 换成 `warm_pool` / `k8s`，或把 `environment.type` 从 `custom` 换成 `remote_http` / `harness`），其余三层代码**零修改**。每个配置项的精确类型、默认值及 `verl` V1 Score Centering 必配清单见 [**`docs/guides/configuration-reference.md`**](../guides/configuration-reference.md)。
 
 ---
 
@@ -92,7 +92,7 @@ lego_rl:
 
 ### 4.1 为什么这套设计能抗住 `verl` 上游快速演进？
 
-`verl` 社区迭代非常快，保持长期可维护性的关键在于将 `verl` API 接触面严格压缩在 `src/lego_rl/adapters/verl/` 这一个目录下（预计仅占全仓代码量的 15%~20%）：
+`verl` 社区迭代非常快，保持长期可维护性的关键在于将 `verl` API 接触面严格压缩在 `src/lego_rl/adapters/verl/` 这一个薄适配目录下：
 - **所有环境、Verifier、沙箱适配、Provenance 契约与编排逻辑 100% 在适配层之外**；
 - 当 `verl` 升级新版本（例如 `tq_schema` / `TransferQueue` 契约或 `LLMServerClient` API 演进）时，只需要更新 `adapters/verl/` 中极少数适配文件并通过契约集成测试，即可完成全栈升级。
 
@@ -106,30 +106,30 @@ lego_rl:
 
 ---
 
-## 5. 分阶段实施路线图（Phased Roadmap）
+## 5. 分阶段演进路线图与完成状态（Phased Roadmap）
 
-在确认本文档设计方案后，建议按以下四个阶段循序渐进落地，每个阶段均有清晰的里程碑与可量化验收标准：
+以下四个阶段的核心架构与代码实现均已完成落地并通过契约测试：
 
 ### Phase 0（已完成）：契约落地与最小闭环（纯 CPU 可验证，不依赖 GPU 集群）
 - **交付物**：
-  - `lego_rl.env`（`Environment`, `EnvGroupBuilder`, `TaskSpec`, `RewardResult`, `RemoteEnvServer/Client`, `RemoteEnvGroupBuilder`）；
+  - `lego_rl.env`（`Environment`, `ToolEnvironment` + `@tool`, `EnvGroupBuilder`, `VerifyContext`, `Verifier`, `TaskSpec`, `RewardResult`, `RemoteEnvServer/Client`, `RemoteEnvGroupBuilder`）；
   - `lego_rl.provenance`（`TurnSamplingRecord`, `MemoryProvenanceStore`, `PluginTensorRegistry`）；
   - `lego_rl.bridge`（`EpisodeRunner`, `GroupRolloutCoordinator`, `ConversationTokenBuilder`, `TrajectoryPacker` + Prefix Continuity Check + `infra_error` 隔离）；
-  - 内置示例环境（`CalculatorMathEnv`）+ Mock Policy Client + 完整单元/契约测试（验证零 `verl`/`torch` 依赖）。
+  - 自包含示例环境（[`examples/environments/calculator_math/`](../../examples/environments/calculator_math/)）+ Mock Policy Client + 完整单元/契约测试（验证零 `verl`/`torch` 依赖）。
 
 ### Phase 1（已完成）：新版 `verl` V1 适配（`LegoAgentLoopManager`）、Harbor 沙箱与离线评测
 - **交付物**：
   - `lego_rl.adapters.verl`：
-    - `LegoAgentLoopManager` & `LegoRolloutWorker`（对接 `agent_loop_manager_class` 与 `TransferQueue` `tq_schema`，统一覆盖简单单轨、复杂多轮、多任务分域路由、组级调度与 Partial-Group Fallback）；
-    - `VerlPolicyClient`（封装 `LLMServerClient` + 精确提取 `global_steps` + 委托 `verl` `ToolParser`）、`VerlContinuousTokenBuilder`、`VerlTrajectoryConverter` 与默认 Hydra Worker `factory`；
-  - `lego_rl.sandbox`（`SandboxProvider` SPI + `LocalSubprocessSandboxProvider` + `HarborSandboxProvider` + `HarborTaskAdapter` 防作弊 Post-Rollout Test Injection）；
-  - `lego_rl.bridge.eval_runner`（离线批量 Eval 与分域指标汇总）、`OpenAIPolicyClient`（已实测 DeepSeek 官方 API）与 `LocalHarnessProxy`（本地 Token-Tracking Proxy）。
+    - `LegoAgentLoopManager` & `LegoRolloutWorker`（对接 `agent_loop_manager_class` 与 `TransferQueue` `tq_schema`，统一覆盖简单单轨、复杂多轮、多任务分域路由与按域 `rollout` 覆盖、组级调度与 Partial-Group Fallback）；
+    - `VerlPolicyClient`（封装 `LLMServerClient` + 精确提取 `global_steps` + 按环境是否声明工具自动门控 `verl` `ToolParser`）、`VerlContinuousTokenBuilder`、`VerlTrajectoryConverter` 与 4 种通用模式 Hydra Worker `factory`；
+  - `lego_rl.sandbox`（`SandboxProvider` SPI + `LocalSubprocessSandboxProvider` + `HarborSandboxProvider` + `SandboxEnvironment`，配合 [`examples/environments/terminal_bench/`](../../examples/environments/terminal_bench/) 示范 Post-Rollout Test Injection）；
+  - `lego_rl.bridge.eval_runner`（离线批量 Eval 与分域指标汇总）、`OpenAIPolicyClient` 与 `LocalHarnessProxy`（本地 Token-Tracking Proxy）。
 
-### Phase 2（已完成）：`verl` 原生多轮张量直通与生产级 Verifier（纯本职收口，不越界写算法）
+### Phase 2（已完成）：`verl` 原生多轮张量直通与可组合验证积木（纯本职收口，不越界写算法）
 - **已交付**：
   - **原生多轮张量直通 `TransferQueue`**：在 `TurnSamplingRecord` / `TrajectoryPacker` / `VerlTrajectoryConverter` 中补齐 `verl` 原生 `routed_experts` 与多轮 `rollout_topk_ids` / `rollout_topk_log_probs` / `rollout_support_complete` 的对齐透传（精确对齐 `prompt_length - 1` 预测位偏移，零算法代码，直接交由上游 `verl` 的 `score_centering.py` 与 Router Replay 消费）；
-  - **防作弊模式 2（Clean-Room Artifact Verification）**：[`CleanRoomArtifactVerifier` / `CleanRoomCodingEnvironment`](../../src/lego_rl/sandbox/clean_room.py) 提取纯 `git diff` patch 后立刻释放 rollout 沙箱，并在全新洁净室沙箱中运行隐藏测试；
-  - **异步 Model-Based Judge Verifier**：[`LLMJudgeVerifier`](../../src/lego_rl/env/judge.py)（独立异步 Judge Endpoint，与 `CompositeVerifier` 无缝组合并严格隔离 `INFRA_ERROR`）。
+  - **防作弊模式 2（策略无关双阶段 `CleanRoomVerifier` 积木）**：[`CleanRoomVerifier`](../../src/lego_rl/sandbox/clean_room.py) 提取纯产物后立刻释放 rollout 沙箱，并在全新洁净室沙箱中执行验证后交由可插拔 `scorer(outcome, ctx)` 自由打分（Python 修复示例见 [`examples/environments/python_bugfix/`](../../examples/environments/python_bugfix/)）；
+  - **异步 Model-Based Judge 示例**：[`examples/verifiers/llm_judge.py`](../../examples/verifiers/llm_judge.py)（独立异步 Judge Endpoint，严格隔离 `INFRA_ERROR`）。
 - **按需可选项**：`TreeRolloutCoordinator`（纯 rollout 侧树状分叉调度器，按实际算法需求再实现）。
 
 ### Phase 3（已完成）：超大规模沙箱治理（千级~万级并发生产级）
@@ -141,8 +141,8 @@ lego_rl:
 ### 当前状态与后续实测事项
 
 - **已验证（纯 CPU + 真实 GPU）**：
-  - **107 项纯 CPU 契约与单元测试**（`uv run pytest`）：覆盖 Phase 0–3 全部核心模块、包依赖隔离红线与示例环境；
-  - **11 项真实 GPU `verl` V1 端到端测试**（[`tests/test_gpu_verl_e2e.py`](../../tests/test_gpu_verl_e2e.py)，覆盖 `verl` V1 `sync` 与 `separate_async`）：覆盖 **FSDP2 & Megatron-Core**、DeepCoder、Clean-Room 异构 Parquet、Harbor Post-Rollout 注入、RemoteEnvServer 多域路由、WarmPoolBroker、协程与外部黑盒 CLI 子进程 SSE Harness、Context Compaction + Token-level Rollout IS、实时 `INFRA_ERROR` 重试 / Oversample 慢节点取消 / `custom_group` 组级打分，以及独立 SGLang `EvalRunner` + `LLMJudgeVerifier`。
+  - **全量纯 CPU 契约与单元测试套件**（`uv run pytest`，<7 秒）：覆盖 Phase 0–3 全部核心模块、包依赖隔离红线（`tests/test_import_boundaries.py`）与 5 个自包含示例环境；
+  - **真实 GPU 轻量冒烟测试**（[`tests/test_gpu_verl_e2e.py`](../../tests/test_gpu_verl_e2e.py)，通过 `LEGO_RL_RUN_GPU_TESTS=1 uv run pytest tests/test_gpu_verl_e2e.py -v -s` 触发）：对标 `NeMo-Gym` 与 `uni-agent` 的轻量测试金字塔，在 ~3–4 分钟内验证独立 SGLang `EvalRunner` + SSE `LocalHarnessProxy` + `LLMJudgeVerifier` 链路，以及多域混合（有工具多轮 + 无工具单轮）`verl` V1 `separate_async` GRPO + `TransferQueue` 数值对齐健康度。
 - **待按集群环境实测**：vLLM + Score Centering（`topk_log_probs`）实机训练，以及外部基础设施依赖的真实 SandboxFusion / Docker·Modal Harbor / 生产 K8s gVisor 集群联调。
 
 ---
@@ -152,6 +152,6 @@ lego_rl:
 | 风险 | 潜在影响 | 缓解策略 |
 | :--- | :--- | :--- |
 | **`verl` 上游 `TransferQueue` / `tq_schema` / `LLMServerClient` 接口变动** | 适配层报错 | 将 `verl` 依赖死锁在 `adapters/verl/` 单目录，CI 中固定测试矩阵并维护契约测试。 |
-| **采样引擎（vLLM/SGLang）不直接返回截断后 `sampling_logprobs`** | `StableReinforce` 出现 support mismatch | 在 `VerlPolicyClient` 中支持双模式：优先读取引擎原生截断采样概率；若引擎仅返回 raw logprobs + top-k，则在采样侧做轻量精确重归一化或回退为 `rollout_is` + 安全裁剪。 |
+| **采样引擎（vLLM/SGLang）不直接返回截断后 `sampling_logprobs`** | 截断采样下缺少归一化采样分布 | `VerlPolicyClient` 优先读取引擎提供的 `extra_fields["sampling_log_probs"]`；在未截断温度采样（`top_p >= 1.0` 且 `top_k <= 0`）下自动精确复用 `rollout_logprobs`；截断采样且引擎未提供时置为 `None`，直接配合上游 `verl` 的 `rollout_is` / Score Centering (`topk_log_probs`) 使用。 |
 | **长尾沙箱拖垮 GRPO 吞吐** | GPU 利用率暴跌、staleness 飙升 | 强制配置 `step_timeout_s` / `episode_timeout_s` + Partial-Group Fallback + Oversampling 早停（监控截断分布偏差）。 |
 | **恶意或 Bug 代码逃逸/耗尽宿主机资源** | 影响共享集群稳定性 | 严格禁止在 GPU 节点跑沙箱；Tier 2 强制使用 gVisor/Kata/MicroVM + 默认断网 + Lease Reaper。 |

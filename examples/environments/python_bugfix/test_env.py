@@ -29,6 +29,7 @@ _SPEC.loader.exec_module(_ENV_MOD)
 load_tasks = _ENV_MOD.load_tasks
 create_env = _ENV_MOD.create_env
 create_remote_server = _ENV_MOD.create_remote_server
+validate_python_patch_paths = _ENV_MOD.validate_python_patch_paths
 
 
 _FIXED_CACHE_PY = """from collections import OrderedDict
@@ -235,4 +236,24 @@ async def test_all_example_tasks_fail_before_fix(tmp_path: Path) -> None:
         traj = result.group.trajectories[0]
         assert traj.reward == 0.0, f"{task.task_id} unexpectedly passed without fix"
         assert traj.success is False
+
+
+def test_python_patch_policy_blocks_quoted_octal_copy_symlink_and_pth() -> None:
+    assert validate_python_patch_paths(b'--- /dev/null\n+++ "b/.git/hooks/x "\n') != []
+    assert validate_python_patch_paths(b'--- /dev/null\n+++ "b/conftest\\056py"\n') != []
+    assert (
+        validate_python_patch_paths(
+            b"diff --git a/a.py b/tests/test_hidden.py\ncopy from a.py\ncopy to tests/test_hidden.py\n",
+            hidden_test_paths={"tests/test_hidden.py"},
+        )
+        != []
+    )
+    assert (
+        validate_python_patch_paths(
+            b"diff --git a/l.py b/l.py\nnew file mode 120000\n--- /dev/null\n+++ b/l.py\n"
+        )
+        != []
+    )
+    assert validate_python_patch_paths(b"--- /dev/null\n+++ b/hijack.pth\n") != []
+
 

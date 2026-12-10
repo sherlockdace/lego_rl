@@ -32,9 +32,12 @@ uv run pytest
 
 ### 1.2 用内置环境和真实 API 跑一次离线 Eval
 
-仓库内置了通用多域离线评测脚本 [`examples/recipes/eval_openai_api.py`](../../examples/recipes/eval_openai_api.py)，以及两个完整示范环境：
+仓库内置了通用多域离线评测脚本 [`examples/recipes/eval_openai_api.py`](../../examples/recipes/eval_openai_api.py)，以及 5 个自包含示范环境：
+- **多轮工具数学范例**：[`examples/environments/calculator_math/`](../../examples/environments/calculator_math/)（`@tool` + `ToolEnvironment`，35 行零样板代码）；
 - **竞赛编程真实训练范例**：[`examples/environments/deepcoder/`](../../examples/environments/deepcoder/)（`Qwen/Qwen3-4B-Instruct-2507` + `DeepCoder-Preview-Dataset` / `LiveCodeBench v5` + `verl` V1 Score Centering）；
-- **Clean-Room 防作弊代码修复范例**：[`examples/environments/python_bugfix/`](../../examples/environments/python_bugfix/)（多轮 `bash` + `git diff` 净室验证 + `RemoteEnvServer`）。
+- **Clean-Room 防作弊代码修复范例**：[`examples/environments/python_bugfix/`](../../examples/environments/python_bugfix/)（`SandboxEnvironment` 多轮 `bash` + `CleanRoomVerifier` 净室验证 + `RemoteEnvServer`）；
+- **Harbor / Terminal-Bench 终端范例**：[`examples/environments/terminal_bench/`](../../examples/environments/terminal_bench/)（`HarborTaskAdapter` + Post-Rollout 隐藏测试注入）；
+- **外部黑盒 Agent Harness 范例**：[`examples/environments/harness_coding/`](../../examples/environments/harness_coding/)（OpenAI `stream=True` SSE 外部 Agent + `LocalHarnessProxy` + `CleanRoomVerifier`）。
 
 直接用任意 OpenAI 兼容 API（如 DeepSeek、OpenAI、vLLM）验证多轮工具调用环境与本地沙箱：
 
@@ -59,24 +62,19 @@ uv run python examples/environments/python_bugfix/env.py --mode eval
 
 ---
 
-### 形态 A：轻量纯 Python 进程内环境（数学 / 逻辑 / API 模拟）
+### 形态 A：轻量纯 Python 进程内环境（`@tool` + `ToolEnvironment`，零样板代码）
 
-适合无隔离需求、单步耗时 `< 50ms` 的任务。写完后立刻可用 `EvalRunner` 做并发评测：
+借鉴 NVIDIA NeMo-Gym `SimpleResourcesServer` 的理念，90% 的纯 Python 单轮问答或多轮工具任务都可以直接用 `ToolEnvironment` + `@tool` 拼装——**无需手写 `step()` 工具分发样板**（纯无状态环境甚至无需写 `close()`），写完立刻可用 `EvalRunner` 做并发评测：
 
 ```python
 import asyncio
 from lego_rl.env import (
-    Action,
     DefaultEnvGroupBuilder,
-    Environment,
-    Observation,
     RewardResult,
-    StepResult,
-    StepStatus,
     TaskSpec,
-    ToolSchema,
-    TrajectorySummary,
-    VerifyStatus,
+    ToolEnvironment,
+    VerifyContext,
+    tool,
 )
 from lego_rl.bridge import (
     EvalRunner,
@@ -88,38 +86,32 @@ from lego_rl.bridge import (
 )
 
 
-class KeywordQuizEnv(Environment):
-    """最小自定义环境示例：要求模型回答包含目标关键词。"""
+@tool
+def lookup_capital(country: str) -> str:
+    """Look up the capital city of a country."""
+    db = {"france": "Paris", "japan": "Tokyo"}
+    if country.lower() not in db:
+        raise ValueError(f"Unknown country: {country}")  # 自动转为 StepStatus.TASK_ERROR 反馈给模型
+    return db[country.lower()]
 
-    def __init__(self) -> None:
-        self._task: TaskSpec | None = None
 
-    async def reset(self, task: TaskSpec, seed: int | None = None) -> tuple[Observation, list[ToolSchema]]:
-        self._task = task
-        return Observation(messages=list(task.prompt)), []
+def verify_keyword(ctx: VerifyContext) -> RewardResult:
+    expected = str(ctx.task.ground_truth["keyword"]).lower()
+    hit = expected in ctx.summary.final_text.lower()
+    return RewardResult(
+        reward=1.0 if hit else 0.0,
+        success=hit,
+        components={"keyword_match": 1.0 if hit else 0.0},
+    )
 
-    async def step(self, action: Action) -> StepResult:
-        # 单轮问答：收到模型输出即结束
-        return StepResult(observation=Observation(messages=[]), done=True, status=StepStatus.OK)
 
-    async def verify(self, trajectory_summary: TrajectorySummary) -> RewardResult:
-        assert self._task is not None
-        expected = str(self._task.ground_truth["keyword"]).lower()
-        hit = expected in trajectory_summary.final_text.lower()
-        return RewardResult(
-            reward=1.0 if hit else 0.0,
-            success=hit,
-            components={"keyword_match": 1.0 if hit else 0.0},
-            status=VerifyStatus.OK,
-        )
-
-    async def close(self) -> None:
-        self._task = None
+def create_quiz_env() -> ToolEnvironment:
+    # 单轮无工具任务只需传 tools=()；多轮工具任务直接传入 @tool 函数列表（或继承 ToolEnvironment）
+    return ToolEnvironment(tools=[lookup_capital], verifier=verify_keyword)
 
 
 async def main() -> None:
     tokenizer = SimpleUTF8TokenBuilder()
-    # 本地单测用 MockPolicyClient；接入真实模型直接换成 OpenAIPolicyClient
     policy = MockPolicyClient(
         lambda req, turn: MockTurnScript(text="The capital of France is Paris."),
         tokenizer=tokenizer,
@@ -127,7 +119,7 @@ async def main() -> None:
     coordinator = GroupRolloutCoordinator(policy, tokenizer)
     runner = EvalRunner(
         coordinator,
-        default_group_builder=DefaultEnvGroupBuilder(KeywordQuizEnv),
+        default_group_builder=DefaultEnvGroupBuilder(create_quiz_env),
     )
 
     tasks = [
@@ -146,121 +138,52 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-#### 进阶：多维打分与 LLM-as-a-Judge 组合
-可以使用 `CompositeVerifier` 把规则检查和异步 `LLMJudgeVerifier` 拼成带门控（gate）的组合打分器：
+#### 进阶：多维门控打分与 LLM-as-a-Judge 自由组合（原生 Python，零 DSL 束缚）
+`lego-rl` 不强制任何算子 DSL——直接在普通 `async def verify(ctx: VerifyContext) -> RewardResult` 中用原生 Python 控制流组合规则门控与 [`examples/verifiers/llm_judge.py`](../../examples/verifiers/llm_judge.py)（如果 judge 返回 `INFRA_ERROR` / `TIMEOUT`，原样透传即可触发框架重试隔离）：
 
 ```python
-from lego_rl.env import CallableVerifier, CompositeVerifier, LLMJudgeVerifier, RewardResult, VerifierComponent
+from examples.verifiers.llm_judge import LLMJudgeVerifier
+from lego_rl.env import RewardResult, VerifyContext, VerifyStatus
 
-verifier = CompositeVerifier(
-    [
-        # 门控项：格式不达标直接短路归零，不花钱调 Judge
-        VerifierComponent(
-            name="format",
-            verifier=CallableVerifier(lambda t, s: RewardResult(reward=1.0 if s.final_text else 0.0)),
-            weight=0.2,
-            gate=True,
-        ),
-        VerifierComponent(
-            name="llm_judge",
-            verifier=LLMJudgeVerifier(
-                model="deepseek-chat",
-                api_key="sk-...",
-                base_url="https://api.deepseek.com",
-                rubric="Score 1.0 if factually accurate and concise, else 0.0.",
-            ),
-            weight=0.8,
-        ),
-    ]
+judge = LLMJudgeVerifier(
+    model="deepseek-chat",
+    api_key="sk-...",
+    base_url="https://api.deepseek.com/v1",
+    rubric="Score 1.0 (passed=true) if factually accurate and concise, else 0.0.",
 )
-```
 
----
 
-### 形态 B：沙箱驱动的 Coding / Terminal 环境（原生防 Reward Hacking）
+async def verify_with_gate_and_judge(ctx: VerifyContext) -> RewardResult:
+    # 1. 低成本规则门控：格式不达标直接短路归零，不花钱调 Judge
+    if "ANSWER:" not in ctx.summary.final_text:
+        return RewardResult(reward=0.0, success=False, components={"format": 0.0, "judge": 0.0})
 
-对于需要执行 shell 命令或代码测试的任务，直接复用 `SandboxProvider` SPI 与两种内置防作弊环境——**同一套环境代码无需修改，即可在本地子进程、Harbor (Docker/Modal/Daytona)、WarmPool Broker 和加固 K8s 之间自由切换**：
+    # 2. 异步调用独立 Judge 服务（保留 INFRA_ERROR / TIMEOUT 故障状态）
+    j_res = await judge.verify(ctx)
+    if j_res.status != VerifyStatus.OK:
+        return j_res
 
-1. **Post-Rollout Test Injection（适合 Terminal-Bench / OS 状态任务）**：
-   - 使用 `HarborTaskEnvironment(provider)`：初始沙箱中**没有任何隐藏测试**，模型完成全部 `step()` 后，`verify()` 再通过 `upload_hidden_tests()` 上传 `task.ground_truth["hidden_tests"]` 并执行测试。
-   - 若已有 Terminal-Bench / Harbor 目录结构（`instruction.md` + `task.toml` + `tests/`），直接一行加载：
-     ```python
-     from lego_rl.sandbox import HarborTaskAdapter, HarborTaskEnvironment, LocalSubprocessSandboxProvider
-
-     task = HarborTaskAdapter.load_task_dir("/path/to/my-task")
-     provider = LocalSubprocessSandboxProvider()  # 上集群直接换成 HarborSandboxProvider / WarmPoolSandboxProvider
-     env = HarborTaskEnvironment(provider, exec_timeout_s=30.0, verify_timeout_s=120.0)
-     ```
-
-2. **Clean-Room Artifact Verification（推荐用于 SWE / 代码修复任务）**：
-   - 使用 `CleanRoomCodingEnvironment(rollout_provider, verify_provider=...)`：`verify()` 仅从 rollout 沙箱提取纯 `git diff` 补丁并**立刻释放 rollout 沙箱**；先经 `validate_patch_paths()` 拦截越界路径（`..`、`.git/`、`hidden_tests` 以及 `sitecustomize.py`/`conftest.py`/`pytest.py` 等测试劫持文件），再在一个全新洁净室沙箱中 `git apply` 并运行隐藏测试。
-   - **防幸存者偏差**：隐藏测试阶段若因模型写出死循环而超时，按 `reward=0.0`（`VerifyStatus.OK`）正常扣分，而不是当作 `INFRA_ERROR` 丢弃。
-
----
-
-### 形态 C：独立进程 / 多语言远程环境服务（`RemoteEnvServer`）
-
-当你的环境有重型纯 Python CPU 校验（如复杂 `SymPy`）、特殊系统依赖、或希望由独立团队维护时，用 5 行代码把任意 `Environment` 暴露成独立 HTTP 服务。**只需启动 1 个远程服务进程（默认 `max_sessions=1024`），即可同时并发承载几百个不同任务、不同 GRPO 组的 rollout**（每条 rollout 自动分配独立 `session_id` 与 `lease_ttl_s` 租约，无需按任务起多个服务）：
-
-```python
-# run_env_server.py
-import uvicorn
-from lego_rl.env import CalculatorMathEnv, RemoteEnvServer, TaskSpec
-
-# 服务端持有含 ground_truth 的任务库，客户端只需传 task_id，隐藏答案永不出服务端
-TASK_STORE: dict[str, TaskSpec] = {
-    "math-1": TaskSpec(
-        task_id="math-1",
-        domain="math",
-        prompt=[{"role": "user", "content": "Compute 123 * 456."}],
-        ground_truth={"answer": 56088},
+    total = 0.2 * 1.0 + 0.8 * j_res.reward
+    return RewardResult(
+        reward=total,
+        success=j_res.success,
+        components={"format": 1.0, "judge": j_res.reward},
     )
-}
-
-server = RemoteEnvServer(
-    CalculatorMathEnv,
-    task_loader=lambda tid: TASK_STORE[tid],
-    max_sessions=512,
-    default_lease_ttl_s=600.0,
-)
-
-if __name__ == "__main__":
-    uvicorn.run(server.app, host="0.0.0.0", port=8080)
-```
-
-训练或评测侧只需配置 `RemoteEnvGroupBuilder`（共享 HTTP 连接池 + 自动 Session 亲和性 + 断连自动映射为 `INFRA_ERROR`）：
-
-```python
-from lego_rl.env import RemoteEnvGroupBuilder
-
-builder = RemoteEnvGroupBuilder(
-    base_url="http://127.0.0.1:8080",
-    use_task_id_only=True,  # 只传 task_id，ground_truth 留在服务端
-)
 ```
 
 ---
 
-### 形态 D：接入外部黑盒 Agent Harness（SWE-agent / OpenHands / Codex CLI / OpenAI SDK）
+### 形态 B / C / D 速览（完整实战模板见 [`custom-integration-guide.md`](custom-integration-guide.md)）
 
-如果你已有一套自己控制多轮循环的外部 Agent（只认 OpenAI `OPENAI_BASE_URL`，含 `stream=True` SSE），无需把它拆写成 `reset/step`，直接用 `SandboxedAgentHarness` 或 `SubprocessAgentHarness` 包装，通过 `lego_rl.environment.type: harness` 一键接入 `verl` V1（底层由 `LocalHarnessProxy` 自动保留 TITO 与 Score Centering `topk_log_probs`）：
+除纯 Python 进程内环境外，`lego-rl` 原生提供另外三种主流生产接入形态：
 
-```python
-from lego_rl.bridge import SandboxedAgentHarness, SubprocessAgentHarness
-from lego_rl.sandbox import LocalSubprocessSandboxProvider
-
-# 方式 1：用外部 CLI 进程（自动注入 OPENAI_BASE_URL=http://127.0.0.1:<port>/sessions/{sid}/v1）
-cli_harness = SubprocessAgentHarness(
-    ["python3", "my_external_agent.py"],
-    verifier=my_async_verifier,
-)
-
-# 方式 2：外部 Agent + 沙箱 + Clean-Room 自动防作弊评分（完整范例见 examples/environments/harness_coding/）
-coding_harness = SandboxedAgentHarness(
-    LocalSubprocessSandboxProvider(),
-    run_agent=my_streaming_openai_agent,
-)
-```
+- **形态 B — 沙箱驱动 Coding / Terminal 环境（策略与机制解耦）**：
+  - 核心积木 `SandboxEnvironment(provider, verifier=..., prepare_sandbox=...)` 提供隔离沙箱生命周期与内置 `bash` + 自定义扩展工具；
+  - 搭配 Post-Rollout 隐藏测试注入（参考 [`examples/environments/terminal_bench/`](../../examples/environments/terminal_bench/)）或双沙箱净室验证积木 `CleanRoomVerifier(verify_provider, scorer=...)`（参考 [`examples/environments/python_bugfix/`](../../examples/environments/python_bugfix/)）。
+- **形态 C — 独立进程 / 多语言远程环境服务（`RemoteEnvServer`）**：
+  - 5 行代码把任意 `Environment` 暴露为独立 HTTP 服务（1 个服务默认并发承载 `max_sessions=1024` 条跨任务 rollout，支持 `use_task_id_only=True` 让 `ground_truth` 永不出服务端），或由 Go/Rust/Java 微服务直接实现 5 个 REST 端点（详见 [`custom-integration-guide.md` 第 2 节](custom-integration-guide.md#2-接入你自己的远程环境服务python-或任意语言)）。
+- **形态 D — 外部黑盒 Agent Harness（SWE-agent / OpenHands / Codex CLI / OpenAI SDK）**：
+  - 用 `SubprocessAgentHarness` 或 `SandboxedAgentHarness` 包装，配 `lego_rl.environment.type: harness` 即可经 Worker 本机 `LocalHarnessProxy` 自动保留 TITO 与 Score Centering `topk_log_probs`（详见 [`custom-integration-guide.md` 第 3 节](custom-integration-guide.md#3-接入外部黑盒-agent-harnesscodex-cli--claude-code--swe-agent--openhands--openai-sdk) 及 [`examples/environments/harness_coding/`](../../examples/environments/harness_coding/)）。
 
 ---
 
@@ -275,6 +198,14 @@ coding_harness = SandboxedAgentHarness(
 将你的自定义环境工厂（无参 `() -> Environment`，或声明 `sandbox_provider` 参数以自动接收 `lego_rl.sandbox` 注入的沙箱后端，如 `create_env(sandbox_provider=None) -> Environment`）写在任意可 import 的模块里，然后参考 [examples/recipes/verl_v1_grpo_multi_domain.yaml](../../examples/recipes/verl_v1_grpo_multi_domain.yaml) 或 [examples/environments/deepcoder/train.sh](../../examples/environments/deepcoder/train.sh) 配置 Hydra：
 
 ```yaml
+data:
+  train_files: data/train.parquet
+  val_files: data/val.parquet
+  return_raw_chat: true        # 必配：保留原始对话消息列表给 LegoAgentLoopManager
+
+transfer_queue:
+  enable: true                 # 必配：启用 verl V1 TransferQueue 数据通道
+
 actor_rollout_ref:
   model:
     path: Qwen/Qwen2.5-7B-Instruct
@@ -288,20 +219,23 @@ actor_rollout_ref:
       agent_loop_manager_class: lego_rl.adapters.verl.manager.LegoAgentLoopManager
 
 lego_rl:
-  tool_parser: hermes          # 复用 verl 原生 ToolParser（hermes / qwen / deepseek / ...）
-  # 单环境配置：
+  tool_parser: hermes          # 复用 verl 原生 ToolParser（无工具环境自动跳过解析，多域零冲突）
+  # 单环境配置（4 种通用接入模式: custom | custom_group | remote_http | harness）：
   environment:
-    type: custom               # 可选: calculator_math | remote_http | harbor_task | clean_room_coding | harness | custom | custom_group
-    factory: my_pkg.envs.make_quiz_env
-  # 或多领域混合训练（按数据集中 domain / data_source 自动路由）：
+    type: custom
+    factory: my_pkg.envs:create_quiz_env
+  # 或多领域混合训练（按数据集中 domain / data_source 自动路由，支持按域独立 sandbox 与 rollout 超参）：
   # environments:
   #   math:
-  #     type: calculator_math
+  #     factory: examples.environments.calculator_math.env:create_env
+  #     rollout:
+  #       max_turns: 4
   #   swe:
-  #     type: clean_room_coding
-  #     exec_timeout_s: 30.0
+  #     factory: examples.environments.python_bugfix.env:create_env
+  #     rollout:
+  #       max_turns: 30
+  #       episode_timeout_s: 900.0
   #   remote_env:
-  #     type: remote_http
   #     endpoint: http://env-server:8080
   #     use_task_id_only: true
   sandbox:
@@ -312,7 +246,7 @@ lego_rl:
     max_turns: 16
     step_timeout_s: 30.0
     verify_timeout_s: 120.0
-    episode_timeout_s: 600.0
+    episode_timeout_s: 300.0
     infra_error_retries: 2
 ```
 
@@ -322,6 +256,8 @@ lego_rl:
 
 ```bash
 uv run python -m verl.trainer.main_ppo \
+  data.return_raw_chat=True \
+  transfer_queue.enable=True \
   ++actor_rollout_ref.rollout.agent.agent_loop_manager_class=lego_rl.adapters.verl.manager.LegoAgentLoopManager \
   +lego_rl.tool_parser=hermes \
   +lego_rl.environment.type=custom \
@@ -350,13 +286,15 @@ uv run python -m verl.trainer.main_ppo \
 2. **重型 CPU 校验必须进程外隔离**：
    - 不要在进程内 `async def verify()` 中直接跑耗时的同步 `SymPy` 或本地编译；放到 `RemoteEnvServer` 或沙箱中执行，避免卡死 `asyncio` 事件循环。
 3. **隐藏测试绝不能放进初始沙箱**：
-   - 使用 `HarborTaskEnvironment`（Post-Rollout Test Injection）或 `CleanRoomCodingEnvironment`（Clean-Room Patch Verification），确保 `step()` 期间模型无法看到或篡改测试集。
+   - 使用 Post-Rollout 隐藏测试注入（参考 [`examples/environments/terminal_bench/env.py`](../../examples/environments/terminal_bench/env.py)）或 `CleanRoomVerifier` 洁净室产物验证（参考 [`examples/environments/python_bugfix/env.py`](../../examples/environments/python_bugfix/env.py)），确保 `step()` 期间模型无法看到或篡改测试集。
 4. **数据集 `uid` 不能包含下划线 `_`**：
    - `verl` V1 的 `tq_schema.uid_of()` 按首个 `_` 切分键名，确保 prompt `uid` 使用连字符或十六进制（如 `task-001` 而非 `task_001`）。
 5. **`close()` 必须幂等且不抛异常**：
    - 超时、取消或失败时 `EpisodeRunner` 会自动在 `finally` 中调用 `close()`；确保重复调用 `close()` 安全无副作用。
-6. **在本地先用 `EvalRunner` 跑通再上 GPU**：
-   - 先用 `MockPolicyClient` 跑单测（毫秒级），再用 `OpenAIPolicyClient` 接真实模型 API 跑 10~20 道题检查 tool 解析与打分逻辑，确认零 Bug 后再切 `verl` 上 GPU 训练。
+6. **上 GPU 前跑一次 `lego-rl check-data` 预检，并按需开启 `lego_rl.debug` 抽样落盘**：
+   - 先用 `MockPolicyClient` 跑单测（毫秒级），再用 `OpenAIPolicyClient` 接真实模型 API 跑 10~20 道题验证工具与打分；
+   - 启动 `verl` 前执行 `uv run lego-rl check-data data/train.parquet --config your_cfg.yaml`，1 秒拦截 `uid` 下划线、未注册 `data_source` 域名或 `env.reset()` 初始化错误；
+   - 真机训练时可加 `+lego_rl.debug.dump_jsonl_dir=/path/to/rollout_logs`（默认 5% 抽样 + `INFRA_ERROR` / 超时 / 工具报错 100% 落盘），随时用 `jq` 查看多轮对话、`diagnostics` 与 `response_mask` token 统计。
 
 ---
 

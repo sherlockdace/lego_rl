@@ -12,7 +12,7 @@
 | :--- | :--- | :--- |
 | **1. 以新版 `verl` 作为底层训练底座，不从零重写训练框架** | **完全正确** | `verl` 已具备生产级 HybridFlow 调度、FSDP/Megatron-LM 训练、vLLM/SGLang 异步推理、Token-In-Token-Out (TITO) `AgentLoop`、`TransferQueue` 数据面解耦以及 `rollout_is` / `routed_experts` 支持。**关键修正**：绝不 fork 或魔改 `verl` 内部训练内核，而是通过 `verl` 官方扩展面做“薄适配层 + 独立环境层”，确保可平滑跟随上游升级。 |
 | **2. 不用 `uni-agent`，想要类似 `NeMo-Gym` 的通用环境与打分框架** | **方向正确，但需规避代理陷阱** | `uni-agent` 定位偏向外部黑盒 Agent Harness（如 SWE-agent / Claude Code）接入网关，对通用 RL 环境建模（状态机、多环境组合、细粒度 Reward、独立单测与离线 Eval）偏重且与 `verl` 运行时耦合较深。**关键修正**：借鉴 `NeMo-Gym` 的 **Resources Server（状态 + 工具 + Verifier 解耦）**，但**绝不借鉴其把 Model Server（LLM 采样代理）放入环境侧的做法**——推理采样必须留在训练框架一侧，否则会破坏 TITO 与算法采样元数据回传。 |
-| **3. 环境与训练框架完全解耦，同时支持 `StableReinforce` 等需额外采样/概率信息的算法** | **最核心的架构张力，必须显式解开** | 一旦把环境做成纯 HTTP 代理并包住模型推理，额外概率信息（如 `rollout_logprobs`、截断后真实采样概率 `sampling_logprobs`、`StableReinforce` stability info、MoE `routed_experts`）就会在网络序列化与重分词中丢失或失真。**解法**：采用 **控制面-推理面-环境面三权分立** + **`sequence_id` 侧车 Provenance 存储**，使环境层对概率和算法 **100% 无感知**，采样元数据在训练侧闭环传导。 |
+| **3. 环境与训练框架完全解耦，同时支持 `StableReinforce` / Score Centering 等需额外采样/概率信息的算法** | **最核心的架构张力，必须显式解开** | 一旦把环境做成纯 HTTP 代理并包住模型推理，额外概率信息（如 `rollout_log_probs`、采样器 top-k 分布 `rollout_topk_*`、MoE `routed_experts`）就会在网络序列化与重分词中丢失或失真。**解法**：采用 **控制面-推理面-环境面三权分立** + **原生对齐直通 `verl` `TransferQueue`**（辅以按需可选的 `ProvenanceStore` 侧车），使环境层对概率和算法 **100% 无感知**，采样元数据在训练侧无损闭环传导。 |
 | **4. 参考 MAI-2 (`Rocket`) / Thinking Machines (`Tinker`)，但保持克制；决定 Sandbox 是否使用 `Harbor`** | **非常清醒，决定权已落地** | `lego-rl` 的核心价值是**“把 Environment & Sandbox 优雅地与 `verl` 融合”**，而非重造多租户算力平台或万卡弹性集群控制器。**Sandbox 明确决策**：核心层抽象极简 `SandboxProvider` SPI；**阶段一默认集成 Harbor** 快速承接 Terminal-Bench / Docker / Modal / Daytona 生态；**中大规模通过独立 Warm Pool Broker + K8s/gVisor 替换后端**，环境代码零修改。 |
 
 ---
@@ -73,7 +73,7 @@
 | **核心定位** | 训练引擎 + 黑盒 Agent 网关 | 微服务环境/验证器平台 | 托管算力 API + 极简 RL 抽象 | 万卡级自研全栈异步 RL | **`verl` 与通用环境/沙箱的解耦融合层** |
 | **环境与训练解耦度** | 低~中（绑在 verl 生态） | 极高（HTTP 微服务） | 高（纯 Python `Env`） | 中~高（Ray 内部抽象） | **极高（零 `verl`/`torch` 依赖，支持进程内与远程服务双形态）** |
 | **采样控制权归属** | 训练侧（`LLMServerClient`） | 环境侧代理（`ModelServer`） | 后端服务（`sample()`） | 独立 Sampler Fleet | **训练侧（直连 `verl`，保证 TITO 与零损耗元数据）** |
-| **算法扩展元数据（StableReinforce 等）** | 通过 `AgentLoopOutput.extra_fields` | 易受 HTTP 代理与序列化限制 | `sequence_id` + 服务端缓存 | 内核级定制一致性 | **分级存储：Inline 标量 + Sidecar `ProvenanceStore(sequence_id)`** |
+| **算法扩展元数据（Score Centering / Router Replay / TIS）** | 通过 `AgentLoopOutput.extra_fields`（部分特性仅限单轮） | 易受 HTTP 代理与序列化限制 | `sequence_id` + 服务端缓存 | 内核级定制一致性 | **多轮原生对齐直通 `TransferQueue` + 可选 `ProvenanceStore(sequence_id)`** |
 | **沙箱管理策略** | 绑定 FaaS / SWE-ReX | 各 ResourcesServer 自管 | 用户自接 Modal/本地 | Azure Container Apps / SEE | **`SandboxProvider` SPI：阶段一用 Harbor，大规模切 WarmPool/K8s** |
 | **工程复杂度** | 中 | 中~高（4层服务部署） | 低（用户侧）/ 极高（平台侧） | 极高 | **低~中（克制聚焦，只做融合层）** |
 
@@ -89,6 +89,7 @@
 
 ### 4.2 明确非目标（Non-Goals / Out-of-Scope）
 为了防止系统膨胀成另一个难以维护的巨无霸，以下内容明确**不做**：
+- **不实现任何 RL 训练算法、Loss 函数或 Advantage 估计器**：PPO / GRPO / RLOO / Rollout IS & RS / Score Centering 等训练侧数学逻辑 100% 归属上游 `verl`，`lego-rl` 绝不实现 `loss_hooks`。
 - **不重写分布式训练后端**：FSDP / Megatron-LM / 参数同步 / 权重切分全部交给 `verl`。
 - **不维护定制推理引擎 Fork**：直接使用 `verl` 管理的 vLLM / SGLang，不自行魔改推理算子。
 - **不做多租户 SaaS 托管平台**：不复刻 Tinker 的云端多租户 LoRA 池化调度服务。

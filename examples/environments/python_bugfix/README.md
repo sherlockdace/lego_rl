@@ -1,6 +1,6 @@
 # `python_bugfix` — Clean-Room 防作弊 Python 代码修复环境
 
-本示例展示如何基于 `lego-rl` 构建一个**真实、生产级防作弊的多轮代码修复 RL 环境**，同时完整复用 `CleanRoomCodingEnvironment`、`EvalRunner`、`RemoteEnvServer` 与 `verl` V1 适配器。
+本示例展示如何基于 `lego-rl` 的通用积木（`SandboxEnvironment` + 策略无关的 `CleanRoomVerifier`）构建一个**真实、生产级防作弊的多轮代码修复 RL 环境**，并无缝复用 `EvalRunner`、`RemoteEnvServer` 与 `verl` V1 适配器。
 
 ---
 
@@ -53,7 +53,7 @@ uv run python examples/environments/python_bugfix/env.py --mode eval
 uv run python examples/environments/python_bugfix/env.py \
   --mode eval \
   --task-id bugfix-lru-cache-ttl \
-  --base-url https://api.deepseek.com \
+  --base-url https://api.deepseek.com/v1 \
   --model deepseek-chat \
   --group-size 2
 ```

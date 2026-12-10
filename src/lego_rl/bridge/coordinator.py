@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from lego_rl.bridge.episode import ContextCompactor, EpisodeRunConfig, EpisodeRunner
 from lego_rl.bridge.policy_client import AbstractPolicyClient, ToolParser
+from lego_rl.bridge.rollout_logger import RolloutJsonlLogger
 from lego_rl.bridge.token_builder import ConversationTokenBuilder, TokenizerProtocol
 from lego_rl.env.protocol import EnvGroupBuilder, Environment, RewardResult, TaskSpec, TrajectorySummary
 from lego_rl.env.verifier import aggregate_metrics
@@ -118,6 +119,7 @@ class GroupRolloutCoordinator:
         context_compactor: ContextCompactor | None = None,
         tool_parser: ToolParser | None = None,
         episode_runner: EpisodeRunner | None = None,
+        rollout_logger: RolloutJsonlLogger | None = None,
     ) -> None:
         self._runner = episode_runner or EpisodeRunner(
             policy_client=policy_client,
@@ -126,6 +128,7 @@ class GroupRolloutCoordinator:
             context_compactor=context_compactor,
             tool_parser=tool_parser,
         )
+        self._rollout_logger = rollout_logger
 
     async def aclose(self) -> None:
         """Release any background resources owned by the underlying ``EpisodeRunner``."""
@@ -139,6 +142,7 @@ class GroupRolloutCoordinator:
         *,
         group_id: str | None = None,
         current_step: int | None = None,
+        partition: str = "train",
     ) -> GroupRolloutResult:
         """Execute a rollout group concurrently using ``asyncio`` coroutines."""
         gid = group_id or f"grp-{task.task_id}-{uuid.uuid4().hex[:8]}"
@@ -150,11 +154,19 @@ class GroupRolloutCoordinator:
         # Allocate initial primary environments as one batch so custom EnvGroupBuilder
         # implementations can share read-only setup/snapshots across the group.
         primary_envs = await group_builder.make_envs(task, group_size=config.effective_launch_size)
-        probe_envs = (
-            await group_builder.make_envs(task, group_size=config.baseline_probe_count)
-            if config.baseline_probe_count > 0
-            else []
-        )
+        try:
+            probe_envs = (
+                await group_builder.make_envs(task, group_size=config.baseline_probe_count)
+                if config.baseline_probe_count > 0
+                else []
+            )
+        except BaseException:
+            for env in primary_envs:
+                try:
+                    await env.close()
+                except Exception:
+                    pass
+            raise
 
         primary_tasks: list[asyncio.Task[_EpisodeOutcome]] = [
             asyncio.create_task(
@@ -188,32 +200,47 @@ class GroupRolloutCoordinator:
             for i, env in enumerate(probe_envs)
         ]
 
-        completed_primary, dropped_infra, dropped_stale, cancelled, infra_details = await self._collect_primary(
-            primary_tasks,
-            config=config,
-            current_step=current_step,
-        )
+        failed_outcomes: list[_EpisodeOutcome] = []
+        try:
+            (
+                completed_primary,
+                primary_failed,
+                dropped_infra,
+                dropped_stale,
+                cancelled,
+                infra_details,
+            ) = await self._collect_primary(
+                primary_tasks,
+                config=config,
+                current_step=current_step,
+            )
+            failed_outcomes.extend(primary_failed)
 
-        is_valid_group = len(completed_primary) >= config.effective_min_group_size
-        completed_probes: list[_EpisodeOutcome] = []
-        if probe_tasks:
-            if not is_valid_group:
-                # Avoid wasting compute waiting on baseline probes for an already invalid group.
-                await self._cancel_tasks(probe_tasks)
-            else:
-                for outcome in await asyncio.gather(*probe_tasks):
-                    verdict = await self._classify_outcome(
-                        outcome, config=config, current_step=current_step
-                    )
-                    if verdict == "infra":
-                        dropped_infra += 1
-                        detail = outcome[0].meta.error_detail
-                        if detail and detail not in infra_details and len(infra_details) < 5:
-                            infra_details.append(detail)
-                    elif verdict == "stale":
-                        dropped_stale += 1
-                    else:
-                        completed_probes.append(outcome)
+            is_valid_group = len(completed_primary) >= config.effective_min_group_size
+            completed_probes: list[_EpisodeOutcome] = []
+            if probe_tasks:
+                if not is_valid_group:
+                    # Avoid wasting compute waiting on baseline probes for an already invalid group.
+                    await self._cancel_tasks(probe_tasks)
+                else:
+                    for outcome in await asyncio.gather(*probe_tasks):
+                        verdict = await self._classify_outcome(
+                            outcome, config=config, current_step=current_step
+                        )
+                        if verdict == "infra":
+                            dropped_infra += 1
+                            failed_outcomes.append(outcome)
+                            detail = outcome[0].meta.error_detail
+                            if detail and detail not in infra_details and len(infra_details) < 5:
+                                infra_details.append(detail)
+                        elif verdict == "stale":
+                            dropped_stale += 1
+                        else:
+                            completed_probes.append(outcome)
+        finally:
+            lingering = [t for t in (*primary_tasks, *probe_tasks) if not t.done()]
+            if lingering:
+                await self._cancel_tasks(lingering)
 
         valid_pairs = [(t, s, r) for t, s, r in completed_primary if r is not None]
         if valid_pairs:
@@ -236,6 +263,17 @@ class GroupRolloutCoordinator:
         baseline_reward_mean = sum(probe_rewards) / len(probe_rewards) if probe_rewards else None
         if baseline_reward_mean is not None:
             group_metrics["baseline_probe/reward_mean"] = baseline_reward_mean
+
+        if self._rollout_logger is not None and self._rollout_logger.enabled:
+            await self._rollout_logger.log_group(
+                task=task,
+                outcomes=[*completed_primary, *completed_probes, *failed_outcomes],
+                group_id=gid,
+                is_valid_group=is_valid_group,
+                partition=partition,
+                step=current_step,
+                max_response_tokens=config.max_response_tokens,
+            )
 
         all_trajectories = [t for t, _, _ in completed_primary] + [t for t, _, _ in completed_probes]
 
@@ -267,8 +305,9 @@ class GroupRolloutCoordinator:
         *,
         config: RolloutConfig,
         current_step: int | None,
-    ) -> tuple[list[_EpisodeOutcome], int, int, int, list[str]]:
+    ) -> tuple[list[_EpisodeOutcome], list[_EpisodeOutcome], int, int, int, list[str]]:
         completed: list[_EpisodeOutcome] = []
+        failed: list[_EpisodeOutcome] = []
         dropped_infra = 0
         dropped_stale = 0
         cancelled = 0
@@ -284,6 +323,7 @@ class GroupRolloutCoordinator:
                 )
                 if verdict == "infra":
                     dropped_infra += 1
+                    failed.append(outcome)
                     detail = outcome[0].meta.error_detail
                     if detail and detail not in infra_details and len(infra_details) < 5:
                         infra_details.append(detail)
@@ -297,7 +337,7 @@ class GroupRolloutCoordinator:
                 pending.clear()
                 break
 
-        return completed[: config.group_size], dropped_infra, dropped_stale, cancelled, infra_details
+        return completed[: config.group_size], failed, dropped_infra, dropped_stale, cancelled, infra_details
 
     async def _classify_outcome(
         self,

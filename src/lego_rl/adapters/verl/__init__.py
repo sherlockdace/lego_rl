@@ -15,8 +15,10 @@ from lego_rl.adapters.verl.converter import (
     trajectory_key,
 )
 from lego_rl.adapters.verl.factory import (
+    build_domain_rollout_configs_from_verl_config,
     build_env_registry_from_lego_config,
     build_rollout_configs_from_verl_config,
+    build_rollout_debug_config_from_verl_config,
     create_verl_workers,
 )
 from lego_rl.adapters.verl.llm_client import (
@@ -50,8 +52,10 @@ __all__ = [
     "VerlPolicyClient",
     "VerlTrajectoryConverter",
     "VerlTransferQueueBackend",
+    "build_domain_rollout_configs_from_verl_config",
     "build_env_registry_from_lego_config",
     "build_rollout_configs_from_verl_config",
+    "build_rollout_debug_config_from_verl_config",
     "create_verl_workers",
     "prompt_dict_to_task_spec",
     "prompt_status_tag",

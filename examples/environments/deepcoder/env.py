@@ -56,6 +56,7 @@ sol_path = sys.argv[1]
 fn_name = sys.argv[2]
 res_fd = int(sys.argv[3])
 raw_in = json.loads(sys.stdin.read())
+sys.argv = [sol_path]
 
 
 def _write_result(payload: dict) -> None:
@@ -116,7 +117,12 @@ with os.fdopen(res_fd, "w", encoding="utf-8") as fh:
 
 
 def _norm_stdio(s: str) -> list[str]:
-    return [line.strip() for line in s.strip().splitlines() if line.strip()]
+    lines = [line.rstrip() for line in s.splitlines()]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
 
 
 def _parse_maybe_json(val):
@@ -266,8 +272,14 @@ if __name__ == "__main__":
 
 
 def extract_python_code(text: str) -> str | None:
-    """Extract the last Python Markdown code block from model output."""
+    """Extract the last Python Markdown code block from model output (outside ``<think>``)."""
     if not text or not text.strip():
+        return None
+    if "</think>" in text:
+        text = text.rsplit("</think>", 1)[-1]
+    elif "<think>" in text:
+        text = text.split("<think>", 1)[0]
+    if not text.strip():
         return None
     py_matches = _PYTHON_FENCE_RE.findall(text)
     if py_matches:
@@ -315,7 +327,8 @@ class DeepCoderEnv(Environment):
         if self._task is None:
             return RewardResult(reward=0.0, status=VerifyStatus.INFRA_ERROR, diagnostics={"error": "no active task"})
 
-        if not self._code:
+        code = self._code if self._code is not None else extract_python_code(trajectory_summary.final_text)
+        if not code:
             return RewardResult(
                 reward=0.0,
                 success=False,
@@ -353,7 +366,7 @@ class DeepCoderEnv(Environment):
         handle = None
         try:
             handle = await self._provider.acquire(spec)
-            await self._provider.upload_bytes(handle, "solution.py", self._code.encode("utf-8"))
+            await self._provider.upload_bytes(handle, "solution.py", code.encode("utf-8"))
             await self._provider.upload_bytes(handle, "tests.json", runner_tests_payload.encode("utf-8"))
             await self._provider.upload_bytes(handle, "_runner.py", _SANDBOX_RUNNER_PY.encode("utf-8"))
             res = await self._provider.exec(

@@ -223,3 +223,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# RL training / Hydra / Ray / OS runtime artifacts
+wandb/
+outputs/
+multirun/
+checkpoints/
+ray_results/
+.DS_Store

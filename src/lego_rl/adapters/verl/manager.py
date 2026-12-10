@@ -31,6 +31,7 @@ from lego_rl.adapters.verl.tq_backend import (
 from lego_rl.bridge.coordinator import GroupRolloutCoordinator, RolloutConfig
 from lego_rl.bridge.packer import TrajectoryPacker
 from lego_rl.bridge.policy_client import AbstractPolicyClient, ToolParser
+from lego_rl.bridge.rollout_logger import RolloutJsonlLogger
 from lego_rl.bridge.token_builder import ConversationTokenBuilder, TokenizerProtocol
 from lego_rl.env.protocol import EnvGroupBuilder, TaskSpec
 from lego_rl.env.registry import EnvRegistry
@@ -57,9 +58,17 @@ def _extract_prompt_items(batch: Any) -> tuple[list[dict[str, Any]], bool]:
                 validate = bool(item_val)
         return items, validate
 
-    validate = bool(_unwrap_value(batch["validate"])) if "validate" in batch else False
     if "validate" in batch:
+        raw_val = _unwrap_value(batch["validate"])
+        if isinstance(raw_val, (Sequence, set)) and not isinstance(raw_val, (str, bytes)):
+            validate = bool(next(iter(raw_val), False))
+        elif hasattr(raw_val, "ndim") and getattr(raw_val, "ndim", 0) > 0:
+            validate = bool(raw_val[0]) if len(raw_val) > 0 else False
+        else:
+            validate = bool(raw_val)
         batch.pop("validate", None)
+    else:
+        validate = False
 
     n = len(batch)
     items = []
@@ -125,6 +134,8 @@ class LegoRolloutWorker:
         tq_backend: TransferQueueBackend,
         rollout_config: RolloutConfig,
         val_rollout_config: RolloutConfig | None = None,
+        domain_rollout_configs: Mapping[str, RolloutConfig] | None = None,
+        domain_val_rollout_configs: Mapping[str, RolloutConfig] | None = None,
         env_registry: EnvRegistry | None = None,
         default_group_builder: EnvGroupBuilder | None = None,
         default_env_name: str | None = None,
@@ -132,6 +143,7 @@ class LegoRolloutWorker:
         tool_parser: ToolParser | None = None,
         packer: TrajectoryPacker | None = None,
         converter: VerlTrajectoryConverter | None = None,
+        rollout_logger: RolloutJsonlLogger | None = None,
         include_non_trainable: bool = False,
         task_spec_converter: Callable[[dict[str, Any]], TaskSpec] = prompt_dict_to_task_spec,
     ) -> None:
@@ -140,6 +152,8 @@ class LegoRolloutWorker:
         self._tq = tq_backend
         self._rollout_config = rollout_config
         self._val_rollout_config = val_rollout_config
+        self._domain_rollout_configs = dict(domain_rollout_configs or {})
+        self._domain_val_rollout_configs = dict(domain_val_rollout_configs or {})
         self._registry = env_registry
         self._default_builder = default_group_builder
         self._default_env_name = default_env_name
@@ -148,6 +162,7 @@ class LegoRolloutWorker:
             tokenizer=tokenizer,
             provenance_store=provenance_store,
             tool_parser=tool_parser,
+            rollout_logger=rollout_logger,
         )
         self._packer = packer or TrajectoryPacker()
         self._converter = converter or VerlTrajectoryConverter()
@@ -175,6 +190,11 @@ class LegoRolloutWorker:
         if self.background_tasks:
             await asyncio.gather(*list(self.background_tasks))
 
+    async def aclose(self) -> None:
+        """Await pending rollouts and release worker-owned coordinator resources."""
+        await self.wait_all()
+        await self._coordinator.aclose()
+
     async def _run_prompt_group(self, prompt: dict[str, Any], *, partition_id: str) -> None:
         uid = str(prompt["uid"])
         if "_" in uid:
@@ -197,11 +217,13 @@ class LegoRolloutWorker:
         try:
             task = self._task_spec_converter(prompt)
             builder = self._resolve_builder(task)
-            cfg = (
-                self._val_rollout_config
-                if partition_id == "val" and self._val_rollout_config is not None
-                else self._rollout_config
-            )
+            if partition_id == "val":
+                cfg = self._domain_val_rollout_configs.get(
+                    task.domain,
+                    self._val_rollout_config if self._val_rollout_config is not None else self._rollout_config,
+                )
+            else:
+                cfg = self._domain_rollout_configs.get(task.domain, self._rollout_config)
             if "__rollout_n__" in prompt:
                 n = int(prompt["__rollout_n__"])
                 cfg = cfg.model_copy(
@@ -213,6 +235,14 @@ class LegoRolloutWorker:
                         ),
                     }
                 )
+            if "__do_sample__" in prompt and not bool(prompt["__do_sample__"]):
+                greedy_sp = {
+                    **cfg.sampling_params,
+                    "temperature": 0.0,
+                    "top_p": 1.0,
+                    "top_k": -1,
+                }
+                cfg = cfg.model_copy(update={"sampling_params": greedy_sp})
 
             result = await self._coordinator.run_group(
                 task,
@@ -220,6 +250,7 @@ class LegoRolloutWorker:
                 cfg,
                 group_id=uid,
                 current_step=global_steps,
+                partition=partition_id,
             )
 
             if not result.is_valid_group:
@@ -259,6 +290,8 @@ class LegoRolloutWorker:
                     "input_ids",
                     "position_ids",
                     "raw_prompt_ids",
+                    "__rollout_n__",
+                    "__do_sample__",
                 }
             }
             prompt_meta.setdefault("data_source", task.domain)
@@ -268,8 +301,12 @@ class LegoRolloutWorker:
             for traj in trajectories:
                 packed_subs = [
                     sub
-                    for sub in self._packer.pack_trajectory(traj)
-                    if len(sub.response_ids) > 0 and int(sub.response_mask.sum()) > 0
+                    for sub in self._packer.pack_trajectory(
+                        traj,
+                        max_response_tokens=cfg.max_response_tokens,
+                    )
+                    if len(sub.response_ids) > 0
+                    and (int(sub.response_mask.sum()) > 0 or (self._include_non_trainable and not sub.trainable))
                 ]
                 if not packed_subs:
                     continue
@@ -442,4 +479,16 @@ class LegoAgentLoopManager:
             await asyncio.gather(*list(self._dispatch_tasks))
         await asyncio.gather(
             *[worker.wait_all() for worker in self.workers if hasattr(worker, "wait_all")]
+        )
+
+    async def aclose(self) -> None:
+        """Await in-flight tasks and shut down all local or Ray workers."""
+        await self.wait_all()
+        if self.workers and hasattr(self.workers[0], "aclose") and hasattr(self.workers[0].aclose, "remote"):
+            import ray  # type: ignore[import-not-found]
+
+            ray.get([worker.aclose.remote() for worker in self.workers])
+            return
+        await asyncio.gather(
+            *[worker.aclose() for worker in self.workers if hasattr(worker, "aclose")]
         )

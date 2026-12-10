@@ -18,8 +18,10 @@ class EnvRegistry:
         self._group_builders: dict[str, GroupBuilderFactory] = {}
 
     def register_env(self, name: str, factory: EnvFactory, *, overwrite: bool = False) -> None:
-        if name in self._env_factories and not overwrite:
-            raise ValueError(f"Environment '{name}' is already registered.")
+        if (name in self._env_factories or name in self._group_builders) and not overwrite:
+            raise ValueError(f"Environment or group builder '{name}' is already registered.")
+        if overwrite:
+            self._group_builders.pop(name, None)
         self._env_factories[name] = factory
 
     def register_group_builder(
@@ -29,8 +31,10 @@ class EnvRegistry:
         *,
         overwrite: bool = False,
     ) -> None:
-        if name in self._group_builders and not overwrite:
-            raise ValueError(f"EnvGroupBuilder '{name}' is already registered.")
+        if (name in self._group_builders or name in self._env_factories) and not overwrite:
+            raise ValueError(f"EnvGroupBuilder or environment '{name}' is already registered.")
+        if overwrite:
+            self._env_factories.pop(name, None)
         self._group_builders[name] = factory
 
     def create_env(self, name: str) -> Environment:

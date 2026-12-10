@@ -1,121 +1,122 @@
-"""Composable verifier abstractions and rollout reward metric aggregation."""
+"""Unified, task-agnostic verifier contract and rollout metric aggregation.
+
+Inspired by NeMo-Gym's ``verify()`` lifecycle: core ``lego_rl.env`` defines only
+the universal ``VerifyContext`` -> ``RewardResult`` contract and metric
+aggregation helpers. Concrete grading logic (deterministic rules, SymPy, sandbox
+test suites, LLM-as-a-Judge, fallback/weighted combinations) belongs to each
+task or example in plain Python without rigid framework DSLs.
+"""
 
 from __future__ import annotations
 
-import inspect
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import inspect
+from typing import Any
 
 from lego_rl.env.protocol import RewardResult, TaskSpec, TrajectorySummary, VerifyStatus
 
 
+_ROLLOUT_SANDBOX_RELEASED_KEY = "_rollout_sandbox_released"
+
+
+@dataclass
+class VerifyContext:
+    """Unified verification context shared across ``Environment`` and ``AgentHarness``.
+
+    Attributes:
+        task: The ``TaskSpec`` being evaluated (carrying ``ground_truth`` & ``metadata``).
+        summary: Semantic episode summary (messages, final_text, num_turns, step_rewards).
+        state: Mutable per-episode state / artifacts dictionary populated during rollout.
+        sandbox_provider: Optional ``SandboxProvider`` bound to this episode.
+        sandbox_handle: Optional active rollout ``SandboxHandle`` (prior to release).
+    """
+
+    task: TaskSpec
+    summary: TrajectorySummary
+    state: dict[str, Any] = field(default_factory=dict)
+    sandbox_provider: Any | None = None
+    sandbox_handle: Any | None = None
+
+    def mark_rollout_sandbox_released(self) -> None:
+        """Record that the verifier already released the rollout ``sandbox_handle`` early."""
+        self.state[_ROLLOUT_SANDBOX_RELEASED_KEY] = True
+
+    @property
+    def rollout_sandbox_released(self) -> bool:
+        """Return ``True`` if a verifier (e.g. ``CleanRoomVerifier``) released ``sandbox_handle``."""
+        return bool(self.state.get(_ROLLOUT_SANDBOX_RELEASED_KEY))
+
+
 class Verifier(ABC):
-    """Abstract verifier computing a structured ``RewardResult``."""
+    """Minimal abstract verifier computing a ``RewardResult`` from a ``VerifyContext``."""
 
     @abstractmethod
-    async def verify(
-        self,
-        task: TaskSpec,
-        summary: TrajectorySummary,
-    ) -> RewardResult:
-        """Evaluate ``summary`` against ``task`` and return a ``RewardResult``."""
+    async def verify(self, ctx: VerifyContext) -> RewardResult:
+        """Evaluate ``ctx`` and return a structured ``RewardResult``."""
+
+
+VerifierLike = (
+    Verifier
+    | Callable[[VerifyContext], RewardResult | Awaitable[RewardResult]]
+    | Callable[[TaskSpec, TrajectorySummary], RewardResult | Awaitable[RewardResult]]
+)
 
 
 class CallableVerifier(Verifier):
-    """Adapter turning a sync or async callable into a ``Verifier``."""
+    """Adapter turning a sync or async verification function into a ``Verifier``.
+
+    Accepts either:
+    - ``fn(ctx: VerifyContext) -> RewardResult | Awaitable[RewardResult]`` (1 positional arg), or
+    - ``fn(task: TaskSpec, summary: TrajectorySummary) -> RewardResult | Awaitable[RewardResult]`` (2 positional args).
+    """
 
     def __init__(
         self,
-        fn: Callable[[TaskSpec, TrajectorySummary], RewardResult | Awaitable[RewardResult]],
+        fn: (
+            Callable[[VerifyContext], RewardResult | Awaitable[RewardResult]]
+            | Callable[[TaskSpec, TrajectorySummary], RewardResult | Awaitable[RewardResult]]
+        ),
     ) -> None:
         self._fn = fn
+        self._accepts_two_args = _callable_prefers_two_args(fn)
 
-    async def verify(
-        self,
-        task: TaskSpec,
-        summary: TrajectorySummary,
-    ) -> RewardResult:
-        result = self._fn(task, summary)
+    async def verify(self, ctx: VerifyContext) -> RewardResult:
+        if self._accepts_two_args:
+            two_arg_fn: Any = self._fn
+            result = two_arg_fn(ctx.task, ctx.summary)
+        else:
+            one_arg_fn: Any = self._fn
+            result = one_arg_fn(ctx)
         if inspect.isawaitable(result):
             return await result
         return result
 
 
-@dataclass(frozen=True)
-class VerifierComponent:
-    """Single named rubric entry inside a ``CompositeVerifier``."""
+def _callable_prefers_two_args(fn: Callable[..., Any]) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    positional = [
+        p
+        for p in sig.parameters.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+    if len(positional) >= 2 and not has_varargs:
+        return True
+    return False
 
-    name: str
-    verifier: Verifier
-    weight: float = 1.0
-    gate: bool = False
-    gate_threshold: float = 0.0
 
-
-class CompositeVerifier(Verifier):
-    """Weighted and gated rubric verifier.
-
-    * Gated components (``gate=True``) are evaluated in order; if a gate fails
-      (``result.reward <= gate_threshold``), remaining components are skipped
-      and total reward becomes ``0.0`` while preserving component diagnostics.
-    * Any ``INFRA_ERROR`` or ``TIMEOUT`` status from a sub-verifier propagates
-      immediately so infrastructure faults are never disguised as ``reward=0.0``.
-    """
-
-    def __init__(self, components: Sequence[VerifierComponent]) -> None:
-        if not components:
-            raise ValueError("CompositeVerifier requires at least one component.")
-        self._components = tuple(components)
-
-    async def verify(
-        self,
-        task: TaskSpec,
-        summary: TrajectorySummary,
-    ) -> RewardResult:
-        scores: dict[str, float] = {}
-        diagnostics: dict[str, object] = {}
-        total = 0.0
-        all_success: list[bool] = []
-
-        for comp in self._components:
-            res = await comp.verifier.verify(task, summary)
-            scores[comp.name] = res.reward
-            if res.diagnostics:
-                diagnostics[comp.name] = res.diagnostics
-
-            if res.status != VerifyStatus.OK:
-                return RewardResult(
-                    reward=0.0,
-                    success=None,
-                    components=scores,
-                    status=res.status,
-                    diagnostics=diagnostics,
-                )
-
-            if res.success is not None:
-                all_success.append(res.success)
-
-            if comp.gate and res.reward <= comp.gate_threshold:
-                diagnostics["gated_by"] = comp.name
-                return RewardResult(
-                    reward=0.0,
-                    success=False,
-                    components=scores,
-                    status=VerifyStatus.OK,
-                    diagnostics=diagnostics,
-                )
-
-            total += comp.weight * res.reward
-
-        success = all(all_success) if all_success else None
-        return RewardResult(
-            reward=total,
-            success=success,
-            components=scores,
-            status=VerifyStatus.OK,
-            diagnostics=diagnostics,
-        )
+def ensure_verifier(verifier: VerifierLike) -> Verifier:
+    """Normalize a ``Verifier`` instance or callable into a ``Verifier``."""
+    if isinstance(verifier, Verifier):
+        return verifier
+    if callable(verifier):
+        return CallableVerifier(verifier)
+    raise TypeError(f"Expected a Verifier or callable, got {type(verifier).__name__}")
 
 
 def aggregate_metrics(results: Sequence[RewardResult]) -> dict[str, float]:

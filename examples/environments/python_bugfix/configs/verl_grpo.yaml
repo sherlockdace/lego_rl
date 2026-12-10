@@ -27,6 +27,7 @@ data:
   max_prompt_length: 2048
   max_response_length: 4096
   truncation: left
+  return_raw_chat: true
 
 algorithm:
   adv_estimator: grpo
@@ -90,9 +91,9 @@ lego_rl:
   worker_factory: lego_rl.adapters.verl.factory.create_verl_workers
   tool_parser: hermes
   environment:
-    type: clean_room_coding
+    type: custom
     domain: python_bugfix
-    exec_timeout_s: 30.0
+    factory: examples.environments.python_bugfix.env.create_env
   sandbox:
     # Switch freely: local | harbor | warm_pool | k8s
     provider: local

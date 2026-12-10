@@ -13,10 +13,8 @@ from typing import Any, Literal, Protocol
 from pydantic import BaseModel, Field
 
 from lego_rl.bridge.token_builder import (
-    ConversationTokenBuilder,
     SimpleUTF8TokenBuilder,
     SimpleUTF8Tokenizer,
-    TokenizerProtocol,
 )
 from lego_rl.env.protocol import Action, ToolCall, parse_tool_arguments
 from lego_rl.provenance.records import TurnSamplingRecord
@@ -76,6 +74,7 @@ class SamplingRequest(BaseModel):
     record_rollout_logprobs: bool = True
     record_sampling_logprobs: bool = False
     record_stability_info: bool = False
+    enable_tool_parser: bool = True
     messages: list[dict[str, Any]] | None = None
     tools: list[dict[str, Any]] | None = None
 

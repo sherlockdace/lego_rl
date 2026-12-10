@@ -1,4 +1,4 @@
-"""External black-box Agent Harness abstractions & Clean-Room sandbox orchestration.
+"""External black-box Agent Harness abstractions & policy-free sandbox orchestration.
 
 Bridges arbitrary external Agent Harnesses (SWE-agent, OpenHands, Codex CLI,
 Claude Code, OpenAI SDK loops) into ``lego-rl``'s unified ``EpisodeRunner`` ->
@@ -8,15 +8,17 @@ pipeline with zero duplicated scheduling, retry, or provenance code.
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 import asyncio
+from collections.abc import Awaitable, Callable, Sequence
+import contextlib
+from dataclasses import dataclass, field
+import inspect
 import os
 import signal
 import time
-import uuid
-from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
 from typing import Any
+import uuid
 
 from lego_rl.bridge.harness_proxy import LocalHarnessProxy
 from lego_rl.bridge.policy_client import AbstractPolicyClient, ToolParser
@@ -32,6 +34,7 @@ from lego_rl.env.protocol import (
     TrajectorySummary,
     VerifyStatus,
 )
+from lego_rl.env.verifier import Verifier, VerifyContext
 from lego_rl.provenance.records import (
     Trajectory,
     TrajectoryMeta,
@@ -39,14 +42,14 @@ from lego_rl.provenance.records import (
     TrajectoryStatus,
 )
 from lego_rl.provenance.store import ProvenanceStore
-from lego_rl.sandbox.clean_room import (
-    CleanRoomArtifactVerifier,
-    SandboxSetupHook,
-    _default_prepare_sandbox,
-)
-from lego_rl.sandbox.spi import SandboxHandle, SandboxProvider, SandboxSpec
+from lego_rl.sandbox.shell import SandboxSetupHook
+from lego_rl.sandbox.spi import SandboxHandle, SandboxProvider, SandboxSpec, read_stream_bounded
 
-HarnessVerifyHook = Callable[["HarnessContext"], Awaitable[RewardResult]]
+HarnessVerifyHook = (
+    Verifier
+    | Callable[["HarnessContext"], RewardResult | Awaitable[RewardResult]]
+    | Callable[[VerifyContext], RewardResult | Awaitable[RewardResult]]
+)
 HarnessRunHook = Callable[["HarnessContext"], Awaitable[None]]
 
 
@@ -61,10 +64,36 @@ class HarnessContext:
     model: str = "lego-rl-policy"
     seed: int | None = None
     max_turns: int = 16
+    episode_timeout_s: float | None = None
     sandbox_provider: SandboxProvider | None = None
     sandbox_handle: SandboxHandle | None = None
     asgi_app: Any | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def state(self) -> dict[str, Any]:
+        """Alias of ``metadata`` matching ``VerifyContext.state``."""
+        return self.metadata
+
+    def to_verify_context(self) -> VerifyContext:
+        """Project this ``HarnessContext`` into a unified ``VerifyContext``."""
+        return VerifyContext(
+            task=self.task,
+            summary=TrajectorySummary(task_id=self.task.task_id, metadata=dict(self.metadata)),
+            state=self.metadata,
+            sandbox_provider=self.sandbox_provider,
+            sandbox_handle=self.sandbox_handle,
+        )
+
+
+async def _invoke_harness_verifier(verifier: HarnessVerifyHook, ctx: HarnessContext) -> RewardResult:
+    if isinstance(verifier, Verifier):
+        return await verifier.verify(ctx.to_verify_context())
+    fn: Any = verifier
+    res = fn(ctx)
+    if inspect.isawaitable(res):
+        return await res
+    return res
 
 
 class AgentHarness(ABC):
@@ -85,15 +114,14 @@ class AgentHarness(ABC):
 
 
 class SandboxedAgentHarness(AgentHarness):
-    """Pairs any external agent runner with an isolated rollout sandbox & Clean-Room verifier.
+    """Pairs any external agent runner (callable or ``AgentHarness``) with an isolated sandbox & ``Verifier``.
 
     Workflow:
-    1. Acquires a rollout sandbox from ``rollout_provider`` and runs ``prepare_rollout``.
+    1. Acquires a rollout sandbox from ``rollout_provider`` and runs optional ``prepare_rollout``.
     2. Invokes ``run_agent(ctx)`` with ``ctx.sandbox_provider`` & ``ctx.sandbox_handle`` attached.
-    3. Scores the result using either a custom ``verifier(ctx)`` or
-       ``CleanRoomArtifactVerifier`` (which extracts ``git diff``, immediately releases
-       the dirty rollout sandbox, and runs hidden tests in a fresh clean-room sandbox).
-    4. Always releases the rollout sandbox in ``finally`` on error, timeout, or cancel.
+    3. Evaluates the episode via the unified ``verifier`` (e.g. ``CleanRoomVerifier`` or any
+       custom ``Verifier`` / async callable).
+    4. Always releases the rollout sandbox in ``finally`` if not already released by ``verifier``.
     """
 
     def __init__(
@@ -101,45 +129,46 @@ class SandboxedAgentHarness(AgentHarness):
         rollout_provider: SandboxProvider,
         run_agent: HarnessRunHook,
         *,
-        verify_provider: SandboxProvider | None = None,
-        clean_room_verifier: CleanRoomArtifactVerifier | None = None,
-        verifier: HarnessVerifyHook | None = None,
+        verifier: HarnessVerifyHook,
         prepare_rollout: SandboxSetupHook | None = None,
     ) -> None:
         self._rollout_provider = rollout_provider
         self._run_agent = run_agent
-        self._custom_verifier = verifier
-        self._clean_room_verifier = (
-            clean_room_verifier
-            if clean_room_verifier is not None
-            else (None if verifier is not None else CleanRoomArtifactVerifier(verify_provider or rollout_provider))
-        )
-        self._prepare_rollout = prepare_rollout or _default_prepare_sandbox
+        self._verifier = verifier
+        self._prepare_rollout = prepare_rollout
 
     async def run(self, ctx: HarnessContext) -> RewardResult:
         spec = SandboxSpec.model_validate(ctx.task.sandbox_spec) if ctx.task.sandbox_spec else SandboxSpec()
         handle: SandboxHandle | None = None
-        released_by_clean_room = False
         try:
             handle = await self._rollout_provider.acquire(spec)
-            await self._prepare_rollout(self._rollout_provider, handle, ctx.task)
+            if self._prepare_rollout is not None:
+                maybe = self._prepare_rollout(self._rollout_provider, handle, ctx.task)
+                if inspect.isawaitable(maybe):
+                    await maybe
             ctx.sandbox_provider = self._rollout_provider
             ctx.sandbox_handle = handle
 
-            await self._run_agent(ctx)
+            try:
+                if ctx.episode_timeout_s is not None and ctx.episode_timeout_s > 0:
+                    await asyncio.wait_for(self._run_agent(ctx), timeout=ctx.episode_timeout_s)
+                else:
+                    await self._run_agent(ctx)
+            except TimeoutError:
+                # Soft agent-loop timeout: preserve partial sandbox edits and invoke verifier
+                # (matching EpisodeRunner's episode_timeout_s behavior), while keeping sandbox
+                # acquire/prepare/verify infrastructure timeouts classified as INFRA_ERROR.
+                ctx.metadata["agent_timed_out"] = True
 
-            if self._custom_verifier is not None:
-                return await self._custom_verifier(ctx)
-
-            assert self._clean_room_verifier is not None
-            released_by_clean_room = True
-            return await self._clean_room_verifier.verify_from_rollout_sandbox(
-                task=ctx.task,
-                rollout_provider=self._rollout_provider,
-                rollout_handle=handle,
-            )
-        except (asyncio.CancelledError, TimeoutError):
+            return await _invoke_harness_verifier(self._verifier, ctx)
+        except asyncio.CancelledError:
             raise
+        except TimeoutError as exc:
+            return RewardResult(
+                reward=0.0,
+                status=VerifyStatus.TIMEOUT,
+                diagnostics={"stage": "sandboxed_harness", "error": str(exc)},
+            )
         except Exception as exc:
             return RewardResult(
                 reward=0.0,
@@ -147,7 +176,7 @@ class SandboxedAgentHarness(AgentHarness):
                 diagnostics={"stage": "sandboxed_harness", "error": str(exc)},
             )
         finally:
-            if handle is not None and not released_by_clean_room:
+            if handle is not None and not ctx.to_verify_context().rollout_sandbox_released:
                 await self._rollout_provider.release(handle, dirty=True)
 
 
@@ -173,6 +202,7 @@ class SubprocessAgentHarness(AgentHarness):
         extra_env: dict[str, str] | None = None,
         timeout_s: float = 300.0,
         fail_on_nonzero_exit: bool = False,
+        max_output_bytes: int = 65536,
     ) -> None:
         self._command = command
         self._verifier = verifier
@@ -180,6 +210,7 @@ class SubprocessAgentHarness(AgentHarness):
         self._extra_env = dict(extra_env or {})
         self._timeout_s = timeout_s
         self._fail_on_nonzero_exit = fail_on_nonzero_exit
+        self._max_output_bytes = max_output_bytes
 
     async def run(self, ctx: HarnessContext) -> RewardResult:
         argv = list(self._command(ctx) if callable(self._command) else self._command)
@@ -214,22 +245,34 @@ class SubprocessAgentHarness(AgentHarness):
             stderr=asyncio.subprocess.PIPE,
             start_new_session=(os.name == "posix"),
         )
+
+        async def _communicate_bounded() -> tuple[bytes, bytes]:
+            out_b, err_b, _ = await asyncio.gather(
+                read_stream_bounded(proc.stdout, self._max_output_bytes),
+                read_stream_bounded(proc.stderr, self._max_output_bytes),
+                proc.wait(),
+            )
+            return out_b, err_b
+
         try:
-            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=self._timeout_s)
+            stdout_b, stderr_b = await asyncio.wait_for(_communicate_bounded(), timeout=self._timeout_s)
         except (TimeoutError, asyncio.CancelledError):
             if os.name == "posix" and proc.pid is not None:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError):
-                    proc.kill()
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
             else:
-                proc.kill()
-            await proc.wait()
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
             raise
 
         ctx.metadata["subprocess_exit_code"] = proc.returncode
-        ctx.metadata["subprocess_stdout"] = stdout_b.decode("utf-8", errors="replace")[:4096]
-        ctx.metadata["subprocess_stderr"] = stderr_b.decode("utf-8", errors="replace")[:4096]
+        ctx.metadata["subprocess_stdout"] = stdout_b[: self._max_output_bytes].decode("utf-8", errors="replace")
+        ctx.metadata["subprocess_stderr"] = stderr_b[: self._max_output_bytes].decode("utf-8", errors="replace")
 
         if self._fail_on_nonzero_exit and proc.returncode != 0:
             return RewardResult(
@@ -242,7 +285,7 @@ class SubprocessAgentHarness(AgentHarness):
                 },
             )
 
-        return await self._verifier(ctx)
+        return await _invoke_harness_verifier(self._verifier, ctx)
 
 
 class HarnessEnvironment(Environment):
@@ -322,11 +365,7 @@ def _make_harness_infra_result(
             error_detail=detail,
         ),
     )
-    summary = TrajectorySummary(
-        episode_id=episode_id,
-        task_id=task_id,
-        status=TrajectoryStatus.INFRA_ERROR.value,
-    )
+    summary = TrajectorySummary(task_id=task_id)
     return traj, summary, None
 
 
@@ -385,7 +424,7 @@ class HarnessEpisodeExecutor:
     ) -> tuple[Trajectory, TrajectorySummary, RewardResult | None]:
         episode_id = f"ep-{uuid.uuid4().hex[:10]}"
         proxy = await self._ensure_proxy(env, config)
-        lease_ttl_s = max(config.episode_timeout_s + config.verify_timeout_s + 60.0, 300.0)
+        lease_ttl_s = max(config.reset_timeout_s + config.episode_timeout_s + config.verify_timeout_s + 60.0, 300.0)
         sid = proxy.open_session(
             task_id=task.task_id,
             group_id=group_id,
@@ -397,6 +436,9 @@ class HarnessEpisodeExecutor:
             record_sampling_logprobs=config.record_sampling_logprobs,
             record_stability_info=config.record_stability_info,
             max_turns=config.max_turns,
+            max_prompt_tokens=config.max_prompt_tokens,
+            max_response_tokens=config.max_response_tokens,
+            prompt_truncation=config.prompt_truncation,
             role=role,
             trainable=trainable,
         )
@@ -407,6 +449,7 @@ class HarnessEpisodeExecutor:
             model=env.model_name,
             seed=seed,
             max_turns=config.max_turns,
+            episode_timeout_s=config.episode_timeout_s,
             asgi_app=proxy.app,
         )
 
@@ -424,19 +467,32 @@ class HarnessEpisodeExecutor:
         try:
             reward_res = await asyncio.wait_for(
                 env.run_harness(ctx),
-                timeout=config.episode_timeout_s + config.verify_timeout_s,
+                timeout=config.reset_timeout_s + config.episode_timeout_s + config.verify_timeout_s,
             )
-            if reward_res.status == VerifyStatus.INFRA_ERROR:
+            truncated_by_budget, last_error = proxy.get_session_diagnostics(sid)
+            if last_error is not None:
                 await proxy.abort_session(sid)
                 finished = True
-                return _infra(f"Harness verify infrastructure error: {reward_res.diagnostics}")
+                return _infra(last_error)
+
+            if reward_res.status != VerifyStatus.OK:
+                await proxy.abort_session(sid)
+                finished = True
+                return _infra(f"Harness verify returned {reward_res.status.value}: {reward_res.diagnostics}")
+
+            if ctx.metadata.get("agent_timed_out"):
+                traj_status = TrajectoryStatus.TRUNCATED_TIMEOUT
+            elif truncated_by_budget:
+                traj_status = TrajectoryStatus.TRUNCATED_LENGTH
+            else:
+                traj_status = TrajectoryStatus.COMPLETED
 
             try:
                 traj, messages = await proxy.afinish_session_with_messages(
                     sid,
                     reward=reward_res.reward,
                     success=reward_res.success,
-                    status=TrajectoryStatus.COMPLETED,
+                    status=traj_status,
                     reward_components=reward_res.components,
                     diagnostics=reward_res.diagnostics,
                 )
@@ -447,15 +503,18 @@ class HarnessEpisodeExecutor:
             if not traj.turns:
                 return _infra("Harness completed without issuing any tracked LLM turns.")
             summary = TrajectorySummary(
-                episode_id=episode_id,
                 task_id=task.task_id,
                 messages=messages,
                 final_text=_extract_last_assistant_text(messages),
                 num_turns=len(traj.turns),
-                status=traj.meta.status.value,
             )
             return traj, summary, reward_res
         except TimeoutError:
+            _, last_error = proxy.get_session_diagnostics(sid)
+            if last_error is not None:
+                await proxy.abort_session(sid)
+                finished = True
+                return _infra(last_error)
             try:
                 traj, messages = await proxy.afinish_session_with_messages(
                     sid,
@@ -477,12 +536,10 @@ class HarnessEpisodeExecutor:
                 diagnostics={"timed_out": True},
             )
             summary = TrajectorySummary(
-                episode_id=episode_id,
                 task_id=task.task_id,
                 messages=messages,
                 final_text=_extract_last_assistant_text(messages),
                 num_turns=len(traj.turns),
-                status=traj.meta.status.value,
             )
             return traj, summary, timeout_reward
         except asyncio.CancelledError:

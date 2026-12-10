@@ -1,6 +1,6 @@
 """Sandbox WarmPool Broker (reference service) and ``WarmPoolSandboxProvider`` client.
 
-Implements the Stage 2/3 control-plane boundary from ``docs/05-sandbox-management.md``:
+Implements the Stage 2/3 control-plane boundary from ``docs/architecture/05-sandbox-management.md``:
 - Per-image pre-warmed standby pools (``warm_pool_targets`` + ``prefetch_images``)
 - Concurrency cap & fast backpressure (HTTP 503)
 - Mandatory lease TTL + lock-serialized orphan Lease Reaper
@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
+import logging
 import time
 import uuid
 from collections import deque
@@ -32,6 +34,8 @@ from lego_rl.sandbox.spi import (
     SandboxProvider,
     SandboxSpec,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class AcquireSandboxRequest(BaseModel):
@@ -94,6 +98,8 @@ class WarmPoolMetrics:
             f"lego_sandbox_infra_errors_total {self.infra_errors}",
             "# TYPE lego_sandbox_reaper_killed_orphans_total counter",
             f"lego_sandbox_reaper_killed_orphans_total {self.reaper_killed_orphans}",
+            "# TYPE lego_sandbox_exec_total counter",
+            f"lego_sandbox_exec_total {self.exec_total}",
             "# TYPE lego_sandbox_exec_timeouts_total counter",
             f"lego_sandbox_exec_timeouts_total {self.exec_timeouts}",
         ]
@@ -199,19 +205,35 @@ class WarmPoolBroker:
             warm_spec.image == req_spec.image
             and warm_spec.cpu_cores >= req_spec.cpu_cores
             and warm_spec.memory_mb >= req_spec.memory_mb
+            and warm_spec.disk_mb >= req_spec.disk_mb
+            and warm_spec.max_output_bytes == req_spec.max_output_bytes
             and warm_spec.network_mode == req_spec.network_mode
             and warm_spec.env_vars == req_spec.env_vars
         )
 
-    def _pop_compatible_warm(self, req_spec: SandboxSpec) -> SandboxHandle | None:
+    async def _pop_compatible_warm(self, req_spec: SandboxSpec) -> SandboxHandle | None:
         pool = self._warm_pools.get(req_spec.image)
         if not pool:
             return None
-        for idx, (handle, warm_spec) in enumerate(pool):
-            if self._is_warm_spec_compatible(warm_spec, req_spec):
-                del pool[idx]
-                return handle
-        return None
+        now = self._clock()
+        expired_handles: list[SandboxHandle] = []
+        chosen: SandboxHandle | None = None
+        kept: deque[tuple[SandboxHandle, SandboxSpec]] = deque()
+        while pool:
+            handle, warm_spec = pool.popleft()
+            if handle.lease_expires_at <= now:
+                expired_handles.append(handle)
+            elif chosen is None and self._is_warm_spec_compatible(warm_spec, req_spec):
+                chosen = handle
+            else:
+                kept.append((handle, warm_spec))
+        self._warm_pools[req_spec.image] = kept
+        for stale in expired_handles:
+            try:
+                await self._backend.release(stale, dirty=True)
+            except Exception:
+                logger.exception("Error releasing expired warm standby sandbox '%s'", stale.sandbox_id)
+        return chosen
 
     async def _release_entry(self, entry: _LeasedSandbox, *, dirty: bool) -> None:
         async with entry.lock:
@@ -220,15 +242,18 @@ class WarmPoolBroker:
             entry.released = True
             target = self._warm_targets.get(entry.spec.image, 0)
             pool = self._warm_pools.setdefault(entry.spec.image, deque())
-            if not dirty and len(pool) < target:
+            if not dirty and len(pool) < target and entry.backend_handle.lease_expires_at > self._clock():
                 pool.append((entry.backend_handle, entry.spec))
                 return
-            await self._backend.release(entry.backend_handle, dirty=True)
+            try:
+                await self._backend.release(entry.backend_handle, dirty=True)
+            except Exception:
+                logger.exception("Error releasing backend sandbox '%s'", entry.backend_handle.sandbox_id)
 
     async def reap_expired(self) -> int:
-        """Reclaim all active leases whose TTL has elapsed."""
+        """Reclaim all active leases and stale warm standbys whose TTL has elapsed."""
         now = self._clock()
-        expired_ids = [bid for bid, entry in self._active.items() if entry.expires_at <= now]
+        expired_ids = [bid for bid, entry in list(self._active.items()) if entry.expires_at <= now]
         reaped = 0
         for bid in expired_ids:
             entry = self._active.pop(bid, None)
@@ -237,6 +262,24 @@ class WarmPoolBroker:
             await self._release_entry(entry, dirty=True)
             reaped += 1
             self.metrics.reaper_killed_orphans += 1
+
+        for img, pool in list(self._warm_pools.items()):
+            if not pool:
+                continue
+            kept: deque[tuple[SandboxHandle, SandboxSpec]] = deque()
+            stale_handles: list[SandboxHandle] = []
+            while pool:
+                handle, spec = pool.popleft()
+                if handle.lease_expires_at <= now:
+                    stale_handles.append(handle)
+                else:
+                    kept.append((handle, spec))
+            self._warm_pools[img] = kept
+            for stale in stale_handles:
+                try:
+                    await self._backend.release(stale, dirty=True)
+                except Exception:
+                    logger.exception("Error releasing expired standby sandbox '%s'", stale.sandbox_id)
         return reaped
 
     async def shutdown(self) -> None:
@@ -249,31 +292,65 @@ class WarmPoolBroker:
         for pool in self._warm_pools.values():
             while pool:
                 handle, _ = pool.popleft()
-                await self._backend.release(handle, dirty=True)
+                try:
+                    await self._backend.release(handle, dirty=True)
+                except Exception:
+                    logger.exception("Error releasing standby sandbox '%s' on shutdown", handle.sandbox_id)
         self._warm_pools.clear()
+
+    async def _get_valid_active_entry(self, sandbox_id: str) -> _LeasedSandbox:
+        entry = self._active.get(sandbox_id)
+        if entry is None:
+            raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' not found or expired.")
+        if entry.expires_at <= self._clock():
+            popped = self._active.pop(sandbox_id, None)
+            if popped is not None:
+                await self._release_entry(popped, dirty=True)
+                self.metrics.reaper_killed_orphans += 1
+            raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' not found or expired.")
+        return entry
+
+    @asynccontextmanager
+    async def _acquire_leased_sandbox(self, sandbox_id: str):
+        """Acquire an active leased sandbox under its lock and refresh its TTL."""
+        entry = await self._get_valid_active_entry(sandbox_id)
+        async with entry.lock:
+            if entry.released or entry.expires_at <= self._clock():
+                raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' already released or expired.")
+            entry.expires_at = self._clock() + entry.spec.lease_ttl_s
+            yield entry
 
     def _build_app(self) -> FastAPI:
         @asynccontextmanager
         async def lifespan(_app: FastAPI):
             stop_event = asyncio.Event()
-            for img, count in self._warm_targets.items():
-                if count > 0:
-                    await self.prewarm_image(img, count)
+            try:
+                for img, count in self._warm_targets.items():
+                    if count > 0:
+                        await self.prewarm_image(img, count)
+            except BaseException:
+                await self.shutdown()
+                raise
 
             async def _reaper_loop() -> None:
                 while not stop_event.is_set():
                     try:
                         await asyncio.wait_for(stop_event.wait(), timeout=self._reaper_interval_s)
                     except TimeoutError:
-                        await self.reap_expired()
+                        try:
+                            await self.reap_expired()
+                        except Exception:
+                            logger.exception("Unhandled error during WarmPoolBroker reap")
 
             reaper_task = asyncio.create_task(_reaper_loop())
             try:
                 yield
             finally:
                 stop_event.set()
-                await reaper_task
-                await self.shutdown()
+                try:
+                    await reaper_task
+                finally:
+                    await self.shutdown()
 
         app = FastAPI(title="lego-rl Sandbox WarmPool Broker", lifespan=lifespan)
 
@@ -291,7 +368,7 @@ class WarmPoolBroker:
             self._inflight_acquires += 1
             start = time.monotonic()
             try:
-                warm_handle = self._pop_compatible_warm(req.spec)
+                warm_handle = await self._pop_compatible_warm(req.spec)
                 if warm_handle is not None:
                     backend_handle = warm_handle
                     self.metrics.warm_pool_hits += 1
@@ -326,13 +403,7 @@ class WarmPoolBroker:
 
         @app.post("/v1/sandboxes/{sandbox_id}/exec", response_model=ExecResult)
         async def exec_cmd(sandbox_id: str, req: ExecSandboxRequest) -> ExecResult:
-            entry = self._active.get(sandbox_id)
-            if entry is None:
-                raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' not found or expired.")
-            async with entry.lock:
-                if entry.released:
-                    raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' already released.")
-                entry.expires_at = self._clock() + entry.spec.lease_ttl_s
+            async with self._acquire_leased_sandbox(sandbox_id) as entry:
                 try:
                     result = await self._backend.exec(
                         entry.backend_handle,
@@ -351,14 +422,18 @@ class WarmPoolBroker:
 
         @app.put("/v1/sandboxes/{sandbox_id}/files")
         async def upload_file(sandbox_id: str, req: UploadFileRequest) -> dict[str, Any]:
-            entry = self._active.get(sandbox_id)
-            if entry is None:
-                raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' not found or expired.")
-            async with entry.lock:
-                if entry.released:
-                    raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' already released.")
-                data = base64.b64decode(req.data_b64.encode("ascii"))
-                await self._backend.upload_bytes(entry.backend_handle, req.remote_path, data)
+            async with self._acquire_leased_sandbox(sandbox_id) as entry:
+                try:
+                    data = base64.b64decode(req.data_b64.encode("ascii"), validate=True)
+                except (binascii.Error, UnicodeEncodeError) as exc:
+                    raise HTTPException(status_code=400, detail=f"Invalid base64 file payload: {exc}") from exc
+                try:
+                    await self._backend.upload_bytes(entry.backend_handle, req.remote_path, data)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                except Exception as exc:
+                    self.metrics.infra_errors += 1
+                    raise HTTPException(status_code=500, detail=f"Sandbox upload failed: {exc}") from exc
                 return {"uploaded": True, "bytes": len(data)}
 
         @app.get("/v1/sandboxes/{sandbox_id}/files")
@@ -366,13 +441,16 @@ class WarmPoolBroker:
             sandbox_id: str,
             remote_path: str = Query(...),
         ) -> dict[str, Any]:
-            entry = self._active.get(sandbox_id)
-            if entry is None:
-                raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' not found or expired.")
-            async with entry.lock:
-                if entry.released:
-                    raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' already released.")
-                data = await self._backend.download_bytes(entry.backend_handle, remote_path)
+            async with self._acquire_leased_sandbox(sandbox_id) as entry:
+                try:
+                    data = await self._backend.download_bytes(entry.backend_handle, remote_path)
+                except FileNotFoundError as exc:
+                    raise HTTPException(status_code=404, detail=str(exc)) from exc
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                except Exception as exc:
+                    self.metrics.infra_errors += 1
+                    raise HTTPException(status_code=500, detail=f"Sandbox download failed: {exc}") from exc
                 return {"data_b64": base64.b64encode(data).decode("ascii")}
 
         @app.delete("/v1/sandboxes/{sandbox_id}")
@@ -421,6 +499,7 @@ class WarmPoolSandboxProvider(SandboxProvider):
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
+        self._timeout_s = timeout_s
         self._external_client = http_client is not None
         self._client = http_client or httpx.AsyncClient(
             base_url=self._base_url,
@@ -430,7 +509,12 @@ class WarmPoolSandboxProvider(SandboxProvider):
 
     async def acquire(self, spec: SandboxSpec, timeout_s: float = 60.0) -> SandboxHandle:
         req = AcquireSandboxRequest(spec=spec, timeout_s=timeout_s)
-        resp = await self._client.post(f"{self._base_url}/v1/sandboxes/acquire", json=req.model_dump())
+        http_timeout = max(self._timeout_s, timeout_s + 10.0)
+        resp = await self._client.post(
+            f"{self._base_url}/v1/sandboxes/acquire",
+            json=req.model_dump(),
+            timeout=http_timeout,
+        )
         resp.raise_for_status()
         handle = SandboxHandle.model_validate(resp.json())
         return handle.model_copy(update={"endpoint": self._base_url})
@@ -445,9 +529,11 @@ class WarmPoolSandboxProvider(SandboxProvider):
         env: dict[str, str] | None = None,
     ) -> ExecResult:
         req = ExecSandboxRequest(command=command, timeout_s=timeout_s, cwd=cwd, env=env)
+        http_timeout = max(self._timeout_s, timeout_s + 10.0)
         resp = await self._client.post(
             f"{self._base_url}/v1/sandboxes/{handle.sandbox_id}/exec",
             json=req.model_dump(),
+            timeout=http_timeout,
         )
         resp.raise_for_status()
         return ExecResult.model_validate(resp.json())

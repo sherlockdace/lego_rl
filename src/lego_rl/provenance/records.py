@@ -48,6 +48,13 @@ class TurnSamplingRecord(BaseModel):
 
     @model_validator(mode="after")
     def _validate_token_lengths(self) -> TurnSamplingRecord:
+        if self.turn_index < 0:
+            raise ValueError(f"turn_index must be >= 0, got {self.turn_index}.")
+        if self.effective_min_policy_version > self.effective_max_policy_version:
+            raise ValueError(
+                f"min_policy_version ({self.effective_min_policy_version}) > "
+                f"max_policy_version ({self.effective_max_policy_version})."
+            )
         n = len(self.gen_token_ids)
         if self.rollout_logprobs is not None and len(self.rollout_logprobs) != n:
             raise ValueError(
@@ -75,13 +82,50 @@ class TurnSamplingRecord(BaseModel):
                 raise ValueError(
                     f"topk_ids rows ({ids_arr.shape[0]}) != gen_token_ids length ({n})."
                 )
+            if ids_arr.shape[1] <= 0:
+                raise ValueError(f"topk_ids width k must be > 0, got {ids_arr.shape[1]}.")
         if self.support_complete is not None:
             sc_arr = np.asarray(self.support_complete)
             if sc_arr.shape != (n,):
                 raise ValueError(
                     f"support_complete shape {sc_arr.shape} != ({n},)."
                 )
+        if self.routed_experts is not None:
+            re_arr = np.asarray(self.routed_experts)
+            if re_arr.ndim < 2:
+                raise ValueError(f"routed_experts must have ndim >= 2, got shape {re_arr.shape}.")
         return self
+
+    def trim_trailing_gen_tokens(self, count: int) -> TurnSamplingRecord:
+        """Return a copy with ``count`` trailing generated boundary tokens trimmed."""
+        if count <= 0:
+            return self
+        n = len(self.gen_token_ids)
+        if count > n:
+            raise ValueError(f"Cannot trim {count} tokens from gen_token_ids of length {n}.")
+        keep = n - count
+        updates: dict[str, Any] = {
+            "gen_token_ids": self.gen_token_ids[:keep],
+        }
+        if self.rollout_logprobs is not None:
+            updates["rollout_logprobs"] = self.rollout_logprobs[:keep]
+        if self.sampling_logprobs is not None:
+            updates["sampling_logprobs"] = self.sampling_logprobs[:keep]
+        if self.scalar_extras:
+            updates["scalar_extras"] = {k: v[:keep] for k, v in self.scalar_extras.items()}
+        if self.topk_ids is not None and self.topk_logprobs is not None:
+            updates["topk_ids"] = np.asarray(self.topk_ids)[:keep]
+            updates["topk_logprobs"] = np.asarray(self.topk_logprobs)[:keep]
+        if self.support_complete is not None:
+            updates["support_complete"] = np.asarray(self.support_complete)[:keep]
+        if self.routed_experts is not None:
+            re_arr = np.asarray(self.routed_experts)
+            p_len = len(self.prompt_token_ids)
+            if re_arr.shape[0] == n:
+                updates["routed_experts"] = re_arr[:keep]
+            elif re_arr.shape[0] > p_len + keep:
+                updates["routed_experts"] = re_arr[: p_len + keep]
+        return type(self).model_validate({**self.__dict__, **updates})
 
     @property
     def effective_min_policy_version(self) -> int:
@@ -123,6 +167,12 @@ class TrajectoryMeta(BaseModel):
     trainable: bool = True
     status: TrajectoryStatus = TrajectoryStatus.COMPLETED
     error_detail: str | None = None
+
+    @model_validator(mode="after")
+    def _enforce_probe_default_non_trainable(self) -> TrajectoryMeta:
+        if self.role == TrajectoryRole.BASELINE_PROBE and "trainable" not in self.model_fields_set:
+            self.trainable = False
+        return self
 
     @property
     def is_valid_for_training(self) -> bool:

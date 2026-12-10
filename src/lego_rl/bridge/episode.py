@@ -25,6 +25,7 @@ from lego_rl.bridge.token_builder import (
     TokenizerProtocol,
     ensure_token_builder,
     invoke_append_turn,
+    truncate_prompt_tokens,
 )
 from lego_rl.env.protocol import (
     Environment,
@@ -137,8 +138,9 @@ class EpisodeRunner:
         for attempt in range(max_attempts):
             if attempt > 0 and config.infra_retry_backoff_s > 0:
                 await asyncio.sleep(config.infra_retry_backoff_s * (2 ** (attempt - 1)))
-            env = initial_env if attempt == 0 else await retry_env_supplier()
+            env: Environment | None = None
             try:
+                env = initial_env if attempt == 0 else await retry_env_supplier()
                 traj, summary, reward_res = await asyncio.wait_for(
                     self.run_once(
                         env=env,
@@ -172,10 +174,11 @@ class EpisodeRunner:
                     detail=f"Unhandled episode infrastructure error: {exc}",
                 )
             finally:
-                try:
-                    await env.close()
-                except Exception:
-                    pass
+                if env is not None:
+                    try:
+                        await env.close()
+                    except Exception:
+                        pass
 
             if traj.meta.status != TrajectoryStatus.INFRA_ERROR:
                 return traj, summary, reward_res
@@ -240,18 +243,6 @@ class EpisodeRunner:
 
         messages.extend(init_obs.messages)
         prompt_token_ids = self._token_builder.encode_messages(messages, tools=tools)
-        if config.max_prompt_tokens is not None and len(prompt_token_ids) > config.max_prompt_tokens:
-            if config.prompt_truncation == "right":
-                prompt_token_ids = prompt_token_ids[: config.max_prompt_tokens]
-            elif config.prompt_truncation == "left":
-                prompt_token_ids = prompt_token_ids[-config.max_prompt_tokens :]
-            elif config.prompt_truncation == "error":
-                return _infra(
-                    f"Encoded prompt length ({len(prompt_token_ids)}) exceeds "
-                    f"max_prompt_tokens ({config.max_prompt_tokens})."
-                )
-            else:
-                prompt_token_ids = prompt_token_ids[-config.max_prompt_tokens :]
         openai_tools = tools_to_openai(tools)
 
         deadline = self._clock() + config.episode_timeout_s
@@ -259,6 +250,7 @@ class EpisodeRunner:
         saw_task_error = False
         saw_step_timeout = False
         accumulated_response_tokens = 0
+        succeeded = False
 
         try:
             for turn_index in range(config.max_turns):
@@ -269,6 +261,20 @@ class EpisodeRunner:
                 if self._context_compactor is not None:
                     prompt_token_ids, messages = self._context_compactor(prompt_token_ids, messages)
 
+                if config.max_prompt_tokens is not None and len(prompt_token_ids) > config.max_prompt_tokens:
+                    if turn_index == 0:
+                        try:
+                            prompt_token_ids = truncate_prompt_tokens(
+                                prompt_token_ids,
+                                config.max_prompt_tokens,
+                                config.prompt_truncation,
+                            )
+                        except ValueError as exc:
+                            return _infra(str(exc))
+                    else:
+                        status = TrajectoryStatus.TRUNCATED_LENGTH
+                        break
+
                 req = SamplingRequest(
                     request_id=episode_id,
                     prompt_token_ids=prompt_token_ids,
@@ -276,6 +282,7 @@ class EpisodeRunner:
                     record_rollout_logprobs=config.record_rollout_logprobs,
                     record_sampling_logprobs=config.record_sampling_logprobs,
                     record_stability_info=config.record_stability_info,
+                    enable_tool_parser=bool(tools),
                     messages=list(messages),
                     tools=openai_tools,
                 )
@@ -290,10 +297,13 @@ class EpisodeRunner:
                 final_text = sample_out.text
                 accumulated_response_tokens += len(sample_out.record.gen_token_ids)
 
-                action = self._policy_client.to_action(sample_out, tool_parser=self._tool_parser)
+                action = self._policy_client.to_action(
+                    sample_out,
+                    tool_parser=self._tool_parser if tools else None,
+                )
                 assistant_msg: dict[str, Any] = {"role": "assistant", "content": sample_out.text}
                 if action.tool_calls:
-                    assistant_msg["tool_calls"] = [tc.model_dump() for tc in action.tool_calls]
+                    assistant_msg["tool_calls"] = [tc.to_openai_dict() for tc in action.tool_calls]
                 messages.append(assistant_msg)
 
                 if sample_out.stop_reason == "length":
@@ -335,11 +345,15 @@ class EpisodeRunner:
                     history_messages=messages,
                     tools=tools,
                 )
+                turn_record = sample_out.record
+                if token_update.trimmed_gen_tokens > 0:
+                    turn_record = turn_record.trim_trailing_gen_tokens(token_update.trimmed_gen_tokens)
+                    accumulated_response_tokens -= token_update.trimmed_gen_tokens
                 step_rewards.append(step_res.step_reward)
 
                 turns.append(
                     TurnEvent(
-                        sampling=sample_out.record,
+                        sampling=turn_record,
                         obs_token_ids=token_update.obs_token_ids,
                         step_reward=step_res.step_reward,
                         done=step_res.done,
@@ -351,9 +365,7 @@ class EpisodeRunner:
                 accumulated_response_tokens += len(token_update.obs_token_ids)
 
                 if step_res.done:
-                    if sample_out.stop_reason == "length":
-                        status = TrajectoryStatus.TRUNCATED_LENGTH
-                    elif saw_step_timeout:
+                    if saw_step_timeout:
                         status = TrajectoryStatus.TRUNCATED_TIMEOUT
                     elif saw_task_error:
                         status = TrajectoryStatus.ENV_TASK_ERROR
@@ -408,12 +420,12 @@ class EpisodeRunner:
                 success=reward_res.success,
                 diagnostics=dict(reward_res.diagnostics),
             )
+            succeeded = True
             return traj, summary, reward_res
-        except asyncio.CancelledError:
-            if self._provenance_store is not None and allocated_sequence_ids:
-                await self._provenance_store.delete(allocated_sequence_ids)
+        finally:
+            if not succeeded and self._provenance_store is not None and allocated_sequence_ids:
+                await self._provenance_store.delete(list(allocated_sequence_ids))
                 allocated_sequence_ids.clear()
-            raise
 
     @staticmethod
     def _make_infra_result(

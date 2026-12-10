@@ -1,18 +1,15 @@
 """Clean-Room Python Bug-Fix RL Environment example.
 
-Demonstrates the recommended `lego-rl` environment packaging pattern:
-- Loads tasks from ``data/example.jsonl`` into ``TaskSpec`` objects.
-- Uses ``CleanRoomCodingEnvironment`` (Anti-Hacking Mode 2):
-  1. Model explores and edits the repo inside a rollout sandbox (no hidden tests).
-  2. During ``verify()``, only ``git diff`` is extracted and the rollout sandbox is
-     released immediately.
-  3. A brand-new clean-room sandbox receives the base repo, applies the pure patch,
-     injects ``hidden_tests``, and runs ``unittest``.
-- Works identically across:
-  - Pure-CPU unit tests (``uv run pytest examples/environments/python_bugfix/test_env.py``)
-  - Live OpenAI-compatible API offline eval (``--mode eval``)
-  - Standalone HTTP ``RemoteEnvServer`` (``--mode serve`` — hidden tests stay server-side)
-  - Upstream ``verl`` V1 GRPO training (see ``configs/verl_grpo.yaml``)
+Demonstrates assembling a complete SWE / Python Bug-Fix environment out of
+``lego_rl.sandbox``'s generic ``SandboxEnvironment`` and ``CleanRoomVerifier``
+Lego bricks, while keeping ALL Python-specific patch policies and ``unittest``
+reward scoring strictly inside this example module:
+- ``prepare_bugfix_workspace``: writes ``initial_files`` and runs ``git init``.
+- ``validate_python_patch_paths``: task-specific Python anti-tampering policy
+  (blocks ``conftest.py``, ``pytest.py``, ``.pth``, symlinks, and hidden test paths).
+- ``score_python_bugfix``: maps ``CleanRoomOutcome`` -> ``RewardResult``.
+- ``create_clean_room_verifier``: builds a ``CleanRoomVerifier`` reused by BOTH
+  this white-box ``SandboxEnvironment`` AND ``examples/environments/harness_coding``!
 """
 
 from __future__ import annotations
@@ -20,10 +17,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+from collections.abc import Set as AbstractSet
 import json
 import os
+from pathlib import Path, PurePosixPath
 import tempfile
-from pathlib import Path
 from typing import Any
 
 from lego_rl.bridge import (
@@ -33,11 +31,27 @@ from lego_rl.bridge import (
     RolloutConfig,
     SimpleUTF8TokenBuilder,
 )
-from lego_rl.env import DefaultEnvGroupBuilder, EnvRegistry, RemoteEnvServer, TaskSpec
+from lego_rl.env import (
+    DefaultEnvGroupBuilder,
+    EnvRegistry,
+    Environment,
+    RemoteEnvServer,
+    RewardResult,
+    TaskSpec,
+    VerifyContext,
+    VerifyStatus,
+)
 from lego_rl.sandbox import (
-    CleanRoomCodingEnvironment,
+    CleanRoomOutcome,
+    CleanRoomVerifier,
+    ExecResult,
     LocalSubprocessSandboxProvider,
+    SandboxEnvironment,
+    SandboxHandle,
     SandboxProvider,
+    is_safe_relative_posix_path,
+    parse_git_patch,
+    upload_files,
 )
 
 ENV_DIR = Path(__file__).resolve().parent
@@ -50,6 +64,185 @@ GIT_INIT_SETUP_COMMAND = (
     "git add -A && "
     "git commit -q -m init"
 )
+
+_DISALLOWED_PYTHON_PATCH_BASENAMES: frozenset[str] = frozenset(
+    {
+        "sitecustomize.py",
+        "usercustomize.py",
+        "conftest.py",
+        "unittest.py",
+        "pytest.py",
+    }
+)
+
+
+def validate_python_patch_paths(
+    patch_bytes: bytes,
+    *,
+    hidden_test_paths: AbstractSet[str] = frozenset(),
+    initial_file_paths: AbstractSet[str] = frozenset(),
+) -> list[str]:
+    """Task-specific Python patch policy rejecting test-runner hijacks & hidden-test edits."""
+    parsed = parse_git_patch(patch_bytes)
+    violations: list[str] = []
+    if parsed.has_symlink_mode:
+        violations.append("symlink_mode_120000")
+
+    norm_hidden = {PurePosixPath(p).as_posix() for p in hidden_test_paths}
+    norm_initial = {PurePosixPath(p).as_posix() for p in initial_file_paths}
+
+    for raw_path in parsed.touched_paths:
+        if not is_safe_relative_posix_path(raw_path):
+            violations.append(raw_path)
+            continue
+        p = PurePosixPath(raw_path)
+        norm = p.as_posix()
+        if norm in norm_hidden:
+            violations.append(raw_path)
+        elif p.suffix.lower() == ".pth" and norm not in norm_initial:
+            violations.append(raw_path)
+        elif p.name in _DISALLOWED_PYTHON_PATCH_BASENAMES and norm not in norm_initial:
+            violations.append(raw_path)
+    return sorted(set(violations))
+
+
+async def prepare_bugfix_workspace(
+    provider: SandboxProvider,
+    handle: SandboxHandle,
+    task: TaskSpec,
+) -> None:
+    """Populate ``initial_files`` and run ``setup_command`` inside ``handle``."""
+    initial_files = task.metadata.get("initial_files")
+    if isinstance(initial_files, dict):
+        await upload_files(provider, handle, initial_files, base64_encoded=False)
+    setup_cmd = task.metadata.get("setup_command")
+    if setup_cmd:
+        res = await provider.exec(handle, str(setup_cmd), timeout_s=60.0)
+        if res.exit_code != 0 or res.timed_out:
+            raise RuntimeError(f"Sandbox setup_command failed (exit={res.exit_code}): {res.stderr}")
+
+
+def _validate_bugfix_artifact(patch_bytes: bytes, ctx: VerifyContext) -> RewardResult | None:
+    if not patch_bytes.strip():
+        return None
+    hidden_map = ctx.task.ground_truth.get("hidden_tests", {})
+    initial_map = ctx.task.metadata.get("initial_files", {})
+    disallowed = validate_python_patch_paths(
+        patch_bytes,
+        hidden_test_paths=(
+            {k for k, v in hidden_map.items() if v is not None} if isinstance(hidden_map, dict) else set()
+        ),
+        initial_file_paths=(
+            {k for k, v in initial_map.items() if v is not None} if isinstance(initial_map, dict) else set()
+        ),
+    )
+    if disallowed:
+        return RewardResult(
+            reward=0.0,
+            success=False,
+            components={"patch_policy": 0.0, "patch_apply": 0.0, "tests": 0.0},
+            status=VerifyStatus.OK,
+            diagnostics={"stage": "patch_policy", "disallowed_paths": disallowed},
+        )
+    return None
+
+
+def score_python_bugfix(outcome: CleanRoomOutcome, ctx: VerifyContext) -> RewardResult:
+    """Task-specific reward scorer mapping ``CleanRoomOutcome`` -> ``RewardResult``."""
+    del ctx
+    if outcome.stage == "extract":
+        res = outcome.exec_result
+        return RewardResult(
+            reward=0.0,
+            success=False,
+            components={"patch_extract": 0.0, "patch_apply": 0.0, "tests": 0.0},
+            status=VerifyStatus.OK,
+            diagnostics={
+                "stage": "extract_artifact",
+                "timed_out": bool(res.timed_out) if res else False,
+                "exit_code": res.exit_code if res else -1,
+                "error": outcome.error,
+                "stderr": res.stderr if res else "",
+            },
+        )
+    if outcome.stage == "oversize":
+        return RewardResult(
+            reward=0.0,
+            success=False,
+            components={"patch_policy": 0.0, "patch_apply": 0.0, "tests": 0.0},
+            status=VerifyStatus.OK,
+            diagnostics={"stage": "patch_policy", "error": outcome.error},
+        )
+    if outcome.stage == "apply":
+        res = outcome.exec_result
+        return RewardResult(
+            reward=0.0,
+            success=False,
+            components={"patch_apply": 0.0, "tests": 0.0},
+            status=VerifyStatus.OK,
+            diagnostics={
+                "stage": "apply_patch",
+                "exit_code": res.exit_code if res else -1,
+                "stderr": res.stderr if res else "",
+            },
+        )
+
+    assert outcome.exec_result is not None
+    test_res = outcome.exec_result
+    if test_res.timed_out:
+        return RewardResult(
+            reward=0.0,
+            success=False,
+            components={"patch_apply": 1.0, "tests": 0.0},
+            status=VerifyStatus.OK,
+            diagnostics={
+                "stage": "tests",
+                "timed_out": True,
+                "stdout": test_res.stdout,
+                "stderr": test_res.stderr,
+            },
+        )
+
+    passed = test_res.exit_code == 0
+    return RewardResult(
+        reward=1.0 if passed else 0.0,
+        success=passed,
+        components={"patch_apply": 1.0, "tests": 1.0 if passed else 0.0},
+        status=VerifyStatus.OK,
+        diagnostics={
+            "exit_code": test_res.exit_code,
+            "stdout": test_res.stdout,
+            "stderr": test_res.stderr,
+            "patch_bytes": len(outcome.artifact_bytes),
+        },
+    )
+
+
+def create_clean_room_verifier(
+    verify_provider: SandboxProvider,
+    *,
+    verify_timeout_s: float = 120.0,
+) -> CleanRoomVerifier:
+    """Build a reusable ``CleanRoomVerifier`` for ``python_bugfix`` & ``harness_coding``."""
+
+    async def _upload_and_run_tests(
+        provider: SandboxProvider,
+        handle: SandboxHandle,
+        ctx: VerifyContext,
+    ) -> ExecResult:
+        hidden_tests: dict[str, str | None] = ctx.task.ground_truth.get("hidden_tests", {})
+        test_cmd = str(ctx.task.ground_truth.get("test_command") or "bash tests/test.sh")
+        await upload_files(provider, handle, hidden_tests, base64_encoded=True)
+        return await provider.exec(handle, test_cmd, timeout_s=verify_timeout_s)
+
+    return CleanRoomVerifier(
+        verify_provider,
+        scorer=score_python_bugfix,
+        prepare_clean_room=prepare_bugfix_workspace,
+        run_verify=_upload_and_run_tests,
+        artifact_validator=_validate_bugfix_artifact,
+        verify_timeout_s=verify_timeout_s,
+    )
 
 
 def load_tasks(dataset_path: Path | str | None = None) -> list[TaskSpec]:
@@ -66,15 +259,10 @@ def load_tasks(dataset_path: Path | str | None = None) -> list[TaskSpec]:
         if not isinstance(initial_files, dict) or not isinstance(hidden_tests, dict):
             raise ValueError(f"{path}:{line_no} must define dict fields 'initial_files' and 'hidden_tests'")
 
-        # Guard against accidentally leaking hidden test files into rollout initial_files.
         overlap = set(initial_files).intersection(hidden_tests)
         if overlap:
             raise ValueError(f"{path}:{line_no} overlaps initial_files and hidden_tests: {sorted(overlap)}")
 
-        # CleanRoomArtifactVerifier / HarborTaskEnvironment expect base64-encoded
-        # payloads in ground_truth["hidden_tests"] so both text and binary test assets
-        # serialize cleanly through JSON/HTTP. Keep example.jsonl human-readable plain
-        # text and encode here when building TaskSpec.
         encoded_hidden_tests = {
             str(rel_path): base64.b64encode(str(content).encode("utf-8")).decode("ascii")
             for rel_path, content in hidden_tests.items()
@@ -106,12 +294,15 @@ def create_env(
     *,
     verify_provider: SandboxProvider | None = None,
     exec_timeout_s: float = 30.0,
-) -> CleanRoomCodingEnvironment:
-    """Create a ``CleanRoomCodingEnvironment`` for ``python_bugfix``."""
+    verify_timeout_s: float = 120.0,
+) -> Environment:
+    """Create a Clean-Room ``SandboxEnvironment`` for ``python_bugfix``."""
     provider = sandbox_provider or LocalSubprocessSandboxProvider()
-    return CleanRoomCodingEnvironment(
+    verifier = create_clean_room_verifier(verify_provider or provider, verify_timeout_s=verify_timeout_s)
+    return SandboxEnvironment(
         provider,
-        verify_provider=verify_provider or provider,
+        verifier=verifier,
+        prepare_sandbox=prepare_bugfix_workspace,
         exec_timeout_s=exec_timeout_s,
     )
 
@@ -183,17 +374,20 @@ async def _run_eval(args: argparse.Namespace) -> None:
             default_sampling_params=sampling_params,
         ) as policy:
             coordinator = GroupRolloutCoordinator(policy, SimpleUTF8TokenBuilder())
-            runner = EvalRunner(coordinator, env_registry=registry)
-            report = await runner.evaluate(
-                tasks,
-                RolloutConfig(
-                    group_size=args.group_size,
-                    min_group_size=1,
-                    max_turns=args.max_turns,
-                    infra_error_retries=1,
-                ),
-                max_concurrency=args.max_concurrency,
-            )
+            try:
+                runner = EvalRunner(coordinator, env_registry=registry)
+                report = await runner.evaluate(
+                    tasks,
+                    RolloutConfig(
+                        group_size=args.group_size,
+                        min_group_size=1,
+                        max_turns=args.max_turns,
+                        infra_error_retries=1,
+                    ),
+                    max_concurrency=args.max_concurrency,
+                )
+            finally:
+                await coordinator.aclose()
 
         summary = {
             "dataset": str(args.dataset or DEFAULT_DATASET_PATH),
@@ -224,7 +418,7 @@ def main() -> None:
     parser.add_argument("--mode", choices=("eval", "serve"), default="eval")
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET_PATH)
     parser.add_argument("--task-id", default=None, help="Run a single task_id in eval mode.")
-    parser.add_argument("--base-url", default="https://api.deepseek.com")
+    parser.add_argument("--base-url", default="https://api.deepseek.com/v1")
     parser.add_argument("--model", default="deepseek-chat")
     parser.add_argument("--api-key", default=None)
     parser.add_argument("--group-size", type=int, default=1)
