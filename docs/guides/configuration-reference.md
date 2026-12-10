@@ -61,16 +61,17 @@ flowchart LR
 - **单环境训练**：配单数 `lego_rl.environment`，所有样本默认进入该环境。
 - **多任务混合训练**：配复数 `lego_rl.environments.<domain_name>`，训练时按数据集中每条样本的 `domain` / `data_source` 自动路由到对应环境。**每个 `<domain_name>` 下面还可以单独写一个 `sandbox:` 覆盖全局 `lego_rl.sandbox`**。
 
-#### `type` 支持的 6 种取值及专属子参数
+#### `type` 支持的 7 种取值及专属子参数
 
 | `type` | 作用与适用场景 | 专属子参数（类型 / 默认值 / 含义） |
 | :--- | :--- | :--- |
 | `calculator_math` | 内置纯 CPU 多轮计算器环境，仅用于快速验证框架链路。 | • `domain` (`str`, 默认 `"default"`)：注册的域名。 |
-| `remote_http` | 连接外部独立部署的 `RemoteEnvServer` HTTP 服务；训练侧零环境依赖。 | • `endpoint` (`str`, **必填**)：远程服务地址，如 `http://env-server:8100`<br>• `lease_ttl_s` (`float`, 默认 `600.0`)：单条 session 租约秒数，超时服务端自动回收<br>• `timeout_s` (`float`, 默认 `60.0`)：单次 HTTP 请求超时秒数<br>• `use_task_id_only` (`bool`, 默认 `false`)：设为 `true` 时，客户端只传 `task_id`，隐藏测试集与 `ground_truth` 永远留在远程服务端 |
+| `remote_http` | 连接外部独立部署的 `RemoteEnvServer` HTTP 服务（或任意语言实现同协议的 REST 微服务）；训练侧零环境依赖。 | • `endpoint` (`str`, **必填**)：远程服务地址，如 `http://env-server:8100`<br>• `lease_ttl_s` (`float`, 默认 `600.0`)：单条 session 租约秒数，超时服务端自动回收<br>• `timeout_s` (`float`, 默认 `60.0`)：单次 HTTP 请求超时秒数<br>• `use_task_id_only` (`bool`, 默认 `false`)：设为 `true` 时，客户端只传 `task_id`，隐藏测试集与 `ground_truth` 永远留在远程服务端 |
 | `harbor_task` | 多轮 `bash` 终端环境 + **Post-Rollout 注入隐藏测试**（rollout 结束后才把隐藏测试上传进沙箱评分，适合 Terminal-Bench / Harbor 任务）。 | • `exec_timeout_s` (`float`, 默认 `30.0`)：单次 `bash` 工具执行超时<br>• `verify_timeout_s` (`float`, 默认 `120.0`)：最终隐藏测试执行超时<br>• `sandbox` (可选)：覆盖全局 `lego_rl.sandbox` |
 | `clean_room_coding` | 多轮 `bash` 改代码 + **Clean-Room 净室验证**（只提取纯 `git diff` 补丁、立刻销毁 rollout 沙箱、再开全新干净沙箱打补丁跑隐藏测试，并拦截越界/劫持路径；防作弊最强）。 | • `exec_timeout_s` (`float`, 默认 `30.0`)：单次 `bash` 工具执行超时<br>• `verify_sandbox` (可选)：单独指定验证阶段使用的沙箱 provider（不填则复用 rollout 的 `sandbox`）<br>• `sandbox` (可选)：覆盖全局 `lego_rl.sandbox` |
 | `harness` | 接入任意**外部黑盒 Agent Harness**（SWE-agent / OpenHands / Codex CLI / OpenAI SDK 循环），通过 Worker 本机 `LocalHarnessProxy` 自动保留 TITO、强覆盖训练侧采样参数并支持 SSE `stream=True`。 | • `harness` (`str`, **必填**)：返回 `AgentHarness` 的工厂路径（支持自动注入 `sandbox_provider` 与 `verify_provider`），如 `examples.environments.harness_coding.harness.create_harness`<br>• `enforce_sampling_params` (`bool`, 默认 `true`)：强制以训练侧 `temperature`/`top_p`/`topk_log_probs` 覆盖外部 Agent 默认值（Score Centering 必开）<br>• `use_tcp_server` (`bool`, 默认 `true`)：自动在 Worker 本机监听 `proxy_host:proxy_port`（默认 `127.0.0.1:0` 随机端口）<br>• `proxy_host` / `proxy_port` / `model_name` / `verify_sandbox`（均可选） |
-| `custom` | 加载你自定义的任何 `Environment` 类/工厂函数。 | • `factory` (`str`, **必填**)：无参（或接收 `sandbox_provider` 参数）工厂函数路径，如 `examples.environments.deepcoder.env.create_env`。<br>• **自动注入**：如果你的 `factory` 函数签名包含 `sandbox_provider` 参数且配置了 `lego_rl.sandbox`，框架会自动构建并注入对应的 `SandboxProvider` 实例！ |
+| `custom` | 加载你自定义的任何 `Environment` 类/工厂函数。 | • `factory` (`str`, **必填**)：无参（或接收 `sandbox_provider` 参数）工厂函数路径，如 `examples.environments.deepcoder.env.create_env`。<br>• **自动注入**：如果你的 `factory` 函数签名包含 `sandbox_provider` 参数且配置了 `lego_rl.sandbox`，框架会自动构建并注入对应的 `SandboxProvider` 实例。 |
+| `custom_group` | 加载你自定义的 `EnvGroupBuilder`（支持自定义组级批量初始化 `make_envs()` 与组级相对打分 `compute_group_rewards()`）。 | • `factory` (`str`, **必填**)：返回 `EnvGroupBuilder` 实例的工厂函数路径（函数签名含 `sandbox_provider` 且配置了 `lego_rl.sandbox` 时同样自动注入）。 |
 
 **多域混合配置示例**：
 
@@ -159,25 +160,42 @@ lego_rl:
 
 ---
 
-## 4. 上游 `verl` V1 必配参数与 Score Centering 清单
+## 4. 上游 `verl` V1 必配参数清单（GRPO + TIS / Megatron / Score Centering）
 
-`lego-rl` 不实现任何 RL 算法，所有训练算法均由上游 `verl` 执行。以下参数直接决定能否正常启动（已核对 `verl 0.11.0.dev` 源码）：
+`lego-rl` 不实现任何 RL 算法，所有训练算法均由上游 `verl` 执行。以下参数直接决定能否正常启动（已核对 `verl 0.11.0.dev` 源码并实机验证）：
+
+### 4.1 所有模式通用必配项
 
 | 上游 `verl` 参数 | 推荐值 / 要求 | 为什么必须这样配 |
 | :--- | :--- | :--- |
-| `actor_rollout_ref.rollout.agent.agent_loop_manager_class` | `lego_rl.adapters.verl.manager.LegoAgentLoopManager` | 把 `lego-rl` 零侵入挂载进 `verl` V1。 |
+| `++actor_rollout_ref.rollout.agent.agent_loop_manager_class` | `lego_rl.adapters.verl.manager.LegoAgentLoopManager` | 把 `lego-rl` 零侵入挂载进 `verl` V1（命令行覆盖须带 `++`）。 |
 | `transfer_queue.enable` | `True` | 启用 `verl` V1 `TransferQueue` 数据通道。 |
 | `data.return_raw_chat` | `True` | 确保 `raw_prompt` 保留原始对话消息列表给 `LegoAgentLoopManager`。 |
-| `actor_rollout_ref.model.use_fused_kernels` | `False`（开 Score Centering 时） | **注意在 `model` 下而不在 `actor` 下**：`model` 默认为 `True`，`actor` 会自动继承它；FSDP2 下 Score Centering 需关闭不支持返回 top-k logprobs 的 fused kernel。 |
+| `actor_rollout_ref.rollout.calculate_log_probs` | `True` | GRPO + Token-TIS / Score Centering / 数值对齐监控必开。 |
+| `++ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH` | 你的代码目录与 `lego_rl` 排在 `verl` 之前 | 确保 Ray Worker 可导入自定义环境/Harness 且不被 `verl/examples` 遮蔽。 |
+
+### 4.2 GRPO + Token-level TIS（SGLang / vLLM，FSDP2 / Megatron，`separate_async`）
+
+| 上游 `verl` 参数 | 推荐值 | 说明 |
+| :--- | :--- | :--- |
+| `actor_rollout_ref.rollout.name` | `sglang` 或 `vllm` | GRPO + Token-level TIS 同时兼容 SGLang 与 vLLM。 |
+| `algorithm.rollout_correction.rollout_is` / `rollout_is_threshold` | `token` / `2.0` | 开启 `verl` 原生 token 级截断重要性采样（TIS）。 |
+| `model_engine=megatron` + `actor_rollout_ref.actor.strategy=megatron` | 可选（替代默认 `fsdp2`） | 切换 Megatron-Core 训练引擎（将 `model_engine=megatron` 作为首个 Hydra 覆盖项，按 `verl` Megatron 文档配置 TP/PP/CP 与 `megatron.*` 参数）。 |
+| `trainer.use_v1=True` + `trainer.v1.trainer_mode=separate_async` | 异步拆分训练 | 配合 `actor_rollout_ref.hybrid_engine=False`、`actor_rollout_ref.rollout.mode=async`、`checkpoint_engine.backend=nccl`、`watermark_batches=1`、`max_outstanding_batches=2`、`parameter_sync_step=1` 实现 Actor/Rollout 物理拆分。 |
+
+### 4.3 开启 Score Centering 时的专属必配项（vLLM）
+
+| 上游 `verl` 参数 | 推荐值 / 要求 | 为什么必须这样配 |
+| :--- | :--- | :--- |
+| `actor_rollout_ref.model.use_fused_kernels` | `False` | **注意在 `model` 下而不在 `actor` 下**：`model` 默认为 `True`，`actor` 会自动继承它；FSDP2 下 Score Centering 需关闭不支持返回 top-k logprobs 的 fused kernel。 |
 | `actor_rollout_ref.rollout.name` | `vllm` | `verl` 的 `topk_log_probs` 与 Score Centering 目前仅支持 vLLM rollout。 |
-| `actor_rollout_ref.rollout.calculate_log_probs` | `True` | Score Centering / TIS 必须记录 rollout logprobs。 |
 | `actor_rollout_ref.rollout.logprobs_mode` | `processed_logprobs` | `verl` 硬性校验：`topk_log_probs > 0` 时必须是 `processed_logprobs`。 |
 | `actor_rollout_ref.rollout.topk_log_probs` | `128`（省显存可设 `32`） | 记录每个 token 的采样器 top-k 分布，供 Score Centering 计算期望梯度修正。 |
 | `actor_rollout_ref.rollout.temperature` | `1.0`（必须 `> 0`） | Score Centering 要求随机采样，不能为 `0`。 |
 | `actor_rollout_ref.actor.policy_loss.loss_mode` | `bypass_mode` | 开启 Score Centering 必配。 |
 | `algorithm.rollout_correction.*` **与** `actor_rollout_ref.actor.policy_loss.rollout_correction.*` | **两处必须完全镜像一致**：<br>`score_centering=True`<br>`bypass_mode=True`<br>`loss_type=reinforce`<br>`rollout_is=token`（或 `null`）<br>`rollout_is_threshold=2.0`<br>`rollout_is_batch_normalize=False` | `verl` 启动校验 `_validate_score_centering_config` 强制要求两处字段完全一致，否则直接报 `ValueError`。 |
 
-完整可抄用的启动脚本见 [`examples/environments/deepcoder/train.sh`](../../examples/environments/deepcoder/train.sh)。
+完整可抄用的启动脚本见 [`examples/environments/deepcoder/train.sh`](../../examples/environments/deepcoder/train.sh) 与 [`examples/recipes/verl_v1_grpo_multi_domain.yaml`](../../examples/recipes/verl_v1_grpo_multi_domain.yaml)。自定义环境/远程服务/沙箱/Harness 详细适配示例见 [`docs/guides/custom-integration-guide.md`](custom-integration-guide.md)。
 
 ---
 

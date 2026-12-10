@@ -8,8 +8,9 @@
 
 | 文档 | 内容 |
 | :--- | :--- |
-| [`guides/quickstart-and-env-guide.md`](guides/quickstart-and-env-guide.md) | 5 分钟纯 CPU 上手、3 种自定义 `Environment` 集成实战（进程内 / 沙箱防作弊 / `RemoteEnvServer`）与接入 `verl` V1 步骤 |
-| [`guides/configuration-reference.md`](guides/configuration-reference.md) | `RemoteEnvServer`/`Environment`/`Sandbox` 三层并发概念图解、`lego_rl.*` 与 `verl` Score Centering 全量配置参数字典、Parquet 契约与外部 Harness 现状 |
+| [`guides/quickstart-and-env-guide.md`](guides/quickstart-and-env-guide.md) | **1. 入门必读**：5 分钟纯 CPU 上手、4 种常见环境接入概览、接入 `verl` V1 基本步骤与新手避坑清单 |
+| [`guides/custom-integration-guide.md`](guides/custom-integration-guide.md) | **2. 自定义适配实战**：适配自己的 `Environment` / `EnvGroupBuilder`（`custom_group`）、非 Python 远程服务 5 端点协议、外部 CLI/SDK Agent Harness（`LocalHarnessProxy` 原理与 `SubprocessAgentHarness`）、私有云沙箱 `SandboxProvider` SPI + `WarmPoolBroker` 及内部 Judge 服务 |
+| [`guides/configuration-reference.md`](guides/configuration-reference.md) | **3. 全量参数手册**：`RemoteEnvServer`/`Environment`/`Sandbox` 三层并发图解、`lego_rl.*` 与 `verl` V1（GRPO+TIS / Megatron / Score Centering）配置字典、Parquet 列契约 |
 
 ---
 

@@ -6,7 +6,7 @@
 
 `lego-rl` 旨在以**零魔改、薄适配、职责纯净**的方式，将**完全解耦的 RL 环境、多维打分器（Verifier）与大规模沙箱集群**优雅地融合进新版 **`verl`** 训练框架，原生保障 Token-In-Token-Out (TITO) 一致性与采样元数据无损透传，同时把所有 RL 算法（PPO / GRPO / Rollout IS / Score Centering 等）100% 留给上游 `verl`。
 
-> **当前阶段**：Phase 0–3 核心架构与纯 CPU 可验证模块（`env`、`provenance`、`bridge`、`sandbox`、`adapters.verl`）已全部落地并通过契约测试。首次使用请直接阅读 [**快速上手与自定义 Environment 集成指南**](docs/guides/quickstart-and-env-guide.md)。
+> **当前阶段**：Phase 0–3 核心架构已全部落地，通过 **107 项纯 CPU 契约/单测**与 **11 项真实 GPU `verl` V1 端到端测试**（覆盖 FSDP2 & Megatron-Core、SGLang、`sync` & `separate_async`、外部 CLI SSE Harness、故障重试/慢节点取消及 `EvalRunner` + `LLMJudgeVerifier`）。首次使用请先读 [**快速上手指南**](docs/guides/quickstart-and-env-guide.md)，适配个人环境与外部服务请看 [**自定义适配实战**](docs/guides/custom-integration-guide.md)。
 
 ---
 
@@ -20,8 +20,13 @@ uv sync                # 轻量安装核心依赖（无需 torch / verl / ray）
 uv run pytest          # 运行全量纯 CPU 单元与契约测试
 ```
 
-按需安装可选扩展：`uv sync --extra harbor` | `uv sync --extra verl` | `uv sync --extra k8s`。  
-完整的自定义 `Environment` / 外部 Agent Harness 接入（进程内 / 沙箱防作弊 / `RemoteEnvServer` / `type: harness`）、配置参数手册（[`docs/guides/configuration-reference.md`](docs/guides/configuration-reference.md)）与示例环境目录（[`examples/README.md`](examples/README.md)，含 [`deepcoder`](examples/environments/deepcoder/)、[`harness_coding`](examples/environments/harness_coding/)、[`python_bugfix`](examples/environments/python_bugfix/)），请直接查阅 [`docs/guides/quickstart-and-env-guide.md`](docs/guides/quickstart-and-env-guide.md)。
+按需安装可选扩展：`uv sync --extra harbor` | `uv sync --extra verl` | `uv sync --extra k8s`。
+
+**推荐阅读路线**：
+1. **5 分钟跑通本地验证**：[`docs/guides/quickstart-and-env-guide.md`](docs/guides/quickstart-and-env-guide.md)
+2. **适配自己的环境 / 外部 CLI Harness / 远程微服务 / 私有沙箱 / Judge**：[`docs/guides/custom-integration-guide.md`](docs/guides/custom-integration-guide.md)
+3. **查全部 `lego_rl.*` 与 `verl` V1 配置参数与 Parquet 契约**：[`docs/guides/configuration-reference.md`](docs/guides/configuration-reference.md)
+4. **开箱即用示例环境与配方**：[`examples/README.md`](examples/README.md)（[`deepcoder`](examples/environments/deepcoder/)、[`harness_coding`](examples/environments/harness_coding/)、[`python_bugfix`](examples/environments/python_bugfix/)）
 
 ---
 
@@ -87,8 +92,9 @@ flowchart TB
 
 | 文档 | 内容说明 |
 | :--- | :--- |
-| [`docs/guides/quickstart-and-env-guide.md`](docs/guides/quickstart-and-env-guide.md) | **新手必读**：5 分钟快速上手、3 种自定义 `Environment` 集成实战、`RemoteEnvServer` 与 `verl` V1 训练接入指南 |
-| [`docs/guides/configuration-reference.md`](docs/guides/configuration-reference.md) | **配置参数完整手册**：逐项详解 `lego_rl.*` 与 `verl` Score Centering 全部配置、远程环境/沙箱并发模型、Parquet 契约与外部 Harness 支持现状 |
+| [`docs/guides/quickstart-and-env-guide.md`](docs/guides/quickstart-and-env-guide.md) | **1. 新手必读**：5 分钟快速上手、4 种常见环境集成概览与接入 `verl` V1 基本步骤 |
+| [`docs/guides/custom-integration-guide.md`](docs/guides/custom-integration-guide.md) | **2. 自定义适配实战**：适配自定义 `Environment`/`EnvGroupBuilder`（`custom_group`）、非 Python 远程服务 5 端点 REST 协议、外部 CLI/SDK Harness（`LocalHarnessProxy` & `SubprocessAgentHarness`）、私有沙箱 `SandboxProvider` SPI + `WarmPoolBroker` 与自定义 Judge |
+| [`docs/guides/configuration-reference.md`](docs/guides/configuration-reference.md) | **3. 配置参数完整手册**：逐项详解 `lego_rl.*` 与 `verl` V1（GRPO+TIS / Megatron / Score Centering）全部配置、远程环境/沙箱并发模型与 Parquet 契约 |
 | [`docs/architecture/01-research-and-landscape.md`](docs/architecture/01-research-and-landscape.md) | 业界方案深度调研（`verl` / `uni-agent` / `NeMo-Gym` / `Tinker` / `MAI-2 Rocket` / `Harbor`）、原始想法逐条验证与 Borrow-vs-Skip 边界 |
 | [`docs/architecture/02-system-architecture.md`](docs/architecture/02-system-architecture.md) | 三层解耦总体架构、多轮 Rollout 时序图、包依赖红线、组级拖尾治理与 `infra_error` 隔离 |
 | [`docs/architecture/03-environment-and-reward-protocol.md`](docs/architecture/03-environment-and-reward-protocol.md) | 完全解耦的 `Environment`、`EnvGroupBuilder`、`Remote Env Server` 协议与可组合 `Verifier` 设计 |

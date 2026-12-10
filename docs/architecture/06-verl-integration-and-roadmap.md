@@ -61,7 +61,7 @@ actor_rollout_ref:
 lego_rl:
   tool_parser: "hermes"                 # 复用 verl 原生 ToolParser（hermes / qwen / deepseek / ...）
   environment:
-    type: "remote_http"                 # "calculator_math" | "remote_http" | "harbor_task" | "clean_room_coding" | "custom"
+    type: "remote_http"                 # "calculator_math" | "remote_http" | "harbor_task" | "clean_room_coding" | "harness" | "custom" | "custom_group"
     endpoint: "http://env-server:8080"
     use_task_id_only: true
   sandbox:
@@ -140,8 +140,10 @@ lego_rl:
 
 ### 当前状态与后续实测事项
 
-- **已验证**：Phase 0–3 全部核心模块、外部黑盒 Harness 全链路训练适配（`type: harness`）、包依赖隔离红线、Pre-GPU / Post-Refactor 加固及示例环境均已通过纯 CPU 契约与单元测试（`uv run pytest`）。
-- **待实机验证**：在真实 GPU 节点上按 [`examples/environments/deepcoder/README.md`](../../examples/environments/deepcoder/README.md) 或 [`examples/environments/harness_coding/README.md`](../../examples/environments/harness_coding/README.md) 完成首次 `verl` V1 + vLLM + Score Centering 端到端实跑，以及真实 SandboxFusion / Harbor / K8s 集群沙箱联调。
+- **已验证（纯 CPU + 真实 GPU）**：
+  - **107 项纯 CPU 契约与单元测试**（`uv run pytest`）：覆盖 Phase 0–3 全部核心模块、包依赖隔离红线与示例环境；
+  - **11 项真实 GPU `verl` V1 端到端测试**（[`tests/test_gpu_verl_e2e.py`](../../tests/test_gpu_verl_e2e.py)，覆盖 `verl` V1 `sync` 与 `separate_async`）：覆盖 **FSDP2 & Megatron-Core**、DeepCoder、Clean-Room 异构 Parquet、Harbor Post-Rollout 注入、RemoteEnvServer 多域路由、WarmPoolBroker、协程与外部黑盒 CLI 子进程 SSE Harness、Context Compaction + Token-level Rollout IS、实时 `INFRA_ERROR` 重试 / Oversample 慢节点取消 / `custom_group` 组级打分，以及独立 SGLang `EvalRunner` + `LLMJudgeVerifier`。
+- **待按集群环境实测**：vLLM + Score Centering（`topk_log_probs`）实机训练，以及外部基础设施依赖的真实 SandboxFusion / Docker·Modal Harbor / 生产 K8s gVisor 集群联调。
 
 ---
 

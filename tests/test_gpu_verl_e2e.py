@@ -44,6 +44,11 @@ pytestmark = [
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODEL_PATH = os.environ.get("LEGO_RL_GPU_MODEL_PATH", "/mdata/llm/models/Qwen3.5-2B")
+_DEFAULT_MEGATRON_MODEL = "/mdata/llm/models/Qwen3-1.7B"
+MEGATRON_MODEL_PATH = os.environ.get(
+    "LEGO_RL_GPU_MEGATRON_MODEL_PATH",
+    _DEFAULT_MEGATRON_MODEL if Path(_DEFAULT_MEGATRON_MODEL).exists() else MODEL_PATH,
+)
 N_GPUS = int(os.environ.get("LEGO_RL_GPU_N_GPUS", "2"))
 TRAINER_MODE = os.environ.get("LEGO_RL_GPU_TRAINER_MODE", "separate_async")
 ACTOR_GPUS = int(os.environ.get("LEGO_RL_GPU_ACTOR_GPUS", str(max(1, N_GPUS // 2))))
@@ -140,7 +145,12 @@ def _assert_training_numerical_health(
             assert 0.98 <= ppl_ratio <= 1.02, f"step {step}: on-policy ppl_ratio drifted: {ppl_ratio}"
         else:
             assert probs_diff_mean < 0.05, f"step {step}: off-policy mean prob diff too high: {probs_diff_mean}"
-            assert pearson >= 0.90, f"step {step}: off-policy prob pearson corr too low: {pearson}"
+            # On near-deterministic off-policy batches (e.g. entropy < 0.005, training_ppl ~ 1.0001),
+            # Var(p_train) is ~1e-7 so tiny off-policy updates lower Pearson r even when probs match to <0.1%.
+            assert pearson >= 0.90 or (probs_diff_mean < 0.005 and abs(kl) < 0.01), (
+                f"step {step}: off-policy prob pearson corr too low: {pearson} "
+                f"(probs_diff_mean={probs_diff_mean}, kl={kl})"
+            )
             assert abs(kl) < 0.15, f"step {step}: off-policy KL drift too high: {kl}"
             assert 0.90 <= ppl_ratio <= 1.10, f"step {step}: off-policy ppl_ratio drifted: {ppl_ratio}"
         assert m.get("response/aborted_ratio", 0.0) == 0.0, f"step {step}: unexpected aborted responses"
@@ -174,6 +184,8 @@ def _run_verl_case(
     train_batch_size: int = TRAIN_BATCH_SIZE,
     group_size: int = 4,
     val_before_train: bool = True,
+    model_engine: str = "fsdp2",
+    model_path: str = MODEL_PATH,
 ) -> tuple[dict[int, dict[str, float]], str]:
     py = sys.executable
     env = dict(os.environ)
@@ -203,7 +215,7 @@ def _run_verl_case(
             "trainer.v1.separate_async.hybrid_rollout.enable_switch=False",
             f"trainer.n_gpus_per_node={ACTOR_GPUS}",
         ]
-        if ACTOR_GPUS <= 2:
+        if model_engine == "fsdp2" and ACTOR_GPUS <= 2:
             # 1-2x 32GB Actor GPU holding unsharded 2B fp32 AdamW states needs FSDP2 CPUOffloadPolicy.
             # Keep use_dynamic_bsz=False + micro_batch_size_per_gpu=1 so Qwen3.5 GatedDeltaNet stays
             # exact even on verl commits prior to supports_packed_cu_seqlens().
@@ -214,10 +226,64 @@ def _run_verl_case(
             f"trainer.n_gpus_per_node={N_GPUS}",
         ]
 
+    if model_engine == "megatron":
+        engine_prefix = ["model_engine=megatron"]
+        engine_overrides = [
+            "actor_rollout_ref.actor.strategy=megatron",
+            "actor_rollout_ref.actor.use_torch_compile=False",
+            "actor_rollout_ref.actor.optim.lr=1e-6",
+            f"actor_rollout_ref.actor.ppo_mini_batch_size={train_batch_size}",
+            "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1",
+            "actor_rollout_ref.actor.use_dynamic_bsz=False",
+            "actor_rollout_ref.actor.megatron.tensor_model_parallel_size=1",
+            "actor_rollout_ref.actor.megatron.pipeline_model_parallel_size=1",
+            "actor_rollout_ref.actor.megatron.context_parallel_size=1",
+            "actor_rollout_ref.actor.megatron.expert_model_parallel_size=1",
+            "actor_rollout_ref.actor.megatron.sequence_parallel=False",
+            "actor_rollout_ref.actor.megatron.use_mbridge=True",
+            "actor_rollout_ref.actor.megatron.use_distributed_optimizer=True",
+            "actor_rollout_ref.actor.megatron.param_offload=True",
+            "actor_rollout_ref.actor.megatron.optimizer_offload=True",
+            "actor_rollout_ref.actor.megatron.override_transformer_config.attention_backend=flash",
+            "actor_rollout_ref.actor.megatron.override_transformer_config.recompute_granularity=full",
+            "actor_rollout_ref.actor.megatron.override_transformer_config.recompute_method=uniform",
+            "actor_rollout_ref.actor.megatron.override_transformer_config.recompute_num_layers=1",
+            '++ray_kwargs.ray_init.runtime_env.env_vars.NVTE_FLASH_ATTN="1"',
+            '++ray_kwargs.ray_init.runtime_env.env_vars.NVTE_FUSED_ATTN="0"',
+            '++ray_kwargs.ray_init.runtime_env.env_vars.NVTE_UNFUSED_ATTN="0"',
+        ]
+        if ACTOR_GPUS <= 2:
+            # 1-2x 32GB Actor GPU holding unsharded 1.7B Megatron fp32 Adam states is ~48 MiB over 31.3 GiB;
+            # use Megatron's native precision-aware optimizer (bf16 moments + main grads) to save ~10 GiB.
+            engine_overrides.extend(
+                [
+                    "actor_rollout_ref.actor.optim.use_precision_aware_optimizer=True",
+                    "actor_rollout_ref.actor.optim.main_grads_dtype=bf16",
+                    "actor_rollout_ref.actor.optim.exp_avg_dtype=bf16",
+                    "actor_rollout_ref.actor.optim.exp_avg_sq_dtype=bf16",
+                ]
+            )
+    else:
+        engine_prefix = []
+        engine_overrides = [
+            "actor_rollout_ref.model.use_remove_padding=True",
+            "actor_rollout_ref.model.enable_gradient_checkpointing=True",
+            "actor_rollout_ref.actor.strategy=fsdp2",
+            "actor_rollout_ref.actor.use_torch_compile=False",
+            "actor_rollout_ref.actor.optim.lr=1e-6",
+            f"actor_rollout_ref.actor.ppo_mini_batch_size={train_batch_size}",
+            "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1",
+            "actor_rollout_ref.actor.use_dynamic_bsz=False",
+            "actor_rollout_ref.actor.fsdp_config.param_offload=True",
+            "actor_rollout_ref.actor.fsdp_config.optimizer_offload=True",
+            "actor_rollout_ref.actor.fsdp_config.reshard_after_forward=True",
+        ]
+
     cmd = [
         py,
         "-m",
         "verl.trainer.main_ppo",
+        *engine_prefix,
         "algorithm.adv_estimator=grpo",
         "algorithm.use_kl_in_reward=False",
         f"data.train_files=['{train_parquet}']",
@@ -228,18 +294,8 @@ def _run_verl_case(
         "data.return_raw_chat=True",
         "data.truncation=left",
         "data.dataloader_num_workers=0",
-        f"actor_rollout_ref.model.path={MODEL_PATH}",
-        "actor_rollout_ref.model.use_remove_padding=True",
-        "actor_rollout_ref.model.enable_gradient_checkpointing=True",
-        "actor_rollout_ref.actor.strategy=fsdp2",
-        "actor_rollout_ref.actor.use_torch_compile=False",
-        "actor_rollout_ref.actor.optim.lr=1e-6",
-        f"actor_rollout_ref.actor.ppo_mini_batch_size={train_batch_size}",
-        "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1",
-        "actor_rollout_ref.actor.use_dynamic_bsz=False",
-        "actor_rollout_ref.actor.fsdp_config.param_offload=True",
-        "actor_rollout_ref.actor.fsdp_config.optimizer_offload=True",
-        "actor_rollout_ref.actor.fsdp_config.reshard_after_forward=True",
+        f"actor_rollout_ref.model.path={model_path}",
+        *engine_overrides,
         f"actor_rollout_ref.rollout.name={ROLLOUT_NAME}",
         "actor_rollout_ref.rollout.tensor_model_parallel_size=1",
         f"actor_rollout_ref.rollout.n={group_size}",
@@ -861,3 +917,604 @@ def create_compacting_math_harness() -> AgentHarness:
         assert metrics[step]["prompt_length/max"] > metrics[step]["prompt_length/min"] + 20.0
     assert metrics[0]["val-aux/compacting_math/format/mean@1"] > 0.0
     assert max(metrics[0]["val-core/compacting_math/reward/mean@1"], metrics[2]["val-core/compacting_math/reward/mean@1"]) > 0.0
+
+
+def test_gpu_megatron_separate_async_grpo_tis(tmp_path: Path) -> None:
+    """Case 8: Megatron-Core Actor + SGLang Rollout + lego_rl DeepCoder + GRPO + token-level TIS."""
+    from examples.environments.deepcoder.prepare_data import _smoke_rows
+
+    base = _smoke_rows()
+    train_pq = _write_parquet(_repeat_rows(base, TRAIN_ROWS, prefix="mc-tr"), tmp_path / "mc_train.parquet")
+    val_pq = _write_parquet(_repeat_rows(base, 4, prefix="mc-va"), tmp_path / "mc_val.parquet")
+
+    metrics, _ = _run_verl_case(
+        tmp_path,
+        name="gpu_megatron_grpo_tis",
+        train_parquet=train_pq,
+        val_parquet=val_pq,
+        max_prompt_length=1024,
+        max_response_length=1024,
+        max_model_len=2048,
+        model_engine="megatron",
+        model_path=MEGATRON_MODEL_PATH,
+        extra_overrides=[
+            "+lego_rl.tool_parser=null",
+            "+lego_rl.environment.type=custom",
+            "+lego_rl.environment.domain=deepcoder",
+            "+lego_rl.environment.factory=examples.environments.deepcoder.env.create_env",
+            "+lego_rl.sandbox.provider=local",
+            "+lego_rl.rollout.group_size=4",
+            "+lego_rl.rollout.min_group_size=2",
+            "+lego_rl.rollout.max_turns=1",
+            "algorithm.rollout_correction.rollout_is=token",
+            "algorithm.rollout_correction.rollout_is_threshold=2.0",
+        ],
+    )
+    _assert_training_numerical_health(metrics, expect_steps=(1, 2), expect_multi_turn=False)
+    for step in (1, 2):
+        is_mean = metrics[step]["rollout_corr/rollout_is_mean"]
+        assert 0.95 <= is_mean <= 1.05, f"step {step}: unexpected Megatron rollout_is_mean={is_mean}"
+    assert max(metrics[0]["val-core/deepcoder/reward/mean@1"], metrics[2]["val-core/deepcoder/reward/mean@1"]) > 0.0
+    assert max(metrics[1]["critic/score/mean"], metrics[2]["critic/score/mean"]) > 0.0
+
+
+def test_gpu_subprocess_cli_harness_sse(tmp_path: Path) -> None:
+    """Case 9: Real black-box external CLI subprocess (SubprocessAgentHarness) over loopback TCP SSE."""
+    problems = [
+        ("cli-1", "Use the `calculate` tool to compute 17 * 23 + 11, then reply with `ANSWER: <number>`.", 402),
+        ("cli-2", "Use the `calculate` tool to compute (48 + 32) * 9, then reply with `ANSWER: <number>`.", 720),
+        ("cli-3", "Use the `calculate` tool to compute 999 - 347 + 28, then reply with `ANSWER: <number>`.", 680),
+        ("cli-4", "Use the `calculate` tool to compute 125 * 8 - 175, then reply with `ANSWER: <number>`.", 825),
+    ]
+    base = [
+        {
+            "data_source": "subprocess_cli_math",
+            "prompt": [{"role": "user", "content": q}],
+            "ability": "math",
+            "reward_model": {"style": "rule", "ground_truth": {"answer": ans}},
+            "extra_info": {"task_id": tid, "domain": "subprocess_cli_math"},
+        }
+        for tid, q, ans in problems
+    ]
+    train_pq = _write_parquet(_repeat_rows(base, TRAIN_ROWS, prefix="cli-tr"), tmp_path / "cli_train.parquet")
+    val_pq = _write_parquet(_repeat_rows(base, 4, prefix="cli-va"), tmp_path / "cli_val.parquet")
+
+    # Standalone external CLI agent: imports ONLY stdlib + httpx (zero lego_rl imports).
+    cli_agent = tmp_path / "cli_math_agent.py"
+    cli_agent.write_text(
+        '''
+import argparse
+import ast
+import json
+import operator
+import os
+import sys
+import httpx
+
+_BIN_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+_UNARY_OPS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+
+
+def safe_eval(expr: str) -> float:
+    tree = ast.parse(expr, mode="eval")
+
+    def _ev(node):
+        if isinstance(node, ast.Expression):
+            return _ev(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return float(node.value)
+        if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
+            return _BIN_OPS[type(node.op)](_ev(node.left), _ev(node.right))
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
+            return _UNARY_OPS[type(node.op)](_ev(node.operand))
+        raise ValueError(f"Unsupported expr: {expr}")
+
+    return _ev(tree)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--prompt", required=True)
+    args = parser.parse_args()
+
+    base_url = os.environ["OPENAI_BASE_URL"].rstrip("/")
+    api_key = os.environ["OPENAI_API_KEY"]
+    model = os.environ["OPENAI_MODEL"]
+    assert base_url.startswith("http://127.0.0.1:") and "/sessions/" in base_url, f"Bad base_url: {base_url}"
+    assert os.environ.get("LEGO_SESSION_ID"), "Missing LEGO_SESSION_ID"
+    assert os.environ.get("LEGO_TASK_ID"), "Missing LEGO_TASK_ID"
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "calculate",
+                "description": "Evaluate a basic arithmetic expression.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"expression": {"type": "string"}},
+                    "required": ["expression"],
+                },
+            },
+        }
+    ]
+    messages = [{"role": "user", "content": args.prompt}]
+    total_sse_chunks = 0
+    saw_done = False
+    saw_usage = False
+    tool_calls_executed = 0
+    final_text = ""
+
+    headers = {"Authorization": f"Bearer {api_key}"}
+    with httpx.Client(timeout=120.0) as client:
+        for _turn in range(3):
+            content_parts = []
+            tc_accum = {}
+            with client.stream(
+                "POST",
+                f"{base_url}/chat/completions",
+                headers=headers,
+                json={
+                    "model": model,
+                    "messages": messages,
+                    "tools": tools,
+                    "stream": True,
+                    "stream_options": {"include_usage": True},
+                },
+            ) as resp:
+                resp.raise_for_status()
+                for line in resp.iter_lines():
+                    if not line or not line.startswith("data: "):
+                        continue
+                    data = line[6:].strip()
+                    if data == "[DONE]":
+                        saw_done = True
+                        break
+                    chunk = json.loads(data)
+                    total_sse_chunks += 1
+                    if chunk.get("usage"):
+                        saw_usage = True
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    if delta.get("content"):
+                        content_parts.append(delta["content"])
+                    for tc_delta in delta.get("tool_calls") or []:
+                        idx = int(tc_delta.get("index", 0))
+                        entry = tc_accum.setdefault(
+                            idx,
+                            {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                        )
+                        if tc_delta.get("id"):
+                            entry["id"] = tc_delta["id"]
+                        fn = tc_delta.get("function") or {}
+                        if fn.get("name"):
+                            entry["function"]["name"] += fn["name"]
+                        if fn.get("arguments"):
+                            entry["function"]["arguments"] += fn["arguments"]
+
+            final_text = "".join(content_parts)
+            assistant_msg = {"role": "assistant", "content": final_text}
+            ordered_tcs = [tc_accum[i] for i in sorted(tc_accum)]
+            if ordered_tcs:
+                assistant_msg["tool_calls"] = ordered_tcs
+            messages.append(assistant_msg)
+            if not ordered_tcs:
+                break
+
+            for tc in ordered_tcs:
+                tool_calls_executed += 1
+                try:
+                    fn_args = json.loads(tc["function"]["arguments"] or "{}")
+                    val = safe_eval(str(fn_args.get("expression", "")))
+                    result_str = str(int(val) if val.is_integer() else val)
+                except Exception as exc:
+                    result_str = f"Error: {exc}"
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "name": tc["function"]["name"],
+                        "content": result_str,
+                    }
+                )
+
+    print(
+        json.dumps(
+            {
+                "final_text": final_text,
+                "sse_chunks": total_sse_chunks,
+                "saw_done": saw_done,
+                "saw_usage": saw_usage,
+                "tool_calls_executed": tool_calls_executed,
+            }
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()
+'''.lstrip(),
+        encoding="utf-8",
+    )
+
+    harness_mod = tmp_path / "subprocess_harness_mod.py"
+    harness_mod.write_text(
+        f"""
+import json
+import re
+import sys
+from lego_rl.bridge import AgentHarness, HarnessContext, SubprocessAgentHarness
+from lego_rl.env.protocol import RewardResult, VerifyStatus
+
+_CLI_SCRIPT = {str(cli_agent)!r}
+
+
+async def _verify_cli(ctx: HarnessContext) -> RewardResult:
+    raw = str(ctx.metadata.get("subprocess_stdout") or "").strip()
+    lines = [ln for ln in raw.splitlines() if ln.strip()]
+    if not lines:
+        return RewardResult(reward=0.0, status=VerifyStatus.INFRA_ERROR, diagnostics={{"error": "empty stdout"}})
+    payload = json.loads(lines[-1])
+    sse_ok = bool(payload.get("saw_done")) and bool(payload.get("saw_usage")) and int(payload.get("sse_chunks", 0)) >= 2
+    final_text = str(payload.get("final_text") or "")
+    expected = float(ctx.task.ground_truth["answer"])
+    m = re.search(r"ANSWER:\\s*(-?\\d+(?:\\.\\d+)?)", final_text)
+    correct = m is not None and abs(float(m.group(1)) - expected) < 1e-6
+    return RewardResult(
+        reward=1.0 if (correct and sse_ok) else 0.0,
+        success=correct and sse_ok,
+        components={{
+            "accuracy": 1.0 if correct else 0.0,
+            "sse_ok": 1.0 if sse_ok else 0.0,
+            "used_tool": 1.0 if int(payload.get("tool_calls_executed", 0)) > 0 else 0.0,
+        }},
+        status=VerifyStatus.OK,
+    )
+
+
+def create_subprocess_cli_harness() -> AgentHarness:
+    return SubprocessAgentHarness(
+        command=lambda ctx: [sys.executable, _CLI_SCRIPT, "--prompt", str(ctx.task.prompt[-1]["content"])],
+        verifier=_verify_cli,
+        timeout_s=180.0,
+        fail_on_nonzero_exit=True,
+    )
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    metrics, _ = _run_verl_case(
+        tmp_path,
+        name="gpu_subprocess_cli_harness_sse",
+        train_parquet=train_pq,
+        val_parquet=val_pq,
+        max_prompt_length=1024,
+        max_response_length=1024,
+        max_model_len=2048,
+        extra_overrides=[
+            f"+lego_rl.tool_parser={TOOL_PARSER}",
+            "+lego_rl.environment.type=harness",
+            "+lego_rl.environment.domain=subprocess_cli_math",
+            "+lego_rl.environment.harness=subprocess_harness_mod.create_subprocess_cli_harness",
+            "+lego_rl.environment.enforce_sampling_params=true",
+            "+lego_rl.environment.use_tcp_server=true",
+            "+lego_rl.rollout.group_size=4",
+            "+lego_rl.rollout.min_group_size=2",
+            "+lego_rl.rollout.max_turns=3",
+        ],
+    )
+    _assert_training_numerical_health(metrics, expect_steps=(1, 2), expect_multi_turn=True)
+    assert metrics[0]["val-aux/subprocess_cli_math/sse_ok/mean@1"] == pytest.approx(1.0)
+    assert metrics[2]["val-aux/subprocess_cli_math/sse_ok/mean@1"] == pytest.approx(1.0)
+    assert max(metrics[0]["val-core/subprocess_cli_math/reward/mean@1"], metrics[2]["val-core/subprocess_cli_math/reward/mean@1"]) > 0.0
+    assert max(metrics[1]["critic/score/mean"], metrics[2]["critic/score/mean"]) > 0.0
+
+
+def test_gpu_fault_injection_straggler_and_score_group(tmp_path: Path) -> None:
+    """Case 10: Live INFRA_ERROR retry + oversample straggler cancellation + EnvGroupBuilder.compute_group_rewards."""
+    problems = [
+        ("flt-1", "Use the `calculate` tool to compute 24 * 15, then output `ANSWER: <number>`.", 360),
+        ("flt-2", "Use the `calculate` tool to compute 144 + 256, then output `ANSWER: <number>`.", 400),
+        ("flt-3", "Use the `calculate` tool to compute 75 * 12, then output `ANSWER: <number>`.", 900),
+        ("flt-4", "Use the `calculate` tool to compute 512 - 187, then output `ANSWER: <number>`.", 325),
+    ]
+    base = [
+        {
+            "data_source": "fault_resilient",
+            "prompt": [{"role": "user", "content": q}],
+            "ability": "math",
+            "reward_model": {"style": "rule", "ground_truth": {"answer": ans}},
+            "extra_info": {"task_id": tid, "domain": "fault_resilient"},
+        }
+        for tid, q, ans in problems
+    ]
+    train_pq = _write_parquet(_repeat_rows(base, TRAIN_ROWS, prefix="flt-tr"), tmp_path / "flt_train.parquet")
+    val_pq = _write_parquet(_repeat_rows(base, 4, prefix="flt-va"), tmp_path / "flt_val.parquet")
+    stats_path = tmp_path / "fault_stats.jsonl"
+
+    fault_mod = tmp_path / "fault_group_mod.py"
+    fault_mod.write_text(
+        f"""
+import asyncio
+import json
+import os
+from collections.abc import Sequence
+from pathlib import Path
+from lego_rl.env.examples import CalculatorMathEnv
+from lego_rl.env.protocol import (
+    EnvGroupBuilder,
+    Environment,
+    Observation,
+    RewardResult,
+    TaskSpec,
+    ToolSchema,
+    TrajectorySummary,
+)
+
+_STATS_PATH = Path({str(stats_path)!r})
+
+
+def _record(event: str, **extra) -> None:
+    line = json.dumps({{"event": event, **extra}}) + "\\n"
+    with _STATS_PATH.open("a", encoding="utf-8") as fh:
+        fh.write(line)
+
+
+class _FailOnceInfraEnv(CalculatorMathEnv):
+    async def reset(self, task: TaskSpec, seed: int | None = None) -> tuple[Observation, list[ToolSchema]]:
+        _record("injected_infra_error", task_id=task.task_id)
+        raise RuntimeError("injected_transient_infra_error")
+
+
+class _SlowStragglerEnv(CalculatorMathEnv):
+    async def reset(self, task: TaskSpec, seed: int | None = None) -> tuple[Observation, list[ToolSchema]]:
+        try:
+            await asyncio.sleep(30.0)
+        except asyncio.CancelledError:
+            _record("straggler_cancelled", task_id=task.task_id)
+            raise
+        return await super().reset(task, seed=seed)
+
+
+class _FaultResilientGroupBuilder(EnvGroupBuilder):
+    async def make_envs(self, task: TaskSpec, group_size: int) -> list[Environment]:
+        if group_size <= 1:
+            return [CalculatorMathEnv()]
+        envs: list[Environment] = [_FailOnceInfraEnv()]
+        for _ in range(group_size - 2):
+            envs.append(CalculatorMathEnv())
+        envs.append(_SlowStragglerEnv())
+        return envs
+
+    async def compute_group_rewards(
+        self,
+        task: TaskSpec,
+        rewards: Sequence[RewardResult],
+        summaries: Sequence[TrajectorySummary],
+    ) -> list[RewardResult]:
+        _record("compute_group_rewards", task_id=task.task_id, group_len=len(rewards))
+        return [
+            r.model_copy(update={{"components": {{**r.components, "group_scored": 1.0}}}})
+            for r in rewards
+        ]
+
+
+def create_fault_resilient_group_builder() -> EnvGroupBuilder:
+    return _FaultResilientGroupBuilder()
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    metrics, _ = _run_verl_case(
+        tmp_path,
+        name="gpu_fault_straggler_score_group",
+        train_parquet=train_pq,
+        val_parquet=val_pq,
+        max_prompt_length=1024,
+        max_response_length=1024,
+        max_model_len=2048,
+        group_size=3,
+        extra_overrides=[
+            f"+lego_rl.tool_parser={TOOL_PARSER}",
+            "+lego_rl.environment.type=custom_group",
+            "+lego_rl.environment.factory=fault_group_mod.create_fault_resilient_group_builder",
+            "+lego_rl.rollout.group_size=3",
+            "+lego_rl.rollout.oversample_size=4",
+            "+lego_rl.rollout.min_group_size=3",
+            "+lego_rl.rollout.max_turns=3",
+            "+lego_rl.rollout.infra_error_retries=1",
+            "+lego_rl.rollout.infra_retry_backoff_s=0.05",
+        ],
+    )
+    _assert_training_numerical_health(metrics, expect_steps=(1, 2), expect_multi_turn=True)
+    assert metrics[0]["val-aux/fault_resilient/group_scored/mean@1"] == pytest.approx(1.0)
+    assert metrics[2]["val-aux/fault_resilient/group_scored/mean@1"] == pytest.approx(1.0)
+    assert max(metrics[1]["critic/score/mean"], metrics[2]["critic/score/mean"]) > 0.0
+
+    assert stats_path.exists(), "Expected fault_stats.jsonl to be populated by custom_group workers"
+    events = [json.loads(ln) for ln in stats_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    counts: dict[str, int] = {}
+    for ev in events:
+        counts[ev["event"]] = counts.get(ev["event"], 0) + 1
+    assert counts.get("injected_infra_error", 0) >= TRAIN_ROWS, f"Too few INFRA_ERROR retries: {counts}"
+    assert counts.get("straggler_cancelled", 0) >= TRAIN_ROWS, f"Too few straggler cancellations: {counts}"
+    assert counts.get("compute_group_rewards", 0) >= TRAIN_ROWS, f"Too few compute_group_rewards calls: {counts}"
+
+
+def test_gpu_eval_runner_and_llm_judge_live_sglang(tmp_path: Path) -> None:
+    """Case 11: Standalone SGLang OpenAI server exercising EvalRunner + OpenAIPolicyClient + LLMJudgeVerifier."""
+    import asyncio
+    import signal
+    from lego_rl.bridge import (
+        EvalRunner,
+        GroupRolloutCoordinator,
+        OpenAIPolicyClient,
+        RolloutConfig,
+        SimpleUTF8TokenBuilder,
+    )
+    from lego_rl.env.examples import CalculatorMathEnv
+    from lego_rl.env.judge import LLMJudgeVerifier
+    from lego_rl.env.protocol import DefaultEnvGroupBuilder, TaskSpec, TrajectorySummary, VerifyStatus
+
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}/v1"
+    health_url = f"http://127.0.0.1:{port}/health"
+    log_path = tmp_path / "sglang_eval_server.log"
+
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = "0"
+    cmd = [
+        sys.executable,
+        "-m",
+        "sglang.launch_server",
+        "--model-path",
+        MODEL_PATH,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--mem-fraction-static",
+        "0.6",
+        "--tool-call-parser",
+        TOOL_PARSER,
+    ]
+    with log_path.open("w", encoding="utf-8") as log_fh:
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 240.0
+            ready = False
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    tail = "\n".join(log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-80:])
+                    pytest.fail(f"SGLang server exited early (code={proc.returncode}):\n{tail}")
+                try:
+                    r = httpx.get(health_url, timeout=2.0)
+                    if r.status_code == 200:
+                        ready = True
+                        break
+                except httpx.HTTPError:
+                    pass
+                time.sleep(1.0)
+            if not ready:
+                tail = "\n".join(log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-80:])
+                pytest.fail(f"SGLang server did not become healthy in time:\n{tail}")
+
+            async def _run_eval_and_judge() -> tuple[Any, Any, Any]:
+                client = OpenAIPolicyClient(
+                    model=MODEL_PATH,
+                    api_key="EMPTY",
+                    base_url=base_url,
+                    default_sampling_params={"temperature": 0.0, "max_tokens": 512},
+                )
+                try:
+                    coordinator = GroupRolloutCoordinator(
+                        policy_client=client,
+                        tokenizer=SimpleUTF8TokenBuilder(),
+                    )
+                    runner = EvalRunner(
+                        coordinator,
+                        default_group_builder=DefaultEnvGroupBuilder(CalculatorMathEnv),
+                    )
+                    tasks = [
+                        TaskSpec(
+                            task_id="eval-1",
+                            domain="calc_math",
+                            prompt=[
+                                {
+                                    "role": "user",
+                                    "content": "Use the `calculate` tool to compute 19 * 13, then reply with `ANSWER: <number>`.",
+                                }
+                            ],
+                            ground_truth={"answer": 247},
+                        ),
+                        TaskSpec(
+                            task_id="eval-2",
+                            domain="calc_math",
+                            prompt=[
+                                {
+                                    "role": "user",
+                                    "content": "Use the `calculate` tool to compute (45 + 55) * 7, then reply with `ANSWER: <number>`.",
+                                }
+                            ],
+                            ground_truth={"answer": 700},
+                        ),
+                    ]
+                    report = await runner.evaluate(
+                        tasks,
+                        RolloutConfig(
+                            group_size=1,
+                            min_group_size=1,
+                            max_turns=4,
+                            record_rollout_logprobs=False,
+                            record_sampling_logprobs=False,
+                        ),
+                        max_concurrency=2,
+                    )
+                finally:
+                    await client.aclose()
+
+                async with LLMJudgeVerifier(
+                    model=MODEL_PATH,
+                    api_key="EMPTY",
+                    base_url=base_url,
+                    rubric="Score 1.0 (passed=true) if the candidate's final numeric answer equals the reference answer 247; score 0.0 (passed=false) if it is wrong.",
+                    temperature=0.0,
+                    max_tokens=1024,
+                ) as judge:
+                    judge_task = TaskSpec(
+                        task_id="judge-1",
+                        domain="judge_math",
+                        prompt=[{"role": "user", "content": "What is 19 * 13?"}],
+                        ground_truth={"answer": 247},
+                    )
+                    good_res = await judge.verify(
+                        judge_task,
+                        TrajectorySummary(task_id="judge-1", final_text="19 * 13 = 247. ANSWER: 247", num_turns=1),
+                    )
+                    bad_res = await judge.verify(
+                        judge_task,
+                        TrajectorySummary(task_id="judge-1", final_text="19 * 13 = 999. ANSWER: 999", num_turns=1),
+                    )
+                return report, good_res, bad_res
+
+            report, good_res, bad_res = asyncio.run(_run_eval_and_judge())
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=10)
+
+    assert report.total_tasks == 2
+    assert report.valid_groups == 2
+    assert report.dropped_infra_errors == 0
+    assert report.avg_turns > 1.0, f"Expected multi-turn tool use in EvalRunner, got avg_turns={report.avg_turns}"
+    assert report.metrics.get("reward/mean", 0.0) > 0.0, f"Unexpected EvalRunner metrics: {report.metrics}"
+
+    assert good_res.status == VerifyStatus.OK, f"Judge failed on good trajectory: {good_res}"
+    assert good_res.reward >= 0.7 and good_res.success is True, f"Judge underscored good trajectory: {good_res}"
+    assert bad_res.status == VerifyStatus.OK, f"Judge failed on bad trajectory: {bad_res}"
+    assert bad_res.reward <= 0.4 and bad_res.success is False, f"Judge overscored bad trajectory: {bad_res}"

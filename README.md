@@ -6,7 +6,7 @@ English | [简体中文](README_CN.md)
 
 `lego-rl` is a lightweight, composable integration layer designed to cleanly fuse **completely decoupled RL environments and large-scale execution sandboxes** with the **latest `verl` training runtime**—without forking `verl`, duplicating RL training algorithms, or sacrificing Token-In-Token-Out (TITO) fidelity.
 
-> **Project Status**: Phases 0–3 core architecture and pure-CPU verifiable modules are implemented (`env`, `provenance`, `bridge`, `sandbox`, `adapters.verl`). New users should start with [`docs/guides/quickstart-and-env-guide.md`](docs/guides/quickstart-and-env-guide.md).
+> **Project Status**: Phases 0–3 are implemented and verified by **107 pure-CPU unit/contract tests** plus **11 real-GPU `verl` V1 E2E tests** (FSDP2 & Megatron-Core, SGLang, `sync` & `separate_async`, external CLI SSE harness, fault/straggler resilience, and live `EvalRunner` + `LLMJudgeVerifier`). New users should start with [`docs/guides/quickstart-and-env-guide.md`](docs/guides/quickstart-and-env-guide.md).
 
 ---
 
@@ -25,8 +25,9 @@ uv sync --extra k8s      # Kubernetes Pod / gVisor / Kata sandbox integration
 uv sync --extra verl     # Upstream verl V1 training runtime integration
 ```
 
-- **5-Minute Onboarding & Custom Environment Guide**: [`docs/guides/quickstart-and-env-guide.md`](docs/guides/quickstart-and-env-guide.md)
-- **Configuration & Concepts Reference**: [`docs/guides/configuration-reference.md`](docs/guides/configuration-reference.md)
+- **1. 5-Minute Onboarding & Quickstart**: [`docs/guides/quickstart-and-env-guide.md`](docs/guides/quickstart-and-env-guide.md)
+- **2. Adapting Your Own Env, Harness, Service & Sandbox**: [`docs/guides/custom-integration-guide.md`](docs/guides/custom-integration-guide.md)
+- **3. Configuration & Concepts Reference**: [`docs/guides/configuration-reference.md`](docs/guides/configuration-reference.md)
 - **Examples Catalog (Environments & Recipes)**: [`examples/README.md`](examples/README.md) ([`deepcoder`](examples/environments/deepcoder/), [`harness_coding`](examples/environments/harness_coding/), [`python_bugfix`](examples/environments/python_bugfix/))
 - **Multi-Domain Offline API Eval Recipe**: [`examples/recipes/eval_openai_api.py`](examples/recipes/eval_openai_api.py)
 - **`verl` V1 Multi-Domain Training Recipe**: [`examples/recipes/verl_v1_grpo_multi_domain.yaml`](examples/recipes/verl_v1_grpo_multi_domain.yaml)
@@ -95,8 +96,9 @@ flowchart TB
 
 | Document | Description |
 | :--- | :--- |
-| [`docs/guides/quickstart-and-env-guide.md`](docs/guides/quickstart-and-env-guide.md) | **Beginner Onboarding & Custom Environment Guide**: 5-minute quickstart, 3 environment integration patterns (in-process, anti-hacking sandbox, Remote Env Server), and `verl` V1 launch guide |
-| [`docs/guides/configuration-reference.md`](docs/guides/configuration-reference.md) | **Configuration & Concepts Reference**: Complete parameter dictionary for `lego_rl.*` & `verl` V1 Score Centering, RemoteEnvServer/Sandbox concurrency model, Parquet schema, and Harness status |
+| [`docs/guides/quickstart-and-env-guide.md`](docs/guides/quickstart-and-env-guide.md) | **1. Beginner Onboarding & Quickstart**: 5-minute pure-CPU setup, 4 integration patterns overview, and `verl` V1 launch basics |
+| [`docs/guides/custom-integration-guide.md`](docs/guides/custom-integration-guide.md) | **2. Custom Env, Harness, Service & Sandbox Playbook**: Custom `Environment`/`EnvGroupBuilder` (`custom_group`), 5-endpoint REST spec for non-Python services, `LocalHarnessProxy` & `SubprocessAgentHarness` (CLI SSE), custom `SandboxProvider` SPI + `WarmPoolBroker`, and custom `Verifier`/Judge |
+| [`docs/guides/configuration-reference.md`](docs/guides/configuration-reference.md) | **3. Configuration & Concepts Reference**: Complete parameter dictionary for `lego_rl.*` & `verl` V1 (GRPO+TIS / Megatron / Score Centering), concurrency model, and Parquet schema |
 | [`docs/architecture/01-research-and-landscape.md`](docs/architecture/01-research-and-landscape.md) | Research synthesis (`verl`, `uni-agent`, `NeMo-Gym`, `Tinker`, `MAI-2 Rocket`, `Harbor`), hypothesis validation, and Borrow-vs-Skip boundaries |
 | [`docs/architecture/02-system-architecture.md`](docs/architecture/02-system-architecture.md) | Three-plane architecture, end-to-end sequence flow, package dependency rules, straggler control, and `infra_error` isolation |
 | [`docs/architecture/03-environment-and-reward-protocol.md`](docs/architecture/03-environment-and-reward-protocol.md) | Decoupled `Environment`, `EnvGroupBuilder`, `Remote Env Server` protocol, and composable `Verifier` / reward design |

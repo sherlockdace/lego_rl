@@ -28,13 +28,14 @@ This document defines the architectural invariants, package boundaries, and engi
 Before designing or implementing any component, read the corresponding design document in `docs/`:
 
 0. [`docs/guides/quickstart-and-env-guide.md`](docs/guides/quickstart-and-env-guide.md) — Beginner quickstart, custom `Environment` / `Verifier` / `RemoteEnvServer` integration recipes, and `verl` V1 launch checklist.
-1. [`docs/architecture/01-research-and-landscape.md`](docs/architecture/01-research-and-landscape.md) — Landscape analysis (`verl`, `uni-agent`, `NeMo-Gym`, `Tinker`, `MAI-2 Rocket`, `Harbor`) & Borrow-vs-Skip boundaries.
-2. [`docs/architecture/02-system-architecture.md`](docs/architecture/02-system-architecture.md) — Three-plane separation, end-to-end sequence flow, package layout, straggler control, and fault isolation.
-3. [`docs/architecture/03-environment-and-reward-protocol.md`](docs/architecture/03-environment-and-reward-protocol.md) — `Environment`, `EnvGroupBuilder`, `Remote Env Server`, and composable `Verifier` contracts.
-4. [`docs/architecture/04-sampling-provenance-and-algorithms.md`](docs/architecture/04-sampling-provenance-and-algorithms.md) — Lossless sampling provenance passthrough (`TurnSamplingRecord`, `TransferQueue` native tensor alignment, optional `ProvenanceStore`), TITO alignment, and Context Compaction splitting.
-5. [`docs/architecture/05-sandbox-management.md`](docs/architecture/05-sandbox-management.md) — Tier 0/1/2 execution model, `SandboxProvider` SPI, Harbor integration, and large-scale K8s WarmPool / security governance.
-6. [`docs/architecture/06-verl-integration-and-roadmap.md`](docs/architecture/06-verl-integration-and-roadmap.md) — Exact `verl` extension points, optional external harness proxy, and Phase 0–3 roadmap.
-7. [`docs/guides/configuration-reference.md`](docs/guides/configuration-reference.md) — Complete `lego_rl.*` and `verl` V1 Score Centering parameter reference, concurrency model, and Parquet schema.
+1. [`docs/guides/custom-integration-guide.md`](docs/guides/custom-integration-guide.md) — Step-by-step cookbook for adapting custom `Environment`/`EnvGroupBuilder` (`custom_group`), non-Python remote HTTP services (5-endpoint REST spec), external CLI/SDK Agent Harnesses (`LocalHarnessProxy`, `SubprocessAgentHarness`), custom `SandboxProvider` SPI + `WarmPoolBroker`, and custom Judge/Verifier services.
+2. [`docs/guides/configuration-reference.md`](docs/guides/configuration-reference.md) — Complete `lego_rl.*` and `verl` V1 (GRPO+TIS / Megatron / Score Centering) parameter reference, concurrency model, and Parquet schema.
+3. [`docs/architecture/01-research-and-landscape.md`](docs/architecture/01-research-and-landscape.md) — Landscape analysis (`verl`, `uni-agent`, `NeMo-Gym`, `Tinker`, `MAI-2 Rocket`, `Harbor`) & Borrow-vs-Skip boundaries.
+4. [`docs/architecture/02-system-architecture.md`](docs/architecture/02-system-architecture.md) — Three-plane separation, end-to-end sequence flow, package layout, straggler control, and fault isolation.
+5. [`docs/architecture/03-environment-and-reward-protocol.md`](docs/architecture/03-environment-and-reward-protocol.md) — `Environment`, `EnvGroupBuilder`, `Remote Env Server`, and composable `Verifier` contracts.
+6. [`docs/architecture/04-sampling-provenance-and-algorithms.md`](docs/architecture/04-sampling-provenance-and-algorithms.md) — Lossless sampling provenance passthrough (`TurnSamplingRecord`, `TransferQueue` native tensor alignment, optional `ProvenanceStore`), TITO alignment, and Context Compaction splitting.
+7. [`docs/architecture/05-sandbox-management.md`](docs/architecture/05-sandbox-management.md) — Tier 0/1/2 execution model, `SandboxProvider` SPI, Harbor integration, and large-scale K8s WarmPool / security governance.
+8. [`docs/architecture/06-verl-integration-and-roadmap.md`](docs/architecture/06-verl-integration-and-roadmap.md) — Exact `verl` extension points, optional external harness proxy, and Phase 0–3 roadmap.
 
 ---
 

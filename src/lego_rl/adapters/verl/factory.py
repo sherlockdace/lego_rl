@@ -248,6 +248,12 @@ def _build_single_group_builder(env_cfg: Any, sandbox_cfg: Any) -> EnvGroupBuild
             provider = _build_sandbox_provider(sandbox_cfg)
             return DefaultEnvGroupBuilder(lambda f=factory, p=provider: f(sandbox_provider=p))
         return DefaultEnvGroupBuilder(factory)
+    if env_type == "custom_group":
+        builder_factory = _import_symbol(str(_cfg_get(env_cfg, "factory")))
+        if sandbox_cfg is not None and "sandbox_provider" in inspect.signature(builder_factory).parameters:
+            provider = _build_sandbox_provider(sandbox_cfg)
+            return builder_factory(sandbox_provider=provider)
+        return builder_factory()
     raise ValueError(f"Unsupported lego_rl.environment.type: {env_type!r}")
 
 

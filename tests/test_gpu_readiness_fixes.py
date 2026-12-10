@@ -418,3 +418,30 @@ async def test_verl_policy_client_ignores_empty_logprobs_when_unrequested() -> N
     assert out.record.rollout_logprobs is None
     assert out.record.gen_token_ids == [10, 20, 30]
     assert "logprobs" not in seen_params[0]
+
+
+def _make_dummy_group_builder() -> Any:
+    from lego_rl.env import CalculatorMathEnv, DefaultEnvGroupBuilder
+
+    return DefaultEnvGroupBuilder(CalculatorMathEnv)
+
+
+def test_factory_supports_custom_group_builder_type() -> None:
+    """lego_rl.environment.type=custom_group resolves a custom EnvGroupBuilder factory."""
+    from lego_rl.adapters.verl.factory import build_env_registry_from_lego_config
+    from lego_rl.env import EnvGroupBuilder, TaskSpec
+
+    registry, default_name = build_env_registry_from_lego_config(
+        {
+            "environment": {
+                "type": "custom_group",
+                "domain": "custom_grp",
+                "factory": "tests.test_gpu_readiness_fixes._make_dummy_group_builder",
+            }
+        }
+    )
+    assert default_name == "custom_grp"
+    builder = registry.resolve_group_builder(
+        TaskSpec(task_id="t1", domain="custom_grp", prompt=[{"role": "user", "content": "hi"}])
+    )
+    assert isinstance(builder, EnvGroupBuilder)

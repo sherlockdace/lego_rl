@@ -2,6 +2,10 @@
 
 如果你是第一次接触 `lego-rl`，只需要看这一篇文档就能在 **5 分钟内跑通本地验证**，并把你自己的 RL 环境（无论是数学/逻辑、代码沙箱还是独立 HTTP 微服务）无缝接入离线 Eval 和新版 `verl` V1 大规模训练。
 
+> **按你的目标直达深入指南**：
+> - 适配**自己的自定义环境、`EnvGroupBuilder` 组打分、非 Python 远程服务协议、外部 CLI/SDK Harness、私有云沙箱 SPI 或内部 Judge 服务** → [`custom-integration-guide.md`](custom-integration-guide.md)
+> - 查全量 **`lego_rl.*` 与 `verl` V1 配置参数、并发模型、Parquet 契约** → [`configuration-reference.md`](configuration-reference.md)
+
 ---
 
 ## 1. 5 分钟快速上手（纯 CPU，零 GPU 依赖）
@@ -287,7 +291,7 @@ lego_rl:
   tool_parser: hermes          # 复用 verl 原生 ToolParser（hermes / qwen / deepseek / ...）
   # 单环境配置：
   environment:
-    type: custom               # 可选: calculator_math | remote_http | harbor_task | clean_room_coding | harness | custom
+    type: custom               # 可选: calculator_math | remote_http | harbor_task | clean_room_coding | harness | custom | custom_group
     factory: my_pkg.envs.make_quiz_env
   # 或多领域混合训练（按数据集中 domain / data_source 自动路由）：
   # environments:
@@ -353,3 +357,10 @@ uv run python -m verl.trainer.main_ppo \
    - 超时、取消或失败时 `EpisodeRunner` 会自动在 `finally` 中调用 `close()`；确保重复调用 `close()` 安全无副作用。
 6. **在本地先用 `EvalRunner` 跑通再上 GPU**：
    - 先用 `MockPolicyClient` 跑单测（毫秒级），再用 `OpenAIPolicyClient` 接真实模型 API 跑 10~20 道题检查 tool 解析与打分逻辑，确认零 Bug 后再切 `verl` 上 GPU 训练。
+
+---
+
+## 下一步推荐阅读
+
+- 需要对接**非 Python 远程环境服务、自定义组级打分（`custom_group`）、外部 CLI Harness（`SubprocessAgentHarness`）或私有沙箱平台（`SandboxProvider` SPI）** → [`custom-integration-guide.md`](custom-integration-guide.md)
+- 查阅全部 **`lego_rl.*` 与 `verl` V1 配置参数字典及 Parquet 契约** → [`configuration-reference.md`](configuration-reference.md)
