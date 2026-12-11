@@ -268,6 +268,11 @@ class LocalHarnessProxy:
             return False, None
         return sess.truncated_by_budget, sess.last_error
 
+    def get_session_turn_count(self, session_id: str) -> int:
+        """Return the number of policy turns already sampled in ``session_id``."""
+        sess = self._sessions.get(session_id)
+        return len(sess.turns) if sess is not None else 0
+
     async def _delete_session_provenance(self, sess: _HarnessSession) -> None:
         if self._provenance_store is None:
             return

@@ -9,9 +9,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+import contextlib
+from dataclasses import dataclass
 import inspect
 import math
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import shlex
+import shutil
 import tempfile
 import time
 from typing import Any, Protocol
@@ -50,6 +54,13 @@ class HarborEnvironmentBackend(Protocol):
 HarborBackendFactory = Callable[[SandboxSpec], HarborEnvironmentBackend | Awaitable[HarborEnvironmentBackend]]
 
 
+@dataclass
+class _HarborInstance:
+    backend: HarborEnvironmentBackend
+    spec: SandboxSpec
+    trial_dir: Path | None = None
+
+
 class HarborSandboxProvider(SandboxProvider):
     """``SandboxProvider`` adapter wrapping Harbor container backends (Docker/Modal/Daytona)."""
 
@@ -58,66 +69,130 @@ class HarborSandboxProvider(SandboxProvider):
         backend_factory: HarborBackendFactory | None = None,
         *,
         backend_name: str = "docker",
+        max_concurrent_acquires: int | None = None,
+        trials_dir: str | Path | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
+        if max_concurrent_acquires is not None and max_concurrent_acquires <= 0:
+            raise ValueError(
+                f"max_concurrent_acquires must be positive when set, got {max_concurrent_acquires}"
+            )
         self._backend_factory = backend_factory
         self._backend_name = backend_name
+        self._acquire_sem = (
+            asyncio.Semaphore(max_concurrent_acquires)
+            if max_concurrent_acquires is not None
+            else None
+        )
+        self._trials_dir = Path(trials_dir) if trials_dir is not None else None
         self._clock = clock
-        self._instances: dict[str, tuple[HarborEnvironmentBackend, SandboxSpec]] = {}
+        self._instances: dict[str, _HarborInstance] = {}
 
     @property
     def active_count(self) -> int:
         return len(self._instances)
 
-    def _get_instance(self, handle: SandboxHandle) -> tuple[HarborEnvironmentBackend, SandboxSpec]:
+    def _get_instance(self, handle: SandboxHandle) -> _HarborInstance:
         item = self._instances.get(handle.sandbox_id)
         if item is None:
             raise KeyError(f"Harbor sandbox '{handle.sandbox_id}' is not active.")
         return item
 
-    async def _create_backend(self, spec: SandboxSpec) -> HarborEnvironmentBackend:
+    async def _cleanup_trial_dir(self, trial_dir: Path | None) -> None:
+        if trial_dir is not None:
+            await asyncio.to_thread(shutil.rmtree, trial_dir, True)
+
+    async def _create_backend(
+        self,
+        spec: SandboxSpec,
+        *,
+        session_id: str,
+    ) -> tuple[HarborEnvironmentBackend, Path | None]:
         if self._backend_factory is not None:
             created = self._backend_factory(spec)
             if inspect.isawaitable(created):
-                return await created
-            return created
+                return await created, None
+            return created, None
 
         try:
             from harbor.environments.factory import EnvironmentFactory  # type: ignore[import-not-found]
+            from harbor.models.environment_type import EnvironmentType  # type: ignore[import-not-found]
+            from harbor.models.task.config import EnvironmentConfig, NetworkMode  # type: ignore[import-not-found]
+            from harbor.models.trial.paths import TrialPaths  # type: ignore[import-not-found]
         except ImportError as exc:
             raise ImportError(
                 "HarborSandboxProvider requires the optional 'harbor' package "
-                "or an explicit backend_factory."
+                "(e.g. `uv sync --extra harbor`) or an explicit backend_factory."
             ) from exc
 
-        return EnvironmentFactory.create_environment_from_spec(  # type: ignore[return-value]
-            backend=self._backend_name,
-            image=spec.image,
-            cpu_cores=spec.cpu_cores,
-            memory_mb=spec.memory_mb,
-            network_mode=spec.network_mode,
+        if self._trials_dir is not None:
+            self._trials_dir.mkdir(parents=True, exist_ok=True)
+        trial_dir = Path(
+            tempfile.mkdtemp(
+                prefix=f"lego_harbor_{session_id}_",
+                dir=str(self._trials_dir) if self._trials_dir is not None else None,
+            )
         )
+        try:
+            trial_paths = TrialPaths(trial_dir=trial_dir)
+            trial_paths.mkdir()
+            explicit_image = spec.image if (spec.image and spec.image != "local") else None
+            if spec.environment_dir:
+                env_dir = Path(spec.environment_dir)
+                docker_image = explicit_image
+            else:
+                env_dir = trial_dir / "environment"
+                env_dir.mkdir(parents=True, exist_ok=True)
+                docker_image = explicit_image or "ubuntu:24.04"
+
+            backend = EnvironmentFactory.create_environment(
+                type=EnvironmentType(self._backend_name),
+                environment_dir=env_dir,
+                environment_name=spec.labels.get("task_id") or env_dir.parent.name or session_id,
+                session_id=session_id,
+                trial_paths=trial_paths,
+                task_env_config=EnvironmentConfig(
+                    docker_image=docker_image,
+                    cpus=spec.cpu_cores,
+                    memory_mb=spec.memory_mb,
+                    storage_mb=spec.disk_mb,
+                    network_mode=(
+                        NetworkMode.NO_NETWORK if spec.network_mode == "none" else NetworkMode.PUBLIC
+                    ),
+                    workdir=spec.workdir,
+                    env=dict(spec.env_vars),
+                ),
+            )
+            return backend, trial_dir  # type: ignore[return-value]
+        except BaseException:
+            await self._cleanup_trial_dir(trial_dir)
+            raise
 
     async def acquire(self, spec: SandboxSpec, timeout_s: float = 60.0) -> SandboxHandle:
         if timeout_s <= 0:
             raise ValueError(f"timeout_s must be positive, got {timeout_s}")
-        deadline = time.monotonic() + timeout_s
-        backend = await asyncio.wait_for(self._create_backend(spec), timeout=timeout_s)
+        session_id = uuid.uuid4().hex[:12]
+        backend: HarborEnvironmentBackend | None = None
+        trial_dir: Path | None = None
         try:
-            remaining = max(0.001, deadline - time.monotonic())
-            await asyncio.wait_for(backend.start(force_build=False), timeout=remaining)
+            async with asyncio.timeout(timeout_s):
+                async with self._acquire_sem or contextlib.nullcontext():
+                    backend, trial_dir = await self._create_backend(spec, session_id=session_id)
+                    await backend.start(force_build=False)
         except BaseException:
-            try:
-                await backend.stop(delete=True)
-            except Exception:
-                pass
+            if backend is not None:
+                with contextlib.suppress(Exception):
+                    await backend.stop(delete=True)
+            await self._cleanup_trial_dir(trial_dir)
             raise
-        sandbox_id = f"harbor-{self._backend_name}-{uuid.uuid4().hex[:12]}"
-        self._instances[sandbox_id] = (backend, spec)
+
+        sandbox_id = f"harbor-{self._backend_name}-{session_id}"
+        self._instances[sandbox_id] = _HarborInstance(backend=backend, spec=spec, trial_dir=trial_dir)
         return SandboxHandle(
             sandbox_id=sandbox_id,
             provider=f"harbor:{self._backend_name}",
             lease_expires_at=self._clock() + spec.lease_ttl_s,
+            workdir=spec.workdir,
         )
 
     async def exec(
@@ -129,17 +204,19 @@ class HarborSandboxProvider(SandboxProvider):
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
-        backend, spec = self._get_instance(handle)
+        inst = self._get_instance(handle)
+        backend, spec = inst.backend, inst.spec
         merged_env: dict[str, str] | None = None
         if spec.env_vars or env:
             merged_env = {**spec.env_vars, **(env or {})}
+        effective_cwd = cwd if cwd is not None else spec.workdir
         timeout_sec = max(1, math.ceil(timeout_s))
         start = time.monotonic()
         try:
             raw = await asyncio.wait_for(
                 backend.exec(
                     command,
-                    cwd=cwd,
+                    cwd=effective_cwd,
                     env=merged_env,
                     timeout_sec=timeout_sec,
                 ),
@@ -166,36 +243,40 @@ class HarborSandboxProvider(SandboxProvider):
         )
 
     async def upload_bytes(self, handle: SandboxHandle, remote_path: str, data: bytes) -> None:
-        backend, _ = self._get_instance(handle)
+        inst = self._get_instance(handle)
+        parent = PurePosixPath(remote_path).parent.as_posix()
+        if parent not in ("", ".", "/"):
+            await inst.backend.exec(f"mkdir -p -- {shlex.quote(parent)}", timeout_sec=15)
         with tempfile.NamedTemporaryFile(delete=False) as tmp:
             tmp.write(data)
             tmp_path = Path(tmp.name)
         try:
-            await backend.upload_file(tmp_path, remote_path)
+            await inst.backend.upload_file(tmp_path, remote_path)
         finally:
             tmp_path.unlink(missing_ok=True)
 
     async def download_bytes(self, handle: SandboxHandle, remote_path: str) -> bytes:
-        backend, _ = self._get_instance(handle)
+        inst = self._get_instance(handle)
         with tempfile.NamedTemporaryFile(delete=False) as tmp:
             tmp_path = Path(tmp.name)
         try:
-            await backend.download_file(remote_path, tmp_path)
+            await inst.backend.download_file(remote_path, tmp_path)
             return tmp_path.read_bytes()
         finally:
             tmp_path.unlink(missing_ok=True)
 
     async def release(self, handle: SandboxHandle, *, dirty: bool = True) -> None:
-        item = self._instances.pop(handle.sandbox_id, None)
-        if item is not None:
-            backend, _ = item
-            await backend.stop(delete=dirty)
+        inst = self._instances.pop(handle.sandbox_id, None)
+        if inst is not None:
+            try:
+                await inst.backend.stop(delete=dirty)
+            finally:
+                await self._cleanup_trial_dir(inst.trial_dir)
 
     async def aclose(self) -> None:
         items = list(self._instances.values())
         self._instances.clear()
-        for backend, _ in items:
-            try:
-                await backend.stop(delete=True)
-            except Exception:
-                pass
+        for inst in items:
+            with contextlib.suppress(Exception):
+                await inst.backend.stop(delete=True)
+            await self._cleanup_trial_dir(inst.trial_dir)

@@ -1,0 +1,84 @@
+# verl V1 GRPO training config for Harbor / Terminal-Bench 2.0 tasks.
+#
+# Key Harbor-specific settings:
+# - `lego_rl.sandbox.provider: harbor` builds/caches task `environment/Dockerfile`
+#   contexts with `max_concurrent_acquires` throttling cold-start bursts.
+# - `lego_rl.rollout.retry_after_first_turn: false` retries pre-first-turn sandbox
+#   startup/registry glitches without retrying mid-episode crashes after the policy
+#   has already acted (avoiding GRPO selection bias).
+# - `lego_rl.rollout.min_group_size: 6` (75% of `group_size: 8`) trains healthy
+#   partial groups when an individual container fails mid-rollout.
+
+data:
+  train_files: data/train.parquet
+  val_files: data/val.parquet
+  train_batch_size: 16
+  max_prompt_length: 4096
+  max_response_length: 16384
+  truncation: left
+  return_raw_chat: true
+
+algorithm:
+  adv_estimator: grpo
+  gamma: 1.0
+
+actor_rollout_ref:
+  model:
+    path: Qwen/Qwen2.5-Coder-7B-Instruct
+    use_fused_kernels: false
+  actor:
+    strategy: fsdp2
+    ppo_mini_batch_size: 16
+    ppo_micro_batch_size_per_gpu: 2
+    ppo_epochs: 1
+    optim:
+      lr: 1.0e-6
+  rollout:
+    name: sglang
+    n: 8
+    temperature: 1.0
+    top_p: 1.0
+    top_k: -1
+    calculate_log_probs: true
+    response_length: 16384
+    val_kwargs:
+      n: 1
+      temperature: 0.0
+      top_p: 1.0
+      top_k: -1
+    agent:
+      num_workers: 4
+      agent_loop_manager_class: lego_rl.adapters.verl.manager.LegoAgentLoopManager
+
+transfer_queue:
+  enable: true
+
+lego_rl:
+  worker_factory: lego_rl.adapters.verl.factory.create_verl_workers
+  tool_parser: hermes
+  environment:
+    type: custom
+    domain: terminal_bench
+    factory: examples.environments.terminal_bench.env.create_env
+  sandbox:
+    # Use `harbor` (backend: docker | modal | daytona | e2b) in real Harbor runs,
+    # or `local` for pure-CPU contract checks.
+    provider: harbor
+    backend: docker
+    max_concurrent_acquires: 16
+  rollout:
+    group_size: 8
+    min_group_size: 6
+    max_turns: 30
+    reset_timeout_s: 300.0
+    step_timeout_s: 120.0
+    verify_timeout_s: 120.0
+    episode_timeout_s: 900.0
+    infra_error_retries: 3
+    infra_retry_backoff_s: 2.0
+    retry_after_first_turn: false
+  provenance:
+    record_rollout_logprobs: true
+    record_sampling_logprobs: true
+    record_stability_info: false
+    ttl_s: 3600.0

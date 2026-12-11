@@ -1,0 +1,24 @@
+# Default runtime thresholds and Harbor verification settings for `terminal_bench`.
+domain: terminal_bench
+
+task_loading:
+  # Default Harbor test entrypoint inside containers (auto-mapped to `bash tests/test.sh`
+  # when running against pure-CPU `LocalSubprocessSandboxProvider`).
+  default_test_command: "bash /tests/test.sh"
+  # Inline `tests/` as base64 in TaskSpec only up to 256 KiB; larger fixture trees
+  # (e.g. `tests/repo_overlay/`) stay on disk via `tests_dir` to avoid Parquet bloat.
+  inline_tests_max_bytes: 262144
+  default_cpus: 1.0
+  default_memory_mb: 2048
+  default_disk_mb: 4096
+  respect_task_network: false
+
+execution:
+  exec_timeout_s: 30.0
+  verify_timeout_s: 120.0
+  fallback_container_workdir: "/root"
+  # When false, prefers `/logs/verifier/reward.txt` or `reward.json` and falls back
+  # to `exit_code == 0` only when neither file was produced. Set true to require
+  # a Harbor reward file strictly.
+  strict_reward_file: false
+  pass_threshold: 1.0

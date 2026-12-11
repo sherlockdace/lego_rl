@@ -26,6 +26,8 @@ class SandboxSpec(BaseModel):
     """Resource, isolation, and lease specification for acquiring a sandbox."""
 
     image: str = "local"
+    environment_dir: str | None = None
+    workdir: str | None = None
     cpu_cores: float = Field(default=1.0, gt=0)
     memory_mb: int = Field(default=2048, gt=0)
     disk_mb: int = Field(default=4096, gt=0)

@@ -509,7 +509,11 @@ async def test_nontensor_val_unwrap_uid_guard_and_universal_factory_wiring(tmp_p
                 "injected": {
                     "factory": f"{__name__}:make_injected_env",
                     "kwargs": {"bonus": 0.5},
-                    "rollout": {"max_turns": 1, "max_response_tokens": 64},
+                    "rollout": {
+                        "max_turns": 1,
+                        "max_response_tokens": 64,
+                        "retry_after_first_turn": False,
+                    },
                 },
                 "grouped": {
                     "type": "custom_group",
@@ -532,6 +536,8 @@ async def test_nontensor_val_unwrap_uid_guard_and_universal_factory_wiring(tmp_p
     dom_train, _dom_val = build_domain_rollout_configs_from_verl_config(verl_cfg, base_train_cfg, base_val_cfg)
     assert dom_train["injected"].max_turns == 1
     assert dom_train["injected"].max_response_tokens == 64
+    assert base_train_cfg.retry_after_first_turn is True
+    assert dom_train["injected"].retry_after_first_turn is False
 
     workers = create_verl_workers(
         verl_cfg,

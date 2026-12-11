@@ -353,6 +353,7 @@ def _make_harness_infra_result(
     role: TrajectoryRole,
     trainable: bool,
     detail: str,
+    num_turns: int = 0,
 ) -> tuple[Trajectory, TrajectorySummary, RewardResult | None]:
     traj = Trajectory(
         meta=TrajectoryMeta(
@@ -365,7 +366,7 @@ def _make_harness_infra_result(
             error_detail=detail,
         ),
     )
-    summary = TrajectorySummary(task_id=task_id)
+    summary = TrajectorySummary(task_id=task_id, num_turns=num_turns)
     return traj, summary, None
 
 
@@ -453,7 +454,9 @@ class HarnessEpisodeExecutor:
             asgi_app=proxy.app,
         )
 
-        def _infra(detail: str) -> tuple[Trajectory, TrajectorySummary, RewardResult | None]:
+        finished = False
+
+        def _infra(detail: str, turns: int = 0) -> tuple[Trajectory, TrajectorySummary, RewardResult | None]:
             return _make_harness_infra_result(
                 episode_id=episode_id,
                 group_id=group_id,
@@ -461,9 +464,16 @@ class HarnessEpisodeExecutor:
                 role=role,
                 trainable=trainable,
                 detail=detail,
+                num_turns=turns,
             )
 
-        finished = False
+        async def _abort_infra(detail: str) -> tuple[Trajectory, TrajectorySummary, RewardResult | None]:
+            nonlocal finished
+            turns_count = proxy.get_session_turn_count(sid)
+            await proxy.abort_session(sid)
+            finished = True
+            return _infra(detail, turns_count)
+
         try:
             reward_res = await asyncio.wait_for(
                 env.run_harness(ctx),
@@ -471,14 +481,12 @@ class HarnessEpisodeExecutor:
             )
             truncated_by_budget, last_error = proxy.get_session_diagnostics(sid)
             if last_error is not None:
-                await proxy.abort_session(sid)
-                finished = True
-                return _infra(last_error)
+                return await _abort_infra(last_error)
 
             if reward_res.status != VerifyStatus.OK:
-                await proxy.abort_session(sid)
-                finished = True
-                return _infra(f"Harness verify returned {reward_res.status.value}: {reward_res.diagnostics}")
+                return await _abort_infra(
+                    f"Harness verify returned {reward_res.status.value}: {reward_res.diagnostics}"
+                )
 
             if ctx.metadata.get("agent_timed_out"):
                 traj_status = TrajectoryStatus.TRUNCATED_TIMEOUT
@@ -512,9 +520,7 @@ class HarnessEpisodeExecutor:
         except TimeoutError:
             _, last_error = proxy.get_session_diagnostics(sid)
             if last_error is not None:
-                await proxy.abort_session(sid)
-                finished = True
-                return _infra(last_error)
+                return await _abort_infra(last_error)
             try:
                 traj, messages = await proxy.afinish_session_with_messages(
                     sid,
@@ -547,9 +553,7 @@ class HarnessEpisodeExecutor:
             finished = True
             raise
         except Exception as exc:
-            await proxy.abort_session(sid)
-            finished = True
-            return _infra(f"Harness execution infrastructure error: {exc}")
+            return await _abort_infra(f"Harness execution infrastructure error: {exc}")
         finally:
             if not finished:
                 await proxy.abort_session(sid)

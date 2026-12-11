@@ -266,6 +266,48 @@ async def test_infra_error_retry_exclusion_partial_fallback_and_provenance_clean
     assert all(t.meta.status == TrajectoryStatus.COMPLETED and t.reward == 1.0 for t in res.group.trajectories)
     assert store.size == 3
 
+    # Selection-bias-free retry mode (`retry_after_first_turn=False`):
+    # - Pre-first-turn reset failure (0 turns sampled) IS retried;
+    # - Mid-episode step failure (>=1 turn sampled) is NOT retried and dropped cleanly.
+    unbiased_counts = {"reset_attempts": 0, "mid_attempts": 0}
+
+    class _UnbiasedRetryEnv(Environment):
+        def __init__(self, slot: int) -> None:
+            self._slot = slot
+
+        async def reset(self, task: TaskSpec, seed: int | None = None) -> tuple[Observation, list[ToolSchema]]:
+            if self._slot == 0:
+                unbiased_counts["reset_attempts"] += 1
+                if unbiased_counts["reset_attempts"] == 1:
+                    raise RuntimeError("transient docker pull timeout before turn 0")
+            return Observation(messages=list(task.prompt)), []
+
+        async def step(self, action: Action) -> StepResult:
+            if self._slot == 1:
+                unbiased_counts["mid_attempts"] += 1
+                return StepResult(status=StepStatus.INFRA_ERROR, done=True, error_detail="agent OOMKilled container")
+            return StepResult(done=True)
+
+        async def verify(self, summary: TrajectorySummary) -> RewardResult:
+            return RewardResult(reward=1.0, success=True)
+
+    slot_seq = iter([0, 1, 2, 0, 1])
+    unbiased_res = await coord.run_group(
+        TaskSpec(task_id="unbiased", prompt=[{"role": "user", "content": "run"}]),
+        DefaultEnvGroupBuilder(lambda: _UnbiasedRetryEnv(next(slot_seq))),
+        RolloutConfig(
+            group_size=3,
+            min_group_size=2,
+            infra_error_retries=2,
+            retry_after_first_turn=False,
+        ),
+    )
+    assert unbiased_counts["reset_attempts"] == 2  # pre-turn failure retried once and succeeded
+    assert unbiased_counts["mid_attempts"] == 1    # post-turn failure NOT retried
+    assert unbiased_res.is_valid_group is True
+    assert unbiased_res.dropped_infra_errors == 1
+    assert len(unbiased_res.group.trajectories) == 2
+
 
 async def test_oversampling_straggler_cancellation_probes_and_staleness() -> None:
     tokenizer = SimpleUTF8TokenBuilder()

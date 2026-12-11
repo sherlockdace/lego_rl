@@ -64,6 +64,7 @@ class EpisodeRunConfig:
     episode_timeout_s: float = 300.0
     infra_error_retries: int = 2
     infra_retry_backoff_s: float = 0.0
+    retry_after_first_turn: bool = True
     record_rollout_logprobs: bool = True
     record_sampling_logprobs: bool = True
     record_stability_info: bool = False
@@ -185,6 +186,9 @@ class EpisodeRunner:
 
             await self.cleanup_provenance(traj)
             last_result = (traj, summary, reward_res)
+            sampled = bool(traj.turns) or summary.num_turns > 0
+            if sampled and not config.retry_after_first_turn:
+                return last_result
 
         assert last_result is not None
         return last_result

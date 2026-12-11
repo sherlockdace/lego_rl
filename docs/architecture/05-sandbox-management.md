@@ -62,7 +62,9 @@
 
 ```python
 class SandboxSpec(BaseModel):
-    image: str = "local"                # 镜像名或环境模板 ID
+    image: str = "local"                # 预构建镜像名或环境模板 ID
+    environment_dir: str | None = None  # 可选构建上下文目录（如 Harbor 任务的 environment/Dockerfile）
+    workdir: str | None = None          # 可选容器默认工作目录
     cpu_cores: float = 1.0
     memory_mb: int = 2048
     disk_mb: int = 4096

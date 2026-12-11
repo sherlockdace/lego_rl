@@ -76,6 +76,46 @@ async def test_harbor_code_pool_warm_pool_and_k8s_providers(tmp_path: Path) -> N
         await harbor.acquire(SandboxSpec(), timeout_s=0.1)
     assert stopped == [True]
 
+    # 1b. HarborSandboxProvider throttles concurrent cold starts via max_concurrent_acquires
+    #     and wires environment_dir / TrialPaths cleanly into Harbor's EnvironmentFactory.
+    in_flight = 0
+    peak_in_flight = 0
+
+    class _TrackedHarborBackend:
+        async def start(self, force_build: bool = False) -> None:
+            nonlocal in_flight, peak_in_flight
+            del force_build
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            await asyncio.sleep(0.03)
+            in_flight -= 1
+
+        async def exec(self, command: str, **kwargs: Any) -> Any:
+            return type("R", (), {"stdout": f"{command}:{kwargs.get('cwd')}", "stderr": "", "return_code": 0})()
+
+        async def upload_file(self, s: Any, t: str) -> None:
+            del s, t
+
+        async def download_file(self, s: str, t: Any) -> None:
+            del s, t
+
+        async def stop(self, delete: bool = True) -> None:
+            del delete
+
+    throttled = HarborSandboxProvider(
+        backend_factory=lambda _spec: _TrackedHarborBackend(),
+        max_concurrent_acquires=2,
+    )
+    handles = await asyncio.gather(
+        *(throttled.acquire(SandboxSpec(workdir="/app")) for _ in range(5))
+    )
+    assert peak_in_flight == 2
+    assert handles[0].workdir == "/app"
+    exec_out = await throttled.exec(handles[0], "pwd")
+    assert exec_out.stdout == "pwd:/app"
+    await throttled.aclose()
+    assert throttled.active_count == 0
+
     # 2. StatelessCodePoolProvider handles None return_code on timeout & compile errors
     def _pool_handler(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content.decode("utf-8"))
@@ -232,3 +272,107 @@ async def test_sandbox_environment_and_clean_room_verifier_large_patch(tmp_path:
     )
     assert parsed.has_symlink_mode is True
     assert "dir/file.py" in parsed.touched_paths
+
+
+@pytest.mark.asyncio
+async def test_harbor_provider_default_sdk_wiring_and_trial_dir_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    captured_calls: list[dict[str, Any]] = []
+
+    class _FakeBackend:
+        def __init__(self) -> None:
+            self.commands: list[str] = []
+            self.uploads: list[str] = []
+
+        async def start(self, force_build: bool = False) -> None:
+            del force_build
+
+        async def exec(self, command: str, **kwargs: Any) -> Any:
+            del kwargs
+            self.commands.append(command)
+            return type("R", (), {"stdout": "ok", "stderr": "", "return_code": 0})()
+
+        async def upload_file(self, s: Any, t: str) -> None:
+            del s
+            self.uploads.append(t)
+
+        async def download_file(self, s: str, t: Any) -> None:
+            del s, t
+
+        async def stop(self, delete: bool = True) -> None:
+            del delete
+
+    class _FakeEnvironmentFactory:
+        @classmethod
+        def create_environment(cls, **kwargs: Any) -> _FakeBackend:
+            captured_calls.append(kwargs)
+            return _FakeBackend()
+
+    class _FakeTrialPaths:
+        def __init__(self, trial_dir: Path) -> None:
+            self.trial_dir = trial_dir
+
+        def mkdir(self) -> None:
+            (self.trial_dir / "verifier").mkdir(parents=True, exist_ok=True)
+
+    class _FakeNetworkMode:
+        NO_NETWORK = "no-network"
+        PUBLIC = "public"
+
+    for pkg in (
+        "harbor",
+        "harbor.environments",
+        "harbor.environments.factory",
+        "harbor.models",
+        "harbor.models.environment_type",
+        "harbor.models.task",
+        "harbor.models.task.config",
+        "harbor.models.trial",
+        "harbor.models.trial.paths",
+    ):
+        monkeypatch.setitem(sys.modules, pkg, types.ModuleType(pkg))
+    sys.modules["harbor.environments.factory"].EnvironmentFactory = _FakeEnvironmentFactory  # type: ignore[attr-defined]
+    sys.modules["harbor.models.environment_type"].EnvironmentType = lambda name: f"type:{name}"  # type: ignore[attr-defined]
+    sys.modules["harbor.models.task.config"].EnvironmentConfig = lambda **kw: kw  # type: ignore[attr-defined]
+    sys.modules["harbor.models.task.config"].NetworkMode = _FakeNetworkMode  # type: ignore[attr-defined]
+    sys.modules["harbor.models.trial.paths"].TrialPaths = _FakeTrialPaths  # type: ignore[attr-defined]
+
+    env_context = tmp_path / "sample_task" / "environment"
+    env_context.mkdir(parents=True)
+    trials_root = tmp_path / "trials"
+
+    provider = HarborSandboxProvider(backend_name="modal", trials_dir=trials_root)
+    handle = await provider.acquire(
+        SandboxSpec(
+            image="local",
+            environment_dir=str(env_context),
+            workdir="/workspace",
+            cpu_cores=2.0,
+            memory_mb=4096,
+            network_mode="none",
+            labels={"task_id": "tb-sample"},
+        )
+    )
+    assert len(captured_calls) == 1
+    call = captured_calls[0]
+    assert call["type"] == "type:modal"
+    assert call["environment_dir"] == env_context
+    assert call["environment_name"] == "tb-sample"
+    assert call["task_env_config"]["docker_image"] is None
+    assert call["task_env_config"]["network_mode"] == "no-network"
+    assert call["task_env_config"]["workdir"] == "/workspace"
+    created_trial_dir = call["trial_paths"].trial_dir
+    assert created_trial_dir.exists()
+
+    await provider.upload_bytes(handle, "/tests/repo_overlay/sub/fix.py", b"x = 1\n")
+    inst_backend = provider._instances[handle.sandbox_id].backend
+    assert any("mkdir -p -- /tests/repo_overlay/sub" in cmd for cmd in inst_backend.commands)  # type: ignore[attr-defined]
+    assert inst_backend.uploads == ["/tests/repo_overlay/sub/fix.py"]  # type: ignore[attr-defined]
+
+    await provider.release(handle)
+    assert not created_trial_dir.exists()

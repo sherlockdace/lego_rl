@@ -46,6 +46,7 @@ class RolloutConfig(BaseModel):
     episode_timeout_s: float = Field(default=300.0, gt=0)
     infra_error_retries: int = Field(default=2, ge=0)
     infra_retry_backoff_s: float = Field(default=0.0, ge=0)
+    retry_after_first_turn: bool = True
     max_staleness: int | None = Field(default=None, ge=0)
     record_rollout_logprobs: bool = True
     record_sampling_logprobs: bool = True
@@ -85,6 +86,7 @@ class RolloutConfig(BaseModel):
             episode_timeout_s=self.episode_timeout_s,
             infra_error_retries=self.infra_error_retries,
             infra_retry_backoff_s=self.infra_retry_backoff_s,
+            retry_after_first_turn=self.retry_after_first_turn,
             record_rollout_logprobs=self.record_rollout_logprobs,
             record_sampling_logprobs=self.record_sampling_logprobs,
             record_stability_info=self.record_stability_info,

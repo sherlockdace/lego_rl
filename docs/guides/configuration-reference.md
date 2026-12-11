@@ -113,7 +113,7 @@ lego_rl:
 | :--- | :--- | :--- | :--- |
 | `local`（默认） | `LocalSubprocessSandboxProvider`（宿主机临时目录 + 子进程） | 开发机/单卡快速跑通联调（**无 OS 级安全隔离，不建议上多卡正式集群**） | • `base_dir` (`str \| null`, 默认系统临时目录)：沙箱临时工作目录根路径 |
 | `code_pool` | `StatelessCodePoolProvider`（兼容 SandboxFusion `/run_code`） | **算法竞赛 / 函数判题高并发首选**（如 DeepCoder、MBPP；注意每次 `/run_code` 无状态，远端磁盘修改不会跨多次 `exec()` 保留） | • `endpoint` (`str`, **必填**)：代码池 HTTP 地址，如 `http://127.0.0.1:8080`<br>• `run_endpoint` (`str`, 默认 `"/run_code"`)：执行接口路径<br>• `default_language` (`str`, 默认 `"bash"`)：默认执行语言（`"bash"`/`"sh"` 时自动注入 `cwd` 与 `env`）<br>• `timeout_s` (`float`, 默认 `30.0`)：HTTP 客户端基础超时（实际请求自动取 `max(timeout_s, exec_timeout + 10s)` 防止误报 `INFRA_ERROR`） |
-| `harbor` | `HarborSandboxProvider`（Harbor SDK） | 中小规模容器隔离、Terminal-Bench 兼容 | • `backend` (`str`, 默认 `"docker"`)：Harbor 后端类型，如 `docker`、`modal`、`daytona` |
+| `harbor` | `HarborSandboxProvider`（Harbor SDK `>=0.26`） | 中小规模容器隔离、Terminal-Bench 2.0 / Harbor `environment/Dockerfile` 构建上下文兼容 | • `backend` (`str`, 默认 `"docker"`)：Harbor 后端类型，如 `docker`、`modal`、`daytona`、`e2b`<br>• `max_concurrent_acquires` (`int \| null`, 默认 `null`)：并发冷启动/构建限流信号量（防瞬时容器创建打爆 Docker / 云 API）<br>• `trials_dir` (`str \| null`, 默认系统临时目录)：Harbor 临时 `TrialPaths` 挂载根目录（`release()` 时自动清理） |
 | `warm_pool` | `WarmPoolSandboxProvider`（连接 `WarmPoolBroker`） | **大规模多轮容器训练**（提前按镜像预热容器，秒级分配 + 背压 + 租约回收） | • `endpoint` (`str`, **必填**)：`WarmPoolBroker` HTTP 地址<br>• `timeout_s` (`float`, 默认 `60.0`)：基础 HTTP 超时（长耗时 `exec`/`acquire` 自动按 `max(timeout_s, req_timeout + 10s)` 延展） |
 | `k8s` | `K8sSandboxProvider`（直接操作 Kubernetes Pod） | 自建 K8s 集群强隔离生产环境（需配合集群匹配标签 `lego-rl.io/network-mode: none` 的 Default-Deny Egress `NetworkPolicy`） | • `namespace` (`str`, 默认 `"lego-rl-sandboxes"`)：K8s 命名空间<br>• `runtime_class_name` (`str`, 默认 `"gvisor"`)：容器运行时隔离层（`gvisor` / `kata`）<br>• `node_selector` (`dict[str, str]`, 默认 `{"lego-rl.io/pool": "cpu-sandbox"}`)：物理隔离 CPU 沙箱节点选择器（单池测试集群可显式设为 `{}` 关闭）<br>• `in_cluster` (`bool`, 默认 `false`)：在集群内 Pod 运行时设为 `true`，本地 kubeconfig 设为 `false` |
 
@@ -134,6 +134,7 @@ lego_rl:
 | `episode_timeout_s` | `float` | `300.0` | 整条 episode 的总软超时秒数。到点后会立即停止继续交互，直接进入 `verify()` 结算当前成果（不误判为 `INFRA_ERROR`）。 |
 | `infra_error_retries` | `int` | `2` | 单条轨迹遇到 `INFRA_ERROR`（沙箱 OOM、网络断连、Verifier 5xx）时自动重试的最大次数。重试耗尽仍失败则丢弃该条，**绝不当成 `reward=0.0`**。 |
 | `infra_retry_backoff_s` | `float` | `0.5`（纯 Python 直调 `RolloutConfig()` 默认 `0.0`） | `INFRA_ERROR` 指数退避重试的基础等待秒数。 |
+| `retry_after_first_turn` | `bool` | `true` | 是否在策略已采样至少 1 轮后仍对中途 `INFRA_ERROR` 重试。在容器/终端环境（如 Harbor / Terminal-Bench）建议设为 `false`：仅对**首轮前**沙箱启动/镜像拉取失败无偏重试，而对模型行动后引发的容器崩溃直接剔除（配合 `min_group_size`），避免引入 GRPO 组内正向采样偏置（Selection Bias）。 |
 | `max_staleness` | `int \| null` | `null`（关闭） | 异步训练陈旧度过滤上限：若轨迹采样时的 `policy_version` 落后当前步数超过该阈值，则自动过滤丢弃。 |
 | `place_step_rewards` | `bool` | `false` | 奖励位置策略：默认 `false` 将 `verify().reward + sum(step_rewards)` 汇总放在 `rm_scores[-1]`；设为 `true` 时按 `TurnSpan` 将每轮 `step_reward` 放在对应轮末位 token，终态残差放在最后一段子轨迹末位。 |
 

@@ -119,6 +119,7 @@ def build_rollout_configs_from_verl_config(config: Any) -> tuple[RolloutConfig, 
         "episode_timeout_s": float(_cfg_get(lego_rollout, "episode_timeout_s", 300.0)),
         "infra_error_retries": int(_cfg_get(lego_rollout, "infra_error_retries", 2)),
         "infra_retry_backoff_s": float(_cfg_get(lego_rollout, "infra_retry_backoff_s", 0.5)),
+        "retry_after_first_turn": bool(_cfg_get(lego_rollout, "retry_after_first_turn", True)),
         "max_staleness": _cfg_get(lego_rollout, "max_staleness", None),
         "record_rollout_logprobs": bool(_cfg_get(lego_prov, "record_rollout_logprobs", True)),
         "record_sampling_logprobs": bool(_cfg_get(lego_prov, "record_sampling_logprobs", True)),
@@ -186,6 +187,10 @@ def _apply_rollout_overrides(
             raw = _cfg_get(override_cfg, key, None)
             if raw is not None:
                 updates[key] = float(raw)
+    if _cfg_has(override_cfg, "retry_after_first_turn"):
+        raw_retry = _cfg_get(override_cfg, "retry_after_first_turn", None)
+        if raw_retry is not None:
+            updates["retry_after_first_turn"] = bool(raw_retry)
 
     if not is_val:
         if _cfg_has(override_cfg, "group_size"):
@@ -261,7 +266,12 @@ def _build_sandbox_provider(sandbox_cfg: Any) -> SandboxProvider:
     if provider_type == "local":
         return LocalSubprocessSandboxProvider(base_dir=_cfg_get(sandbox_cfg, "base_dir", None))
     if provider_type == "harbor":
-        return HarborSandboxProvider(backend_name=str(_cfg_get(sandbox_cfg, "backend", "docker")))
+        raw_max_acq = _cfg_get(sandbox_cfg, "max_concurrent_acquires", None)
+        return HarborSandboxProvider(
+            backend_name=str(_cfg_get(sandbox_cfg, "backend", "docker")),
+            max_concurrent_acquires=int(raw_max_acq) if raw_max_acq is not None else None,
+            trials_dir=_cfg_get(sandbox_cfg, "trials_dir", None),
+        )
     if provider_type == "code_pool":
         return StatelessCodePoolProvider(
             base_url=str(_cfg_get(sandbox_cfg, "endpoint")),
