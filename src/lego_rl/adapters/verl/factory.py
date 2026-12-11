@@ -264,13 +264,23 @@ def build_domain_rollout_configs_from_verl_config(
 def _build_sandbox_provider(sandbox_cfg: Any) -> SandboxProvider:
     provider_type = str(_cfg_get(sandbox_cfg, "provider", "local"))
     if provider_type == "local":
-        return LocalSubprocessSandboxProvider(base_dir=_cfg_get(sandbox_cfg, "base_dir", None))
+        return LocalSubprocessSandboxProvider(
+            base_dir=_cfg_get(sandbox_cfg, "base_dir", None),
+            scrub_host_env=bool(_cfg_get(sandbox_cfg, "scrub_host_env", True)),
+        )
     if provider_type == "harbor":
         raw_max_acq = _cfg_get(sandbox_cfg, "max_concurrent_acquires", None)
+        raw_bkw = _cfg_get(sandbox_cfg, "backend_kwargs", None)
+        backend_kwargs = (
+            dict(raw_bkw.items())
+            if isinstance(raw_bkw, Mapping) or hasattr(raw_bkw, "items")
+            else None
+        )
         return HarborSandboxProvider(
             backend_name=str(_cfg_get(sandbox_cfg, "backend", "docker")),
             max_concurrent_acquires=int(raw_max_acq) if raw_max_acq is not None else None,
             trials_dir=_cfg_get(sandbox_cfg, "trials_dir", None),
+            backend_kwargs=backend_kwargs,
         )
     if provider_type == "code_pool":
         return StatelessCodePoolProvider(

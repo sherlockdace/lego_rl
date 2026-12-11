@@ -28,16 +28,55 @@ from lego_rl.sandbox import (
 
 
 @pytest.mark.asyncio
-async def test_local_sandbox_bounded_output_timeout_kill_and_reaper(tmp_path: Path) -> None:
+async def test_local_sandbox_bounded_output_timeout_kill_and_reaper(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-host-secret-do-not-leak")
+    monkeypatch.setenv("HF_TOKEN", "hf-host-secret")
+    monkeypatch.setenv("KUBECONFIG", "/root/.kube/prod-config")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock")
+    monkeypatch.setenv("LEGO_SAFE_HOST_VAR", "visible-ok")
+
     clock = [100.0]
     provider = LocalSubprocessSandboxProvider(base_dir=tmp_path, clock=lambda: clock[0])
-    handle = await provider.acquire(SandboxSpec(lease_ttl_s=10.0, max_output_bytes=256))
+    handle = await provider.acquire(
+        SandboxSpec(
+            lease_ttl_s=10.0,
+            max_output_bytes=512,
+            env_vars={"TASK_SCOPED_TOKEN": "explicit-allowed"},
+        )
+    )
+
+    # Host credentials/sockets are scrubbed by default, while normal host vars & explicit spec.env_vars remain
+    env_check = await provider.exec(
+        handle,
+        (
+            "python3 -c 'import json, os; print(json.dumps({"
+            "\"openai\": os.environ.get(\"OPENAI_API_KEY\"), "
+            "\"hf\": os.environ.get(\"HF_TOKEN\"), "
+            "\"kube\": os.environ.get(\"KUBECONFIG\"), "
+            "\"ssh\": os.environ.get(\"SSH_AUTH_SOCK\"), "
+            "\"safe\": os.environ.get(\"LEGO_SAFE_HOST_VAR\"), "
+            "\"task\": os.environ.get(\"TASK_SCOPED_TOKEN\")"
+            "}))'"
+        ),
+    )
+    parsed_env = json.loads(env_check.stdout.strip())
+    assert parsed_env == {
+        "openai": None,
+        "hf": None,
+        "kube": None,
+        "ssh": None,
+        "safe": "visible-ok",
+        "task": "explicit-allowed",
+    }
 
     # Huge stdout stream is bounded without OOM and flagged truncated
     spam = await provider.exec(handle, "python3 -c 'print(\"A\" * 10000)'", timeout_s=5.0)
     assert spam.exit_code == 0
     assert spam.truncated is True
-    assert spam.stdout.startswith("A" * 256) and "truncated to 256 bytes" in spam.stdout
+    assert spam.stdout.startswith("A" * 512) and "truncated to 512 bytes" in spam.stdout
 
     # Background child keeping stdout open is killed cleanly as a process group on timeout
     tle = await provider.exec(handle, "sh -c 'sleep 30 & sleep 30'", timeout_s=0.3)
@@ -346,7 +385,11 @@ async def test_harbor_provider_default_sdk_wiring_and_trial_dir_cleanup(
     env_context.mkdir(parents=True)
     trials_root = tmp_path / "trials"
 
-    provider = HarborSandboxProvider(backend_name="modal", trials_dir=trials_root)
+    provider = HarborSandboxProvider(
+        backend_name="modal",
+        trials_dir=trials_root,
+        backend_kwargs={"extra_docker_compose": ["/etc/harbor/gvisor-override.yaml"]},
+    )
     handle = await provider.acquire(
         SandboxSpec(
             image="local",
@@ -366,6 +409,7 @@ async def test_harbor_provider_default_sdk_wiring_and_trial_dir_cleanup(
     assert call["task_env_config"]["docker_image"] is None
     assert call["task_env_config"]["network_mode"] == "no-network"
     assert call["task_env_config"]["workdir"] == "/workspace"
+    assert call["extra_docker_compose"] == ["/etc/harbor/gvisor-override.yaml"]
     created_trial_dir = call["trial_paths"].trial_dir
     assert created_trial_dir.exists()
 

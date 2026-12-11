@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import shutil
 import signal
 import tempfile
@@ -138,20 +139,37 @@ class _LocalSandboxEntry:
     spec: SandboxSpec
 
 
+_SENSITIVE_HOST_ENV_RE = re.compile(
+    r"(?:API_?KEY|AUTH_?TOKEN|ACCESS_?KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL)"
+    r"|(?:^|_)(?:KEY|TOKEN|AUTH|PRIVATE|COOKIE)(?:$|_)"
+    r"|^(?:KUBECONFIG|GOOGLE_APPLICATION_CREDENTIALS|DATABASE_URL|REDIS_URL|SSH_AUTH_SOCK|SSH_AGENT_PID)$",
+    re.IGNORECASE,
+)
+
+
+def scrub_sensitive_env(env: dict[str, str]) -> dict[str, str]:
+    """Return a copy of ``env`` with host API keys, tokens, credentials, and SSH/K8s sockets removed."""
+    return {k: v for k, v in env.items() if not _SENSITIVE_HOST_ENV_RE.search(k)}
+
+
 class LocalSubprocessSandboxProvider(SandboxProvider):
     """Lightweight local temp-dir subprocess provider for CPU dev and contract tests.
 
     Not intended for untrusted production workloads (use Harbor / gVisor / Kata
-    isolated from GPU nodes in production).
+    isolated from GPU nodes in production). Scrubs sensitive host credentials
+    (``*_API_KEY``, ``*_TOKEN``, ``*_SECRET``, ``KUBECONFIG``, ``SSH_AUTH_SOCK``, etc.)
+    from inherited ``os.environ`` by default while preserving ``SandboxSpec.env_vars``.
     """
 
     def __init__(
         self,
         *,
         base_dir: str | Path | None = None,
+        scrub_host_env: bool = True,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._base_dir = Path(base_dir) if base_dir is not None else None
+        self._scrub_host_env = scrub_host_env
         self._clock = clock
         self._entries: dict[str, _LocalSandboxEntry] = {}
 
@@ -204,7 +222,7 @@ class LocalSubprocessSandboxProvider(SandboxProvider):
         exec_cwd = (
             self._resolve_safe_path(entry.root_dir, cwd) if cwd is not None else entry.root_dir
         )
-        merged_env = dict(os.environ)
+        merged_env = scrub_sensitive_env(dict(os.environ)) if self._scrub_host_env else dict(os.environ)
         merged_env.update(entry.spec.env_vars)
         if env:
             merged_env.update(env)

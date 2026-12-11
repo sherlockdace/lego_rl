@@ -1,0 +1,94 @@
+# Production Kubernetes Namespace, RuntimeClass, and NetworkPolicy manifests
+# for `K8sSandboxProvider` (`src/lego_rl/sandbox/k8s.py`).
+#
+# Matches the pod labels emitted by `build_hardened_pod_manifest(...)`:
+#   - `app.kubernetes.io/managed-by: lego-rl`
+#   - `lego-rl.io/network-mode: none | egress_proxy`
+#
+# Apply before launching `lego_rl.sandbox.provider: k8s`:
+#   kubectl apply -f examples/recipes/k8s_sandbox_network_policy.yaml
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lego-rl-sandboxes
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/warn: restricted
+---
+# Reference gVisor RuntimeClass (`runsc` must be installed on the CPU sandbox node pool
+# labeled `lego-rl.io/pool=cpu-sandbox`; on GKE Autopilot/Standard with GKE Sandbox
+# enabled, `gvisor` RuntimeClass is pre-installed by the cluster).
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+handler: runsc
+scheduling:
+  nodeSelector:
+    lego-rl.io/pool: cpu-sandbox
+---
+# 1. Strict Default-Deny policy for `SandboxSpec(network_mode="none")` (the default).
+# Blocks ALL inbound lateral traffic, DNS lookups, internal cluster services,
+# cloud metadata (`169.254.169.254`), and public internet egress.
+# (`kubectl exec` / K8s API exec streams attach via the node kubelet CRI socket
+# and continue to work normally without pod ingress.)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: lego-rl-sandbox-default-deny
+  namespace: lego-rl-sandboxes
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/managed-by: lego-rl
+      lego-rl.io/network-mode: none
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress: []
+---
+# 2. Controlled Egress-Gateway policy for `SandboxSpec(network_mode="egress_proxy")`.
+# - Blocks all lateral pod-to-pod ingress between sandboxes.
+# - Routes outbound requests strictly through an in-cluster Egress Gateway proxy
+#   (`app.kubernetes.io/name: lego-rl-egress-proxy`), keeping external API credentials
+#   and FQDN allowlists outside the untrusted sandbox container.
+# - Also includes a defense-in-depth CIDR rule example that explicitly blocks
+#   cloud instance metadata (`169.254.169.254/32`) and RFC1918 / CGNAT private ranges.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: lego-rl-sandbox-egress-proxy
+  namespace: lego-rl-sandboxes
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/managed-by: lego-rl
+      lego-rl.io/network-mode: egress_proxy
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: lego-rl-egress-proxy
+      ports:
+        - protocol: TCP
+          port: 3128
+        - protocol: TCP
+          port: 8080
+    # Optional defense-in-depth public-only CIDR template (uncomment ONLY if using
+    # transparent L3 egress instead of an explicit HTTP proxy pod above; still blocks
+    # cloud metadata `169.254.169.254` and all private cluster/VPC subnets):
+    # - to:
+    #     - ipBlock:
+    #         cidr: 0.0.0.0/0
+    #         except:
+    #           - 169.254.0.0/16     # Link-local & cloud metadata (169.254.169.254)
+    #           - 10.0.0.0/8         # RFC1918 private
+    #           - 172.16.0.0/12      # RFC1918 private
+    #           - 192.168.0.0/16     # RFC1918 private
+    #           - 100.64.0.0/10      # RFC6598 CGNAT / cloud internal

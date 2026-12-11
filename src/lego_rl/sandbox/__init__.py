@@ -38,6 +38,7 @@ from lego_rl.sandbox.spi import (
     SandboxProvider,
     SandboxSpec,
     read_stream_bounded,
+    scrub_sensitive_env,
     truncate_output,
 )
 from lego_rl.sandbox.warm_pool import (
@@ -77,6 +78,7 @@ __all__ = [
     "is_safe_relative_posix_path",
     "parse_git_patch",
     "read_stream_bounded",
+    "scrub_sensitive_env",
     "truncate_output",
     "unquote_git_path",
     "upload_files",

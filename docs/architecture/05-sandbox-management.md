@@ -157,7 +157,8 @@ flowchart TB
    - 对长尾低频镜像（如 SWE-bench 几百个不同 repo 镜像），采用按 Batch 预取提示（`prefetch_images(next_batch_images)`）提前在后台拉取镜像，隐藏拉取延迟。
 4. **严格安全加固（Untrusted Code Defense）**：
    - 运行时必须使用 **gVisor (`runsc`) / Kata Containers / Firecracker MicroVM**，而非裸 runc Docker；
-   - 默认 `network_mode="none"`（彻底阻断模型在 RL 中作弊搜答案、攻击内网元数据服务 `169.254.169.254` 或挖矿）；
+   - 默认 `network_mode="none"`（彻底阻断模型在 RL 中作弊搜答案、攻击内网元数据服务 `169.254.169.254` 或挖矿；K8s 集群配套部署清单见 [`examples/recipes/k8s_sandbox_network_policy.yaml`](../../examples/recipes/k8s_sandbox_network_policy.yaml)）；
+   - **沙盒零凭证（Zero-Credential Sandbox）**：绝不将宿主 API Key / K8s ServiceAccount Token / SSH Agent 放入沙盒（`K8sSandboxProvider` 默认 `automountServiceAccountToken=False`，`LocalSubprocessSandboxProvider` 默认 `scrub_host_env=True` 自动剔除宿主机 `*_API_KEY` / `*_TOKEN` / `*_SECRET` / `KUBECONFIG` / `SSH_AUTH_SOCK`）；若任务需访问受控外部服务，统一经由外部 Egress Proxy 代填凭证；
    - cgroup 硬限制 CPU、内存、PID 数（防 fork bomb）与磁盘写入配额，且 `exec()` 输出必须强制有界流式截断（默认 stdout/stderr 上限 64KB），防输出炸弹打爆通信链路或宿主机内存。
 5. **背压控制（Backpressure）与快速失败**：
    - 当活跃 + 创建中沙箱数达到 `max_active_sandboxes` 上限时，`WarmPoolBroker` 立即返回 `HTTP 503` 背压信号（供上层 `EpisodeRunner` 映射为 `INFRA_ERROR` 指数退避重试，绝不无限堆积协程导致 OOM；超大规模 Go/Rust Broker 可进一步扩展 90% 水位排队）。

@@ -71,6 +71,7 @@ class HarborSandboxProvider(SandboxProvider):
         backend_name: str = "docker",
         max_concurrent_acquires: int | None = None,
         trials_dir: str | Path | None = None,
+        backend_kwargs: dict[str, Any] | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         if max_concurrent_acquires is not None and max_concurrent_acquires <= 0:
@@ -85,6 +86,7 @@ class HarborSandboxProvider(SandboxProvider):
             else None
         )
         self._trials_dir = Path(trials_dir) if trials_dir is not None else None
+        self._backend_kwargs = dict(backend_kwargs or {})
         self._clock = clock
         self._instances: dict[str, _HarborInstance] = {}
 
@@ -162,6 +164,7 @@ class HarborSandboxProvider(SandboxProvider):
                     workdir=spec.workdir,
                     env=dict(spec.env_vars),
                 ),
+                **self._backend_kwargs,
             )
             return backend, trial_dir  # type: ignore[return-value]
         except BaseException:
