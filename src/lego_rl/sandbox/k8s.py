@@ -202,26 +202,28 @@ def build_hardened_pod_manifest(
     disk_str = f"{spec.disk_mb}Mi"
     env_list = [{"name": k, "value": v} for k, v in sorted(spec.env_vars.items())]
 
+    container_spec: dict[str, Any] = {
+        "name": container_name,
+        "image": spec.image,
+        "command": ["/bin/sh", "-c", "sleep infinity"],
+        "env": env_list,
+        "resources": {
+            "requests": {"cpu": cpu_str, "memory": mem_str, "ephemeral-storage": disk_str},
+            "limits": {"cpu": cpu_str, "memory": mem_str, "ephemeral-storage": disk_str},
+        },
+        "securityContext": {
+            "allowPrivilegeEscalation": False,
+            "capabilities": {"drop": ["ALL"]},
+        },
+    }
+    if spec.workdir:
+        container_spec["workingDir"] = spec.workdir
+
     pod_spec: dict[str, Any] = {
         "restartPolicy": "Never",
         "automountServiceAccountToken": False,
         "activeDeadlineSeconds": max(60, math.ceil(spec.lease_ttl_s * 2)),
-        "containers": [
-            {
-                "name": container_name,
-                "image": spec.image,
-                "command": ["/bin/sh", "-c", "sleep infinity"],
-                "env": env_list,
-                "resources": {
-                    "requests": {"cpu": cpu_str, "memory": mem_str, "ephemeral-storage": disk_str},
-                    "limits": {"cpu": cpu_str, "memory": mem_str, "ephemeral-storage": disk_str},
-                },
-                "securityContext": {
-                    "allowPrivilegeEscalation": False,
-                    "capabilities": {"drop": ["ALL"]},
-                },
-            }
-        ],
+        "containers": [container_spec],
     }
     if runtime_class_name:
         pod_spec["runtimeClassName"] = runtime_class_name
@@ -303,6 +305,7 @@ class K8sSandboxProvider(SandboxProvider):
             provider=f"k8s:{self._runtime_class_name}",
             endpoint=f"k8s://{self._namespace}/{pod_name}",
             lease_expires_at=self._clock() + spec.lease_ttl_s,
+            workdir=spec.workdir,
         )
 
     async def exec(
@@ -315,9 +318,10 @@ class K8sSandboxProvider(SandboxProvider):
         env: dict[str, str] | None = None,
     ) -> ExecResult:
         spec = self._get_spec(handle)
+        effective_cwd = cwd if cwd is not None else spec.workdir
         prefix_parts: list[str] = []
-        if cwd:
-            prefix_parts.append(f"cd {shlex.quote(cwd)}")
+        if effective_cwd:
+            prefix_parts.append(f"cd {shlex.quote(effective_cwd)}")
         if env:
             exports = " ".join(f"{k}={shlex.quote(v)}" for k, v in sorted(env.items()))
             prefix_parts.append(f"export {exports}")

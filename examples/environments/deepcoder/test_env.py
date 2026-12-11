@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import importlib.util
-import sys
 from pathlib import Path
 
 import pytest
 
+from examples.environments.deepcoder import env as _ENV
+from examples.environments.deepcoder import prepare_data as _PREP
 from lego_rl.adapters.verl.factory import build_env_registry_from_lego_config
 from lego_rl.adapters.verl.manager import prompt_dict_to_task_spec
 from lego_rl.bridge import (
@@ -20,21 +20,6 @@ from lego_rl.bridge import (
 from lego_rl.env import DefaultEnvGroupBuilder
 from lego_rl.provenance import TrajectoryStatus
 from lego_rl.sandbox import LocalSubprocessSandboxProvider
-
-_DIR = Path(__file__).resolve().parent
-
-
-def _load_local_module(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-_PREP = _load_local_module("lego_rl_example_deepcoder_prepare", _DIR / "prepare_data.py")
-_ENV = _load_local_module("lego_rl_example_deepcoder_env", _DIR / "env.py")
 
 
 def _scripted_policy(text: str) -> MockPolicyClient:

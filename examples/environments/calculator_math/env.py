@@ -11,7 +11,11 @@ import ast
 from collections.abc import Callable
 import math
 import operator
+from pathlib import Path
 import re
+from typing import Any
+
+import yaml
 
 from lego_rl.env import (
     Environment,
@@ -23,7 +27,12 @@ from lego_rl.env import (
     tool,
 )
 
-DOMAIN = "calculator_math"
+_CFG: dict[str, Any] = (
+    yaml.safe_load((Path(__file__).resolve().parent / "configs" / "env_defaults.yaml").read_text(encoding="utf-8"))
+    or {}
+)
+DOMAIN: str = str(_CFG.get("domain", "calculator_math"))
+_DEFAULT_TOLERANCE: float = float(_CFG.get("tolerance", 1e-6))
 
 _BIN_OPS: dict[type[ast.operator], Callable[[float, float], float]] = {
     ast.Add: operator.add,
@@ -39,8 +48,8 @@ _UNARY_OPS: dict[type[ast.unaryop], Callable[[float], float]] = {
     ast.USub: operator.neg,
 }
 _FINAL_ANSWER_RE = re.compile(r"ANSWER:\s*([+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)", re.IGNORECASE)
-_MAX_ARITHMETIC_EXPR_LEN = 512
-_MAX_POW_EXPONENT = 1000.0
+_MAX_ARITHMETIC_EXPR_LEN = int(_CFG.get("max_expr_len", 512))
+_MAX_POW_EXPONENT = float(_CFG.get("max_pow_exponent", 1000.0))
 
 
 def safe_eval_arithmetic(expr: str) -> float:
@@ -79,13 +88,13 @@ def safe_eval_arithmetic(expr: str) -> float:
     return _eval(tree)
 
 
-@tool(description="Evaluate a basic arithmetic expression (e.g. '12 * (3 + 4)').")
+@tool(description=str(_CFG.get("tool_description", "Evaluate a basic arithmetic expression.")))
 def calculate(expression: str) -> str:
     value = safe_eval_arithmetic(expression)
     return str(int(value) if value.is_integer() else value)
 
 
-def make_math_verifier(*, tolerance: float = 1e-6) -> Callable[[VerifyContext], RewardResult]:
+def make_math_verifier(*, tolerance: float = _DEFAULT_TOLERANCE) -> Callable[[VerifyContext], RewardResult]:
     """Create the task-specific ``ANSWER: <number>`` verifier for ``calculator_math``."""
 
     def _verify(ctx: VerifyContext) -> RewardResult:
@@ -142,13 +151,13 @@ def make_math_verifier(*, tolerance: float = 1e-6) -> Callable[[VerifyContext], 
 class CalculatorMathEnv(ToolEnvironment):
     """Multi-turn arithmetic ``ToolEnvironment`` example."""
 
-    def __init__(self, *, tolerance: float = 1e-6) -> None:
+    def __init__(self, *, tolerance: float = _DEFAULT_TOLERANCE) -> None:
         super().__init__(
             tools=[calculate],
             verifier=make_math_verifier(tolerance=tolerance),
         )
 
 
-def create_env(*, tolerance: float = 1e-6) -> Environment:
+def create_env(*, tolerance: float = _DEFAULT_TOLERANCE) -> Environment:
     """Factory entry point for ``lego_rl.environment.factory``."""
     return CalculatorMathEnv(tolerance=tolerance)

@@ -12,16 +12,20 @@ import asyncio
 from collections.abc import Callable
 import json
 import math
-import re
+from pathlib import Path
 from typing import Any
 
 import httpx
+import yaml
 
 from lego_rl.env import RewardResult, TaskSpec, TrajectorySummary, Verifier, VerifyContext, VerifyStatus
 
 JudgePromptBuilder = Callable[[TaskSpec, TrajectorySummary], list[dict[str, Any]]]
 
-_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
+_CONFIG_PATH = Path(__file__).resolve().parent / "configs" / "llm_judge.yaml"
+_CFG: dict[str, Any] = yaml.safe_load(_CONFIG_PATH.read_text(encoding="utf-8")) or {}
+_PROMPT_CFG: dict[str, Any] = _CFG.get("prompts", {})
+_DEFAULTS: dict[str, Any] = _CFG.get("defaults", {})
 
 
 def extract_last_json_object(raw_text: str) -> dict[str, Any] | None:
@@ -37,14 +41,6 @@ def extract_last_json_object(raw_text: str) -> dict[str, Any] | None:
         pass
 
     found: list[dict[str, Any]] = []
-    for match in _FENCED_JSON_RE.finditer(text):
-        try:
-            parsed = json.loads(match.group(1))
-            if isinstance(parsed, dict):
-                found.append(parsed)
-        except json.JSONDecodeError:
-            continue
-
     decoder = json.JSONDecoder()
     idx = 0
     while True:
@@ -72,12 +68,7 @@ def default_judge_messages(
     *,
     rubric: str | None = None,
 ) -> list[dict[str, Any]]:
-    system_prompt = (
-        "You are an impartial RL grading judge. Evaluate the candidate response strictly "
-        "according to the task instructions, reference answer (if provided), and rubric. "
-        'Respond ONLY with a valid JSON object: {"score": <float between 0.0 and 1.0>, '
-        '"passed": <true or false>, "reason": "<concise explanation>"}.'
-    )
+    system_prompt = str(_PROMPT_CFG["system_prompt"])
     sections = [f"## Task Prompt\n{json.dumps(task.prompt, ensure_ascii=False)}"]
     if task.ground_truth:
         sections.append(f"## Reference / Ground Truth\n{json.dumps(task.ground_truth, ensure_ascii=False)}")
@@ -98,14 +89,14 @@ class LLMJudgeVerifier(Verifier):
         *,
         model: str,
         base_url: str,
-        api_key: str = "EMPTY",
+        api_key: str = str(_DEFAULTS.get("api_key", "EMPTY")),
         rubric: str | None = None,
-        timeout_s: float = 60.0,
-        temperature: float | None = 0.0,
-        max_tokens: int = 1024,
-        score_min: float = 0.0,
-        score_max: float = 1.0,
-        pass_threshold: float = 0.5,
+        timeout_s: float = float(_DEFAULTS.get("timeout_s", 60.0)),
+        temperature: float | None = float(_DEFAULTS.get("temperature", 0.0)),
+        max_tokens: int = int(_DEFAULTS.get("max_tokens", 1024)),
+        score_min: float = float(_DEFAULTS.get("score_min", 0.0)),
+        score_max: float = float(_DEFAULTS.get("score_max", 1.0)),
+        pass_threshold: float = float(_DEFAULTS.get("pass_threshold", 0.5)),
         max_concurrency: int | None = None,
         prompt_builder: JudgePromptBuilder | None = None,
         http_client: httpx.AsyncClient | None = None,

@@ -18,6 +18,8 @@ cd lego_rl
 
 uv sync                # 轻量安装核心依赖（无需 torch / verl / ray）
 uv run pytest          # 运行全量纯 CPU 单元与契约测试
+uv run lego-rl check-data examples/environments/python_bugfix/data/example.jsonl \
+  --config examples/environments/python_bugfix/configs/verl_grpo.yaml   # 训练前 1 秒静态预检
 ```
 
 按需安装可选扩展：`uv sync --extra harbor` | `uv sync --extra verl` | `uv sync --extra k8s`。
@@ -26,7 +28,7 @@ uv run pytest          # 运行全量纯 CPU 单元与契约测试
 1. **5 分钟跑通本地验证**：[`docs/guides/quickstart-and-env-guide.md`](docs/guides/quickstart-and-env-guide.md)
 2. **适配自己的环境 / 外部 CLI Harness / 远程微服务 / 私有沙箱 / Judge**：[`docs/guides/custom-integration-guide.md`](docs/guides/custom-integration-guide.md)
 3. **查全部 `lego_rl.*` 与 `verl` V1 配置参数与 Parquet 契约**：[`docs/guides/configuration-reference.md`](docs/guides/configuration-reference.md)
-4. **开箱即用示例环境与配方**：[`examples/README.md`](examples/README.md)（[`calculator_math`](examples/environments/calculator_math/)、[`deepcoder`](examples/environments/deepcoder/)、[`python_bugfix`](examples/environments/python_bugfix/)、[`terminal_bench`](examples/environments/terminal_bench/)、[`harness_coding`](examples/environments/harness_coding/)、[`eval_openai_api.py`](examples/recipes/eval_openai_api.py)、[`verl_v1_grpo_multi_domain.yaml`](examples/recipes/verl_v1_grpo_multi_domain.yaml)）
+4. **开箱即用示例环境与配方**：[`examples/README.md`](examples/README.md)（[`calculator_math`](examples/environments/calculator_math/)、[`deepcoder`](examples/environments/deepcoder/)、[`python_bugfix`](examples/environments/python_bugfix/)、[`terminal_bench`](examples/environments/terminal_bench/)、[`harness_coding`](examples/environments/harness_coding/)、[`eval_openai_api.py`](examples/recipes/eval_openai_api.py)、[`verl_v1_grpo_multi_domain.yaml`](examples/recipes/verl_v1_grpo_multi_domain.yaml)、[`k8s_sandbox_network_policy.yaml`](examples/recipes/k8s_sandbox_network_policy.yaml)）
 
 ---
 
@@ -82,8 +84,8 @@ flowchart TB
 
 - **完全解耦的环境与 Verifier 层（`lego_rl.env`）**：融合 **NeMo-Gym**（`ResourcesServer` + 独立 `/verify`）与 **Tinker Cookbook**（`Env` / `EnvGroupBuilder`）。**零 `verl` / `torch` 依赖**，同一套协议同时支持进程内异步执行与远程 HTTP REST 服务（`RemoteEnvServer`）；一次编写即可无缝用于本地单测、离线 Eval 与大规模 RL 训练。
 - **无损采样元数据透传管道（`lego_rl.provenance`）**：采样控制权留在训练侧，所有 RL Loss 与 Advantage 计算完全交由上游 `verl`。`lego-rl` 仅负责逐轮精确采集、按 `response_mask` 对齐并直通写入 `TransferQueue`，环境层对概率和算法 100% 无感知。
-- **多轮安全打包与故障隔离（`lego_rl.bridge`）**：强制校验 TITO 前缀连续性（发生 Context Compaction 自动切分 `SubTrajectory`），在 `TrajectoryGroup` 层原生支持额外采样/基线探测，内置组级拖尾超时与 **`INFRA_ERROR` 强隔离**（沙箱故障绝不标为 `reward = 0.0` 污染梯度）。
-- **可插拔沙箱治理与 Harbor 决策（`lego_rl.sandbox`）**：通过 5 原语 `SandboxProvider` SPI 解耦底层运行时——**阶段一默认用 Harbor** 快速跑通 Docker/Modal/Daytona 与 Terminal-Bench；**大规模平滑切换**至 Tier-1 无状态代码池与物理隔离的 **K8s WarmPool Broker**（gVisor/Kata + 默认断网 + Lease 自动回收），环境业务代码一行不改。
+- **多轮安全打包与故障隔离（`lego_rl.bridge`）**：强制校验 TITO 前缀连续性（发生 Context Compaction 自动切分 `SubTrajectory`），在 `TrajectoryGroup` 层原生支持额外采样/基线探测，内置组级拖尾超时、无采样偏置的首轮前重试控制（`retry_after_first_turn`）、非阻塞抽样轨迹日志（`RolloutJsonlLogger` / `lego_rl.debug`）与 **`INFRA_ERROR` 强隔离**（沙箱故障绝不标为 `reward = 0.0` 污染梯度）。
+- **可插拔沙箱治理与 Harbor 决策（`lego_rl.sandbox`）**：通过 5 原语 `SandboxProvider` SPI 解耦底层运行时（本地调试默认开启 `scrub_host_env=True` 自动过滤宿主机敏感凭证）——**阶段一默认用 Harbor**（支持 `environment/Dockerfile` 构建上下文与 `max_concurrent_acquires` 冷启动限流）快速跑通 Docker/Modal/Daytona 与 Terminal-Bench 2.0；**大规模平滑切换**至 Tier-1 无状态代码池与物理隔离的 **K8s WarmPool Broker**（gVisor/Kata + Default-Deny `NetworkPolicy` + Lease 自动回收），环境业务代码一行不改。
 - **零侵入新版 `verl` V1 统一适配（`lego_rl.adapters.verl`）**：将所有 `verl` 依赖隔离在单一薄适配目录，统一通过 `agent_loop_manager_class` 接入 `LegoAgentLoopManager` 并按 `TransferQueue` `tq_schema` 直写——一条统一路径同时覆盖简单任务、组级调度、外部黑盒 Harness、Partial-Group Fallback 与额外采样，轻松跟随上游升级。
 
 ---

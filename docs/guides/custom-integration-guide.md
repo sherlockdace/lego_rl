@@ -215,8 +215,8 @@ rows = [
         "extra_info": {
             "task_id": "sql-0001",                        # 严禁包含下划线 '_'！
             "domain": "my_sql",
-            # 可选：每题自定义沙箱规格（如不同镜像/内存）
-            # "sandbox_spec": {"image": "python:3.12-slim", "memory_mb": 4096},
+            # 可选：每题自定义沙箱规格（如不同预构建镜像、Harbor environment/Dockerfile 构建上下文目录、默认工作目录与内存）
+            # "sandbox_spec": {"image": "python:3.12-slim", "environment_dir": null, "workdir": "/workspace", "memory_mb": 4096},
         },
     }
 ]
@@ -232,8 +232,8 @@ pq.write_table(pa.Table.from_pylist(rows), "train.parquet")
 
 1. **毫秒级单测**：用 `MockPolicyClient` + `EpisodeRunner` 验证正向拿分、错解 0 分、异常 `INFRA_ERROR` 与 `close()` 清理（参考 [`examples/environments/python_bugfix/test_env.py`](../../examples/environments/python_bugfix/test_env.py)）。
 2. **真实 API 离线评测**：用 `OpenAIPolicyClient` + `EvalRunner` 跑 5–20 道题，确认 tool calling 格式、轮数与打分完全符合预期（参考 [`examples/recipes/eval_openai_api.py`](../../examples/recipes/eval_openai_api.py)）。
-3. **本地单卡 SGLang/vLLM 评测**：起单卡 `python -m sglang.launch_server` 指向你真正要训的基座模型，验证该模型的实际 tool parser 与通过率。
-4. **接入 `verl` V1 训练**：先跑 2 步冒烟检查 `rollout_actor_probs_pearson_corr`、`rollout_corr/kl` 与奖励趋势（全量配置参数见 [`configuration-reference.md`](configuration-reference.md)，端到端测试参考 [`tests/test_gpu_verl_e2e.py`](../../tests/test_gpu_verl_e2e.py)）。
+3. **本地单卡 SGLang/vLLM 评测与静态预检**：起单卡 `python -m sglang.launch_server` 指向你真正要训的基座模型验证 tool parser 与通过率，并执行 `uv run lego-rl check-data train.parquet val.parquet --config your_cfg.yaml` 校验 `uid`、域名注册、`verl` 开关与 `env.reset()` 干跑。
+4. **接入 `verl` V1 训练**：先跑 2 步冒烟检查 `rollout_actor_probs_pearson_corr`、`rollout_corr/kl` 与奖励趋势，可开启 `+lego_rl.debug.dump_jsonl_dir=/tmp/rollout_logs` 抽样核查多轮轨迹与 `response_mask` 统计（全量配置参数见 [`configuration-reference.md`](configuration-reference.md)，端到端测试参考 [`tests/test_gpu_verl_e2e.py`](../../tests/test_gpu_verl_e2e.py)）。
 
 ---
 
@@ -407,16 +407,18 @@ class MyCloudSandboxProvider(SandboxProvider):
     def __init__(self, api_base: str, api_token: str) -> None:
         self._api_base = api_base.rstrip("/")
         self._api_token = api_token
+        self._specs: dict[str, SandboxSpec] = {}
 
     async def acquire(self, spec: SandboxSpec, timeout_s: float = 60.0) -> SandboxHandle:
-        # 1. 调用你的平台 API 创建/借用隔离容器，必须透传 spec.lease_ttl_s 与 spec.network_mode
+        # 1. 调用你的平台 API 创建/借用隔离容器，必须透传 spec.lease_ttl_s、spec.network_mode 及可选的 spec.environment_dir / spec.workdir
         sandbox_id = ...  # 平台返回的唯一 ID
+        self._specs[sandbox_id] = spec
         return SandboxHandle(
             sandbox_id=sandbox_id,
             provider="my_cloud",
             endpoint=f"{self._api_base}/sandboxes/{sandbox_id}",
             lease_expires_at=time.time() + spec.lease_ttl_s,
-            workdir="/workspace",
+            workdir=spec.workdir or "/workspace",
         )
 
     async def exec(
@@ -428,10 +430,12 @@ class MyCloudSandboxProvider(SandboxProvider):
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
-        # 2. 执行命令，务必对 stdout/stderr 做字节截断（truncate_output）并在超时时返回 timed_out=True
-        raw_out, raw_err, exit_code, timed_out, duration_ms = ...
-        stdout, trunc_out = truncate_output(raw_out, max_bytes=65536)
-        stderr, trunc_err = truncate_output(raw_err, max_bytes=65536)
+        # 2. 执行命令（未传 cwd 时回退到 spec.workdir），务必按 spec.max_output_bytes 截断 stdout/stderr 并在超时时返回 timed_out=True
+        spec = self._specs[handle.sandbox_id]
+        effective_cwd = cwd if cwd is not None else spec.workdir
+        raw_out, raw_err, exit_code, timed_out, duration_ms = ...  # 使用 effective_cwd 执行
+        stdout, trunc_out = truncate_output(raw_out, max_bytes=spec.max_output_bytes)
+        stderr, trunc_err = truncate_output(raw_err, max_bytes=spec.max_output_bytes)
         return ExecResult(
             stdout=stdout,
             stderr=stderr,

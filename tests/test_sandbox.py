@@ -191,6 +191,23 @@ async def test_harbor_code_pool_warm_pool_and_k8s_providers(tmp_path: Path) -> N
         await wp.release(h, dirty=False)
         metrics_resp = await http.get("/metrics")
         assert "lego_sandbox_acquire_total 1" in metrics_resp.text
+
+        # Regression: WarmPoolBroker reaps & releases backend sandbox when TTL expires behind entry.lock
+        wp_clock = [500.0]
+        race_broker = WarmPoolBroker(backing, max_active_sandboxes=2, clock=lambda: wp_clock[0])
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=race_broker.app), base_url="http://wp2.local") as http2:
+            wp2 = WarmPoolSandboxProvider("http://wp2.local", http_client=http2)
+            rh = await wp2.acquire(SandboxSpec(lease_ttl_s=5.0))
+            rentry = race_broker._active[rh.sandbox_id]
+            async with rentry.lock:
+                waiter = asyncio.create_task(http2.post(f"/v1/sandboxes/{rh.sandbox_id}/exec", json={"command": "true"}))
+                await asyncio.sleep(0.01)
+                wp_clock[0] += 10.0
+            r_exp = await asyncio.wait_for(waiter, timeout=2.0)
+            assert r_exp.status_code == 404
+            assert rh.sandbox_id not in race_broker._active
+            assert rentry.released is True
+        await race_broker.shutdown()
     await broker.shutdown()
 
     # 4. K8sSandboxProvider: node_selector={}, >48KB untruncated download_bytes, and pod leak cleanup
@@ -201,6 +218,7 @@ async def test_harbor_code_pool_warm_pool_and_k8s_providers(tmp_path: Path) -> N
         def __init__(self, *, fail_wait: bool = False) -> None:
             self.fail_wait = fail_wait
             self.manifest: dict[str, Any] | None = None
+            self.last_cmd: str = ""
 
         async def create_pod(self, namespace: str, manifest: dict[str, Any], *, timeout_s: float = 60.0) -> None:
             del namespace, timeout_s
@@ -224,6 +242,7 @@ async def test_harbor_code_pool_warm_pool_and_k8s_providers(tmp_path: Path) -> N
             stdin_data: bytes | None = None,
         ) -> tuple[bytes, bytes, int, bool]:
             del namespace, pod_name, timeout_s, stdin_data
+            self.last_cmd = command
             if command.startswith("base64 <"):
                 return base64.b64encode(big_blob), b"", 0, False
             return b"ok", b"", 0, False
@@ -234,9 +253,13 @@ async def test_harbor_code_pool_warm_pool_and_k8s_providers(tmp_path: Path) -> N
 
     k8s_backend = _MockK8sBackend()
     k8s = K8sSandboxProvider(node_selector={}, backend=k8s_backend)
-    kh = await k8s.acquire(SandboxSpec(image="python:3.12-slim", max_output_bytes=512))
+    kh = await k8s.acquire(SandboxSpec(image="python:3.12-slim", workdir="/testbed", max_output_bytes=512))
     assert k8s_backend.manifest is not None
     assert "nodeSelector" not in k8s_backend.manifest["spec"]
+    assert k8s_backend.manifest["spec"]["containers"][0]["workingDir"] == "/testbed"
+    assert kh.workdir == "/testbed"
+    await k8s.exec(kh, "pytest -q")
+    assert k8s_backend.last_cmd.startswith("cd /testbed && pytest -q")
     assert await k8s.download_bytes(kh, "/workspace/blob.bin") == big_blob
     await k8s.release(kh)
 

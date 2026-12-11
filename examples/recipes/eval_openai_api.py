@@ -19,6 +19,9 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from typing import Any
+
+import yaml
 
 from examples.environments.calculator_math.env import CalculatorMathEnv
 from examples.environments.terminal_bench.env import HarborTaskAdapter, HarborTaskEnvironment
@@ -32,21 +35,21 @@ from lego_rl.bridge import (
 from lego_rl.env import DefaultEnvGroupBuilder, EnvRegistry, TaskSpec
 from lego_rl.sandbox import LocalSubprocessSandboxProvider
 
+_CFG: dict[str, Any] = (
+    yaml.safe_load((Path(__file__).resolve().parent / "eval_openai_api.yaml").read_text(encoding="utf-8")) or {}
+)
+_API_CFG: dict[str, Any] = _CFG.get("api", {})
+_ROLLOUT_CFG: dict[str, Any] = _CFG.get("rollout", {})
+_SAMPLE_TASKS: dict[str, Any] = _CFG.get("sample_tasks", {})
+
 
 def _create_sample_harbor_task(root: Path) -> TaskSpec:
-    task_dir = root / "hello-terminal"
+    term_cfg = _SAMPLE_TASKS["terminal"]
+    task_dir = root / str(term_cfg["name"])
     (task_dir / "tests").mkdir(parents=True, exist_ok=True)
-    (task_dir / "instruction.md").write_text(
-        "Use the bash tool to create a file named `result.txt` in the current directory "
-        "containing exactly the text `lego-rl-ok` (with no extra lines). "
-        "When done, reply with a short confirmation without tool calls.",
-        encoding="utf-8",
-    )
-    (task_dir / "tests" / "test.sh").write_text(
-        '#!/bin/sh\ntest "$(cat result.txt)" = "lego-rl-ok"\n',
-        encoding="utf-8",
-    )
-    return HarborTaskAdapter.load_task_dir(task_dir, domain="terminal_bench")
+    (task_dir / "instruction.md").write_text(str(term_cfg["instruction"]), encoding="utf-8")
+    (task_dir / "tests" / "test.sh").write_text(str(term_cfg["test_script"]), encoding="utf-8")
+    return HarborTaskAdapter.load_task_dir(task_dir, domain=str(term_cfg["domain"]))
 
 
 def _load_dotenv(path: Path = Path(".env")) -> None:
@@ -83,20 +86,13 @@ async def run_eval(args: argparse.Namespace) -> None:
             lambda: DefaultEnvGroupBuilder(lambda: HarborTaskEnvironment(sandbox_provider)),
         )
 
+        math_cfg = _SAMPLE_TASKS["math"]
         tasks = [
             TaskSpec(
-                task_id="math-1",
-                domain="math",
-                prompt=[
-                    {
-                        "role": "user",
-                        "content": (
-                            "Compute (137 * 29) + 412 using the calculate tool, "
-                            "then end your final reply with 'ANSWER: <number>'."
-                        ),
-                    }
-                ],
-                ground_truth={"answer": 137 * 29 + 412},
+                task_id=str(math_cfg["task_id"]),
+                domain=str(math_cfg["domain"]),
+                prompt=[{"role": "user", "content": str(math_cfg["prompt"])}],
+                ground_truth={"answer": math_cfg["answer"]},
             ),
             terminal_task,
         ]
@@ -120,11 +116,11 @@ async def run_eval(args: argparse.Namespace) -> None:
                     tasks,
                     RolloutConfig(
                         group_size=args.group_size,
-                        min_group_size=1,
-                        max_turns=6,
-                        infra_error_retries=1,
+                        min_group_size=int(_ROLLOUT_CFG.get("min_group_size", 1)),
+                        max_turns=int(_ROLLOUT_CFG.get("max_turns", 6)),
+                        infra_error_retries=int(_ROLLOUT_CFG.get("infra_error_retries", 1)),
                     ),
-                    max_concurrency=2,
+                    max_concurrency=int(_ROLLOUT_CFG.get("max_concurrency", 2)),
                 )
             finally:
                 await coordinator.aclose()
@@ -163,13 +159,13 @@ async def run_eval(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Live multi-turn eval with DeepSeek / OpenAI API.")
-    parser.add_argument("--base-url", default="https://api.deepseek.com/v1")
-    parser.add_argument("--model", default="deepseek-chat")
+    parser.add_argument("--base-url", default=str(_API_CFG.get("base_url", "https://api.deepseek.com/v1")))
+    parser.add_argument("--model", default=str(_API_CFG.get("model", "deepseek-chat")))
     parser.add_argument("--api-key", default=None)
-    parser.add_argument("--group-size", type=int, default=1)
+    parser.add_argument("--group-size", type=int, default=int(_ROLLOUT_CFG.get("group_size", 1)))
     parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--reasoning-effort", default=None)
-    parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument("--max-tokens", type=int, default=int(_API_CFG.get("max_tokens", 4096)))
     asyncio.run(run_eval(parser.parse_args()))
 
 

@@ -96,6 +96,20 @@ async def read_stream_bounded(
     return bytes(buf)
 
 
+def kill_process_tree(proc: asyncio.subprocess.Process) -> None:
+    """Terminate ``proc`` and its POSIX process group (when ``start_new_session=True``)."""
+    if os.name == "posix" and proc.pid is not None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError):
+            pass
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+
+
 class SandboxProvider(ABC):
     """Minimal 5-primitive asynchronous SPI hiding sandbox runtime differences."""
 
@@ -238,18 +252,6 @@ class LocalSubprocessSandboxProvider(SandboxProvider):
             start_new_session=(os.name == "posix"),
         )
 
-        def _kill_process_tree() -> None:
-            if os.name == "posix" and proc.pid is not None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    return
-                except (ProcessLookupError, PermissionError):
-                    pass
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-
         async def _communicate_bounded() -> tuple[bytes, bytes, int]:
             out_b, err_b, _ = await asyncio.gather(
                 read_stream_bounded(proc.stdout, entry.spec.max_output_bytes),
@@ -267,7 +269,7 @@ class LocalSubprocessSandboxProvider(SandboxProvider):
             )
         except TimeoutError:
             timed_out = True
-            _kill_process_tree()
+            kill_process_tree(proc)
             try:
                 stdout_raw, stderr_raw, _ = await asyncio.wait_for(
                     _communicate_bounded(),
@@ -281,7 +283,7 @@ class LocalSubprocessSandboxProvider(SandboxProvider):
                     pass
             exit_code = -1
         except asyncio.CancelledError:
-            _kill_process_tree()
+            kill_process_tree(proc)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
             except TimeoutError:

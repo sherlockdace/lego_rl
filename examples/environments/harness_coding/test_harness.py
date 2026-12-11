@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import base64
-import importlib.util
-import sys
 from pathlib import Path
 
 import pytest
 
+from examples.environments.harness_coding import harness as _MOD
 from lego_rl.bridge import (
     GroupRolloutCoordinator,
     HarnessEnvironment,
@@ -20,13 +19,6 @@ from lego_rl.bridge import (
 )
 from lego_rl.env import DefaultEnvGroupBuilder, TaskSpec, ToolCall
 from lego_rl.sandbox import LocalSubprocessSandboxProvider
-
-_MOD_PATH = Path(__file__).resolve().parent / "harness.py"
-_SPEC = importlib.util.spec_from_file_location("lego_rl_example_harness_coding", _MOD_PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-_MOD = importlib.util.module_from_spec(_SPEC)
-sys.modules[_SPEC.name] = _MOD
-_SPEC.loader.exec_module(_MOD)
 
 
 def _b64(s: str) -> str:

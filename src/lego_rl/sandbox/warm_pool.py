@@ -235,20 +235,23 @@ class WarmPoolBroker:
                 logger.exception("Error releasing expired warm standby sandbox '%s'", stale.sandbox_id)
         return chosen
 
+    async def _release_entry_unlocked(self, entry: _LeasedSandbox, *, dirty: bool) -> None:
+        if entry.released:
+            return
+        entry.released = True
+        target = self._warm_targets.get(entry.spec.image, 0)
+        pool = self._warm_pools.setdefault(entry.spec.image, deque())
+        if not dirty and len(pool) < target and entry.backend_handle.lease_expires_at > self._clock():
+            pool.append((entry.backend_handle, entry.spec))
+            return
+        try:
+            await self._backend.release(entry.backend_handle, dirty=True)
+        except Exception:
+            logger.exception("Error releasing backend sandbox '%s'", entry.backend_handle.sandbox_id)
+
     async def _release_entry(self, entry: _LeasedSandbox, *, dirty: bool) -> None:
         async with entry.lock:
-            if entry.released:
-                return
-            entry.released = True
-            target = self._warm_targets.get(entry.spec.image, 0)
-            pool = self._warm_pools.setdefault(entry.spec.image, deque())
-            if not dirty and len(pool) < target and entry.backend_handle.lease_expires_at > self._clock():
-                pool.append((entry.backend_handle, entry.spec))
-                return
-            try:
-                await self._backend.release(entry.backend_handle, dirty=True)
-            except Exception:
-                logger.exception("Error releasing backend sandbox '%s'", entry.backend_handle.sandbox_id)
+            await self._release_entry_unlocked(entry, dirty=dirty)
 
     async def reap_expired(self) -> int:
         """Reclaim all active leases and stale warm standbys whose TTL has elapsed."""
@@ -316,6 +319,9 @@ class WarmPoolBroker:
         entry = await self._get_valid_active_entry(sandbox_id)
         async with entry.lock:
             if entry.released or entry.expires_at <= self._clock():
+                if self._active.pop(sandbox_id, None) is not None:
+                    self.metrics.reaper_killed_orphans += 1
+                await self._release_entry_unlocked(entry, dirty=True)
                 raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' already released or expired.")
             entry.expires_at = self._clock() + entry.spec.lease_ttl_s
             yield entry

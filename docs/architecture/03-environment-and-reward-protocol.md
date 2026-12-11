@@ -161,13 +161,18 @@ class EnvGroupBuilder(ABC):
 参考 NVIDIA NeMo-Gym `SimpleResourcesServer.verify()` 的设计哲学，`lego_rl.env.verifier` **绝不强加僵化的组合算子 DSL 或绑定特定业务打分公式**，而是只提供统一、零束缚的 `VerifyContext` 与极简 `Verifier` 接口：
 
 ```python
-@dataclass(frozen=True)
+@dataclass
 class VerifyContext:
     task: TaskSpec
     summary: TrajectorySummary
     state: dict[str, Any] = field(default_factory=dict)
     sandbox_provider: Any | None = None
     sandbox_handle: Any | None = None
+    _rollout_sandbox_released: bool = field(default=False, init=False, repr=False)
+
+    def mark_rollout_sandbox_released(self) -> None: ...
+    @property
+    def rollout_sandbox_released(self) -> bool: ...
 
 class Verifier(ABC):
     @abstractmethod
@@ -191,8 +196,8 @@ class Verifier(ABC):
 
 | 验证模式 | 执行流程 | 适用场景 | 防作弊强度 |
 | :--- | :--- | :--- | :--- |
-| **模式 1：Post-Rollout Test Injection（结束后注入隐藏测试）** | 1) `reset()` 拉起**不含隐藏测试**的干净沙箱；<br>2) `step()` 阶段模型完全看不到测试文件；<br>3) Rollout 彻底结束后，`verify()` 通过 `sandbox.upload_bytes()` 上传隐藏测试并执行；<br>4) `close()` 销毁沙箱。 | **Terminal-Bench / OS 状态变更类任务**（需检查容器内文件、进程、配置等完整终态） | **高**：杜绝 rollout 期间偷看测试，但仍需防极端模型在 rollout 期间篡改 `pytest` / 系统二进制。 |
-| **模式 2：Clean-Room Artifact Verification（洁净室产物验证，Coding 推荐）** | 1) `step()` 结束后，`verify()` 仅从 rollout 沙箱提取**纯产物**（如 `git diff` patch）并立刻释放 rollout 沙箱；<br>2) 先经 `validate_patch_paths()` 校验补丁路径（拦截 `..`、绝对路径、`.git/`、`hidden_tests` 以及 `sitecustomize.py`/`conftest.py`/`pytest.py` 等劫持文件）；<br>3) 将合法纯 patch 投递给**全新的验证沙箱**执行 `git apply` + 隐藏单元测试（超时记 `reward=0.0, VerifyStatus.OK`，防幸存者偏差）。 | **SWE-bench / 代码生成类任务**（终态可由代码补丁完整表达） | **最高**：即使模型在 rollout 沙箱内篡改了 `pytest`、留了后台进程或试图在补丁里夹带测试劫持脚本，也无法影响洁净室打分；且 rollout 沙箱可立刻归还温池复用。 |
+| **模式 1：Post-Rollout Test Injection（结束后注入隐藏测试）** | 1) `reset()` 拉起**不含隐藏测试**的干净沙箱；<br>2) `step()` 阶段模型完全看不到测试文件；<br>3) Rollout 彻底结束后，`verify()` 先强清 `/tests` 与 `/logs/verifier/reward.{txt,json}`（防模型在 `step()` 预置伪造满分文件），再上传隐藏测试执行并读取 `/logs/verifier/reward.{txt,json}`（或回退退出码）；<br>4) `close()` 销毁沙箱。 | **Terminal-Bench 2.0 / OS 状态变更类任务**（需检查容器内文件、进程、配置等完整终态） | **高**：杜绝 rollout 期间偷看测试与伪造 `reward.txt`，但仍需注意极端模型在 rollout 期间篡改系统二进制。 |
+| **模式 2：Clean-Room Artifact Verification（洁净室产物验证，Coding 推荐）** | 1) `step()` 结束后，通用积木 `CleanRoomVerifier` 仅从 rollout 沙箱提取**纯产物**（如 `git diff` patch）并立刻释放 rollout 沙箱（`ctx.mark_rollout_sandbox_released()`）；<br>2) 经任务侧可插拔 `artifact_validator`（如 [`examples/environments/python_bugfix/env.py`](../../examples/environments/python_bugfix/env.py) 的 `validate_python_patch_paths()`，拦截 `..`、绝对路径、符号链接及 `sitecustomize.py`/`conftest.py`/`pytest.py` 等劫持文件）校验；<br>3) 将合法纯 patch 投递给**全新的验证沙箱**执行 `git apply` + 隐藏单元测试（超时记 `reward=0.0, VerifyStatus.OK`，防幸存者偏差）。 | **SWE-bench / 代码生成类任务**（终态可由代码补丁完整表达） | **最高**：即使模型在 rollout 沙箱内篡改了 `pytest`、留了后台进程或试图在补丁里夹带测试劫持脚本，也无法影响洁净室打分；且 rollout 沙箱可立刻归还温池复用。 |
 
 > **重型 Verifier 隔离纪律**：无论采用哪种模式，任何重型纯 Python CPU 校验（如复杂 SymPy 化简、本地编译）或长耗时验证，都**严禁**同步运行在 `GroupRolloutCoordinator` 的 `asyncio` 事件循环线程内，必须通过 `RemoteEnvServer`、独立沙箱或专用 CPU Verifier Worker 进程池做进程外隔离，并为 `verify()` 配置独立的 `verify_timeout_s`。
 

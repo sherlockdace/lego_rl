@@ -135,17 +135,20 @@ class RemoteEnvServer:
     def reaped_session_count(self) -> int:
         return self._reaped_count
 
+    async def _close_entry_unlocked(self, entry: _SessionEntry) -> None:
+        if entry.closed:
+            return
+        entry.closed = True
+        entry.step_cache.clear()
+        try:
+            await entry.env.close()
+        except Exception:
+            logger.exception("Error closing remote environment session '%s'", entry.session_id)
+
     async def _close_entry(self, entry: _SessionEntry) -> None:
         """Serialize ``env.close()`` behind ``entry.lock`` so in-flight steps never race."""
         async with entry.lock:
-            if entry.closed:
-                return
-            entry.closed = True
-            entry.step_cache.clear()
-            try:
-                await entry.env.close()
-            except Exception:
-                logger.exception("Error closing remote environment session '%s'", entry.session_id)
+            await self._close_entry_unlocked(entry)
 
     async def reap_expired_sessions(self) -> int:
         """Close and evict every session whose lease TTL has elapsed."""
@@ -211,7 +214,7 @@ class RemoteEnvServer:
             if entry.closed or entry.expires_at <= self._clock():
                 if self._sessions.pop(session_id, None) is not None:
                     self._reaped_count += 1
-                await self._close_entry(entry)
+                await self._close_entry_unlocked(entry)
                 raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found or expired.")
             entry.expires_at = self._clock() + entry.lease_ttl_s
             yield entry

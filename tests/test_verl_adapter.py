@@ -667,7 +667,7 @@ async def test_verl_debug_jsonl_logger_and_cli_check_data(tmp_path: Path) -> Non
     )
     assert exit_ok == 0
 
-    # Also validate built-in python_bugfix example JSONL + YAML config (exercises zero-dep YAML loader + sandbox reset)
+    # Also validate built-in python_bugfix example JSONL + sandbox reset dry-run
     repo_root = Path(__file__).resolve().parents[1]
     bugfix_report = await check_datasets(
         [repo_root / "examples/environments/python_bugfix/data/example.jsonl"],
@@ -728,11 +728,20 @@ async def test_verl_debug_jsonl_logger_and_cli_check_data(tmp_path: Path) -> Non
     assert await async_main(["check-data", str(bad_jsonl)]) == 1
 
 
+def _dummy_worker_factory(_cfg: Any, _llm: Any) -> list[str]:
+    return ["colon-ok"]
+
+
 def test_cli_sync_entrypoint(tmp_path: Path) -> None:
     from lego_rl.cli import main as cli_main
 
     repo_root = Path(__file__).resolve().parents[1]
     assert cli_main(["--version"]) == 0
+    assert cli_main(["--version", "check-data", "nonexistent.jsonl"]) == 0
+    assert LegoAgentLoopManager._build_workers_from_config(
+        {"lego_rl": {"worker_factory": f"{__name__}:_dummy_worker_factory"}},
+        llm_client=None,
+    ) == ["colon-ok"]
     code = cli_main(
         [
             "check-data",

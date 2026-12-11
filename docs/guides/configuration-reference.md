@@ -59,7 +59,7 @@ flowchart LR
 ### 2.2 环境配置：`lego_rl.environment` 与 `lego_rl.environments`
 
 - **单环境训练**：配单数 `lego_rl.environment`（4 种通用接入模式均可指定可选的 `domain: "<name>"`，默认 `"default"`），所有样本默认进入该环境。
-- **多任务混合训练**：配复数 `lego_rl.environments.<domain_name>`，训练时按数据集中每条样本的 `domain` / `data_source` 自动路由到对应环境。**每个 `<domain_name>` 下均支持独立的 `sandbox:`、`verify_sandbox:` 以及 `rollout:` 子配置**（例如让 SWE 域跑 `max_turns: 30, episode_timeout_s: 900`，而 Math 域跑 `max_turns: 4, episode_timeout_s: 60`），互不干扰！
+- **多任务混合训练**：配复数 `lego_rl.environments.<domain_name>`，训练时按数据集中每条样本的 `domain` / `data_source` 自动路由到对应环境。**每个 `<domain_name>` 下均支持独立的 `sandbox:`、`verify_sandbox:` 以及 `rollout:` 子配置**（除 `max_turns`、各阶段超时、`infra_error_retries`、`retry_after_first_turn`、`max_staleness`、`max_prompt_tokens`/`max_response_tokens`、`group_size`/`min_group_size`/`oversample_size`/`baseline_probe_count` 外，训练阶段还支持按域独立覆盖 `temperature`、`top_p`、`top_k` 与 `sampling_params`，验证阶段则自动保持 `val_kwargs`），互不干扰！
   - *配置校验约定*：`lego_rl` 下必须显式配置 `environment` 或 `environments`（未配置时会直接抛 `ValueError`，不再静默回退到隐藏默认环境）；若仅配置复数 `lego_rl.environments`，其第一个域名会作为默认回退域。
   - *类型自动推断*：当省略 `type` 时，若提供了 `factory` 默认推断为 `custom`，提供 `endpoint` 推断为 `remote_http`，提供 `harness` 推断为 `harness`。
 
@@ -105,9 +105,9 @@ lego_rl:
 
 ---
 
-### 2.3 沙箱配置：`lego_rl.sandbox`
+### 2.3 沙箱配置：`lego_rl.sandbox` 与 `lego_rl.verify_sandbox`
 
-`lego_rl.sandbox` 决定不可信代码/命令到底在哪个底层隔离后端执行。**切换 `provider` 无需修改任何环境代码。**
+`lego_rl.sandbox` 决定不可信代码/命令到底在哪个底层隔离后端执行；可选的 `lego_rl.verify_sandbox`（支持完全相同的参数表）用于为使用 `CleanRoomVerifier` 的环境单独指定洁净室验证沙箱池（未配置时自动回退复用 `lego_rl.sandbox`）。**切换 `provider` 无需修改任何环境代码。**
 
 | `provider` | 底层实现 | 适用场景 | 专属子参数（类型 / 默认值 / 含义） |
 | :--- | :--- | :--- | :--- |
@@ -186,7 +186,14 @@ uv run lego-rl check-data data/train.parquet data/val.parquet \
   --set +lego_rl.environments.deepcoder.factory=examples.environments.deepcoder.env:create_env
 ```
 
-### 3.2 Parquet 列映射契约
+常用 CLI 选项（完整实现见 [`src/lego_rl/cli.py`](../../src/lego_rl/cli.py)）：
+- 省略位置参数 `files` 时，自动从 `--config` 的 `data.train_files` 与 `data.val_files` 读取数据路径；
+- `-c / --config`：指定 YAML/JSON 配置；`-s / --set KEY=VALUE`（可重复，亦支持直接在位置参数写 `+key=val`）注入 Hydra 风格覆盖；
+- `--dry-run-reset N`：每个域抽样执行真实 `env.reset()` + `close()` 的样本数（默认 `1`，传 `0` 关闭干跑）；
+- `--max-rows N`：限制每个文件最多扫描的行数（超大 Parquet 秒级抽检）；
+- `--json`：输出机器可读的 JSON 校验报告（适合接入 CI）；`uv run lego-rl --version` 打印版本号。
+
+### 3.2 Parquet 列映射契约与单样本 `SandboxSpec` 字段
 
 `verl` 读取 `data.train_files` / `data.val_files`（Parquet 格式）后，[`prompt_dict_to_task_spec`](../../src/lego_rl/adapters/verl/manager.py) 会按以下字段自动转换成 `TaskSpec`：
 
@@ -196,6 +203,9 @@ uv run lego-rl check-data data/train.parquet data/val.parquet \
 | `data_source` | 推荐 | `"deepcoder"` | 自动映射为 `task.domain`，用于 `lego_rl.environments` 多域路由与 `verl` 分域指标聚合。 |
 | `reward_model` | 推荐 | `{"style": "rule", "ground_truth": {"tests_json": "..."}}` | `reward_model.ground_truth` 自动映射为 `task.ground_truth`（隐藏测试/标准答案）。 |
 | `extra_info` | 可选 | `{"task_id": "taco-001", "sandbox_spec": {...}}` | `task_id`、`domain`、`sandbox_spec` 会提取到对应顶层属性；其余键值全部进入 `task.metadata`。 |
+
+> **单样本 `extra_info.sandbox_spec` 可选字段（对应 [`SandboxSpec`](../../src/lego_rl/sandbox/spi.py)）**：
+> `image`（默认 `"local"`）、`environment_dir`（默认 `null`，Harbor `environment/Dockerfile` 构建上下文目录）、`workdir`（默认 `null`，容器默认工作目录）、`cpu_cores`（默认 `1.0`）、`memory_mb`（默认 `2048`）、`disk_mb`（默认 `4096`）、`network_mode`（`"none"` \| `"egress_proxy"`，默认 `"none"`）、`lease_ttl_s`（默认 `600.0`）、`max_output_bytes`（默认 `65536`）、`env_vars`（`dict[str, str]`）、`labels`（`dict[str, str]`）。
 
 > **关键约束**：`verl` V1 的 `tq_schema.uid_of()` 会按第一个下划线 `_` 拆分键名，因此数据行或生成器的 `uid` **严禁包含下划线 `_`**（用连字符 `-` 或纯十六进制即可）。
 

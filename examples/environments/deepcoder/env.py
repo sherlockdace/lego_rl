@@ -11,20 +11,17 @@ Designed for ``Qwen/Qwen3-4B-Instruct-2507`` + ``verl`` V1 GRPO + Score Centerin
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 import secrets
 from typing import Any
 
+import yaml
+
 from lego_rl.env import (
-    Action,
-    Environment,
-    Observation,
     RewardResult,
-    StepResult,
-    StepStatus,
-    TaskSpec,
-    ToolSchema,
-    TrajectorySummary,
+    ToolEnvironment,
+    VerifyContext,
     VerifyStatus,
 )
 from lego_rl.sandbox import (
@@ -33,7 +30,14 @@ from lego_rl.sandbox import (
     SandboxSpec,
 )
 
-DOMAIN = "deepcoder"
+_CFG: dict[str, Any] = (
+    yaml.safe_load((Path(__file__).resolve().parent / "configs" / "env_defaults.yaml").read_text(encoding="utf-8"))
+    or {}
+)
+_EXEC_CFG: dict[str, Any] = _CFG.get("execution", {})
+DOMAIN: str = str(_CFG.get("domain", "deepcoder"))
+_DEFAULT_PER_CASE_TIMEOUT_S: float = float(_EXEC_CFG.get("per_case_timeout_s", 4.0))
+_DEFAULT_VERIFY_TIMEOUT_S: float = float(_EXEC_CFG.get("verify_timeout_s", 30.0))
 _PYTHON_FENCE_RE = re.compile(r"```(?:python3?|py)\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _ANY_FENCE_RE = re.compile(r"```\s*\n(.*?)```", re.DOTALL)
 
@@ -292,42 +296,16 @@ def extract_python_code(text: str) -> str | None:
     return None
 
 
-class DeepCoderEnv(Environment):
-    """Single-turn competitive coding RL environment backed by ``SandboxProvider``."""
+def make_deepcoder_verifier(
+    provider: SandboxProvider,
+    *,
+    per_case_timeout_s: float = _DEFAULT_PER_CASE_TIMEOUT_S,
+    verify_timeout_s: float = _DEFAULT_VERIFY_TIMEOUT_S,
+):
+    """Build the isolated sandbox test-case verifier for ``deepcoder``."""
 
-    def __init__(
-        self,
-        sandbox_provider: SandboxProvider | None = None,
-        *,
-        per_case_timeout_s: float = 4.0,
-        verify_timeout_s: float = 30.0,
-    ) -> None:
-        self._provider = sandbox_provider or LocalSubprocessSandboxProvider()
-        self._per_case_timeout_s = per_case_timeout_s
-        self._verify_timeout_s = verify_timeout_s
-        self._task: TaskSpec | None = None
-        self._code: str | None = None
-
-    async def reset(
-        self,
-        task: TaskSpec,
-        seed: int | None = None,
-    ) -> tuple[Observation, list[ToolSchema]]:
-        self._task = task
-        self._code = None
-        return Observation(messages=list(task.prompt), info={"seed": seed}), []
-
-    async def step(self, action: Action) -> StepResult:
-        if self._task is None:
-            raise RuntimeError("DeepCoderEnv.reset() must be called before step().")
-        self._code = extract_python_code(action.raw_text)
-        return StepResult(observation=Observation(messages=[]), done=True, status=StepStatus.OK)
-
-    async def verify(self, trajectory_summary: TrajectorySummary) -> RewardResult:
-        if self._task is None:
-            return RewardResult(reward=0.0, status=VerifyStatus.INFRA_ERROR, diagnostics={"error": "no active task"})
-
-        code = self._code if self._code is not None else extract_python_code(trajectory_summary.final_text)
+    async def _verify(ctx: VerifyContext) -> RewardResult:
+        code = extract_python_code(ctx.summary.final_text)
         if not code:
             return RewardResult(
                 reward=0.0,
@@ -336,7 +314,7 @@ class DeepCoderEnv(Environment):
                 diagnostics={"reason": "no_code_block"},
             )
 
-        tests_json = self._task.ground_truth.get("tests_json")
+        tests_json = ctx.task.ground_truth.get("tests_json")
         if not tests_json:
             return RewardResult(
                 reward=0.0,
@@ -362,17 +340,17 @@ class DeepCoderEnv(Environment):
         nonce = secrets.token_hex(16)
         runner_tests_payload = json.dumps({**tests_cfg, "_nonce": nonce}, ensure_ascii=False)
 
-        spec = SandboxSpec.model_validate(self._task.sandbox_spec) if self._task.sandbox_spec else SandboxSpec()
+        spec = SandboxSpec.model_validate(ctx.task.sandbox_spec) if ctx.task.sandbox_spec else SandboxSpec()
         handle = None
         try:
-            handle = await self._provider.acquire(spec)
-            await self._provider.upload_bytes(handle, "solution.py", code.encode("utf-8"))
-            await self._provider.upload_bytes(handle, "tests.json", runner_tests_payload.encode("utf-8"))
-            await self._provider.upload_bytes(handle, "_runner.py", _SANDBOX_RUNNER_PY.encode("utf-8"))
-            res = await self._provider.exec(
+            handle = await provider.acquire(spec)
+            await provider.upload_bytes(handle, "solution.py", code.encode("utf-8"))
+            await provider.upload_bytes(handle, "tests.json", runner_tests_payload.encode("utf-8"))
+            await provider.upload_bytes(handle, "_runner.py", _SANDBOX_RUNNER_PY.encode("utf-8"))
+            res = await provider.exec(
                 handle,
-                f"python3 _runner.py {self._per_case_timeout_s}",
-                timeout_s=self._verify_timeout_s,
+                f"python3 _runner.py {per_case_timeout_s}",
+                timeout_s=verify_timeout_s,
             )
         except Exception as exc:
             return RewardResult(
@@ -382,7 +360,7 @@ class DeepCoderEnv(Environment):
             )
         finally:
             if handle is not None:
-                await self._provider.release(handle, dirty=True)
+                await provider.release(handle, dirty=True)
 
         if res.timed_out:
             # Slow/infinite-loop solution is a 0.0 task failure, not a cluster infra error.
@@ -416,16 +394,33 @@ class DeepCoderEnv(Environment):
             diagnostics=safe_diagnostics,
         )
 
-    async def close(self) -> None:
-        self._task = None
-        self._code = None
+    return _verify
+
+
+class DeepCoderEnv(ToolEnvironment):
+    """Single-turn competitive coding RL environment composed from ``ToolEnvironment``."""
+
+    def __init__(
+        self,
+        sandbox_provider: SandboxProvider | None = None,
+        *,
+        per_case_timeout_s: float = _DEFAULT_PER_CASE_TIMEOUT_S,
+        verify_timeout_s: float = _DEFAULT_VERIFY_TIMEOUT_S,
+    ) -> None:
+        super().__init__(
+            verifier=make_deepcoder_verifier(
+                sandbox_provider or LocalSubprocessSandboxProvider(),
+                per_case_timeout_s=per_case_timeout_s,
+                verify_timeout_s=verify_timeout_s,
+            )
+        )
 
 
 def create_env(
     sandbox_provider: SandboxProvider | None = None,
     *,
-    per_case_timeout_s: float = 4.0,
-    verify_timeout_s: float = 30.0,
+    per_case_timeout_s: float = _DEFAULT_PER_CASE_TIMEOUT_S,
+    verify_timeout_s: float = _DEFAULT_VERIFY_TIMEOUT_S,
 ) -> DeepCoderEnv:
     """Factory plugged into ``verl`` via ``lego_rl.environment.type=custom``."""
     return DeepCoderEnv(

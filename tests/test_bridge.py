@@ -677,29 +677,60 @@ async def test_sandboxed_and_subprocess_agent_harnesses(tmp_path: Path) -> None:
     assert timeout_attempts["n"] == 1
     assert timeout_res.group.trajectories[0].meta.status == TrajectoryStatus.TRUNCATED_TIMEOUT
 
-    # SubprocessAgentHarness injects OPENAI_BASE_URL / LEGO_SESSION_ID and kills process group on timeout
-    captured: dict[str, str] = {}
+    # SubprocessAgentHarness injects OPENAI_BASE_URL / LEGO_SESSION_ID, scrubs host secrets, and kills process group on timeout
+    captured: dict[str, Any] = {}
+    os.environ["ANTHROPIC_API_KEY"] = "sk-ant-host-secret"
+    try:
+        def _subproc_verifier(vctx: VerifyContext) -> RewardResult:
+            captured.update(json.loads(vctx.state["subprocess_stdout"]))
+            return RewardResult(reward=1.0, success=True, status=VerifyStatus.OK)
 
-    def _subproc_verifier(vctx: VerifyContext) -> RewardResult:
-        captured.update(json.loads(vctx.state["subprocess_stdout"]))
-        return RewardResult(reward=1.0, success=True, status=VerifyStatus.OK)
-
-    sub_harness = SubprocessAgentHarness(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import json, os; "
-                "print(json.dumps({'base_url': os.environ['OPENAI_BASE_URL'], 'sid': os.environ['LEGO_SESSION_ID']}))"
-            ),
-        ],
-        verifier=_subproc_verifier,
-    )
-    sub_res = await sub_harness.run(
-        HarnessContext(task=_sample_coding_task(), base_url="http://127.0.0.1:9999/sessions/s1/v1", session_id="s1")
-    )
+        sub_harness = SubprocessAgentHarness(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import json, os; "
+                    "print(json.dumps({"
+                    "'base_url': os.environ['OPENAI_BASE_URL'], "
+                    "'sid': os.environ['LEGO_SESSION_ID'], "
+                    "'anthropic': os.environ.get('ANTHROPIC_API_KEY')"
+                    "}))"
+                ),
+            ],
+            verifier=_subproc_verifier,
+        )
+        sub_res = await sub_harness.run(
+            HarnessContext(task=_sample_coding_task(), base_url="http://127.0.0.1:9999/sessions/s1/v1", session_id="s1")
+        )
+    finally:
+        os.environ.pop("ANTHROPIC_API_KEY", None)
     assert sub_res.reward == 1.0
-    assert captured == {"base_url": "http://127.0.0.1:9999/sessions/s1/v1", "sid": "s1"}
+    assert captured == {"base_url": "http://127.0.0.1:9999/sessions/s1/v1", "sid": "s1", "anthropic": None}
+
+    # Outer hard watchdog timeout (where verification never ran) MUST be classified as INFRA_ERROR (never reward=0.0)
+    class _UnverifiedHangHarness(SubprocessAgentHarness):
+        async def run(self, ctx: HarnessContext) -> RewardResult:
+            assert ctx.asgi_app is not None
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=ctx.asgi_app), base_url="http://h") as http:
+                await http.post(f"/sessions/{ctx.session_id}/v1/chat/completions", json={"messages": list(ctx.task.prompt)})
+            await asyncio.sleep(5.0)
+            return RewardResult(reward=1.0, success=True)
+
+    watchdog_res = await coord.run_group(
+        _sample_coding_task(),
+        DefaultEnvGroupBuilder(lambda: HarnessEnvironment(_UnverifiedHangHarness(["true"], verifier=verifier), use_tcp_server=False)),
+        RolloutConfig(
+            group_size=1,
+            min_group_size=1,
+            reset_timeout_s=0.05,
+            episode_timeout_s=0.05,
+            verify_timeout_s=0.05,
+            infra_error_retries=0,
+        ),
+    )
+    assert watchdog_res.is_valid_group is False
+    assert watchdog_res.dropped_infra_errors == 1
 
     if os.name == "posix":
         pid_file = tmp_path / "grandchild.pid"

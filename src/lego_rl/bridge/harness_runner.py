@@ -15,7 +15,6 @@ import contextlib
 from dataclasses import dataclass, field
 import inspect
 import os
-import signal
 import time
 from typing import Any
 import uuid
@@ -43,7 +42,14 @@ from lego_rl.provenance.records import (
 )
 from lego_rl.provenance.store import ProvenanceStore
 from lego_rl.sandbox.shell import SandboxSetupHook
-from lego_rl.sandbox.spi import SandboxHandle, SandboxProvider, SandboxSpec, read_stream_bounded
+from lego_rl.sandbox.spi import (
+    SandboxHandle,
+    SandboxProvider,
+    SandboxSpec,
+    kill_process_tree,
+    read_stream_bounded,
+    scrub_sensitive_env,
+)
 
 HarnessVerifyHook = (
     Verifier
@@ -203,6 +209,7 @@ class SubprocessAgentHarness(AgentHarness):
         timeout_s: float = 300.0,
         fail_on_nonzero_exit: bool = False,
         max_output_bytes: int = 65536,
+        scrub_host_env: bool = True,
     ) -> None:
         self._command = command
         self._verifier = verifier
@@ -211,6 +218,7 @@ class SubprocessAgentHarness(AgentHarness):
         self._timeout_s = timeout_s
         self._fail_on_nonzero_exit = fail_on_nonzero_exit
         self._max_output_bytes = max_output_bytes
+        self._scrub_host_env = scrub_host_env
 
     async def run(self, ctx: HarnessContext) -> RewardResult:
         argv = list(self._command(ctx) if callable(self._command) else self._command)
@@ -221,7 +229,7 @@ class SubprocessAgentHarness(AgentHarness):
                 diagnostics={"error": "SubprocessAgentHarness received an empty command."},
             )
 
-        env = dict(os.environ)
+        env = scrub_sensitive_env(dict(os.environ)) if self._scrub_host_env else dict(os.environ)
         env.update(self._extra_env)
         env.update(
             {
@@ -241,6 +249,7 @@ class SubprocessAgentHarness(AgentHarness):
             *argv,
             cwd=self._cwd,
             env=env,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=(os.name == "posix"),
@@ -257,15 +266,7 @@ class SubprocessAgentHarness(AgentHarness):
         try:
             stdout_b, stderr_b = await asyncio.wait_for(_communicate_bounded(), timeout=self._timeout_s)
         except (TimeoutError, asyncio.CancelledError):
-            if os.name == "posix" and proc.pid is not None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.kill()
-            else:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
+            kill_process_tree(proc)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
             raise
@@ -519,35 +520,10 @@ class HarnessEpisodeExecutor:
             return traj, summary, reward_res
         except TimeoutError:
             _, last_error = proxy.get_session_diagnostics(sid)
-            if last_error is not None:
-                return await _abort_infra(last_error)
-            try:
-                traj, messages = await proxy.afinish_session_with_messages(
-                    sid,
-                    reward=0.0,
-                    success=False,
-                    status=TrajectoryStatus.TRUNCATED_TIMEOUT,
-                    diagnostics={"timed_out": True},
-                )
-            except KeyError:
-                finished = True
-                return _infra(f"Harness session '{sid}' expired during timeout handling.")
-            finished = True
-            if not traj.turns:
-                return _infra("Harness timed out before issuing any tracked LLM turns.")
-            timeout_reward = RewardResult(
-                reward=0.0,
-                success=False,
-                status=VerifyStatus.OK,
-                diagnostics={"timed_out": True},
+            hard_limit = config.reset_timeout_s + config.episode_timeout_s + config.verify_timeout_s
+            return await _abort_infra(
+                last_error or f"Harness watchdog timed out without verification after {hard_limit:.1f}s"
             )
-            summary = TrajectorySummary(
-                task_id=task.task_id,
-                messages=messages,
-                final_text=_extract_last_assistant_text(messages),
-                num_turns=len(traj.turns),
-            )
-            return traj, summary, timeout_reward
         except asyncio.CancelledError:
             await proxy.abort_session(sid)
             finished = True

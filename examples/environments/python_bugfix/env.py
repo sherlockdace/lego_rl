@@ -24,6 +24,8 @@ from pathlib import Path, PurePosixPath
 import tempfile
 from typing import Any
 
+import yaml
+
 from lego_rl.bridge import (
     EvalRunner,
     GroupRolloutCoordinator,
@@ -56,23 +58,19 @@ from lego_rl.sandbox import (
 
 ENV_DIR = Path(__file__).resolve().parent
 DEFAULT_DATASET_PATH = ENV_DIR / "data" / "example.jsonl"
-DOMAIN = "python_bugfix"
-GIT_INIT_SETUP_COMMAND = (
-    "git init -q && "
-    "git config user.email dev@lego-rl.local && "
-    "git config user.name dev && "
-    "git add -A && "
-    "git commit -q -m init"
-)
+_CFG: dict[str, Any] = yaml.safe_load((ENV_DIR / "configs" / "env_defaults.yaml").read_text(encoding="utf-8")) or {}
+_EXEC_CFG: dict[str, Any] = _CFG.get("execution", {})
+_CLI_CFG: dict[str, Any] = _CFG.get("cli", {})
+
+DOMAIN: str = str(_CFG.get("domain", "python_bugfix"))
+GIT_INIT_SETUP_COMMAND: str = str(_CFG["git_init_setup_command"])
+_DEFAULT_TEST_COMMAND: str = str(_CFG["default_test_command"])
+_SETUP_TIMEOUT_S: float = float(_EXEC_CFG.get("setup_timeout_s", 60.0))
+_DEFAULT_EXEC_TIMEOUT_S: float = float(_EXEC_CFG.get("exec_timeout_s", 30.0))
+_DEFAULT_VERIFY_TIMEOUT_S: float = float(_EXEC_CFG.get("verify_timeout_s", 120.0))
 
 _DISALLOWED_PYTHON_PATCH_BASENAMES: frozenset[str] = frozenset(
-    {
-        "sitecustomize.py",
-        "usercustomize.py",
-        "conftest.py",
-        "unittest.py",
-        "pytest.py",
-    }
+    str(x) for x in (_CFG.get("disallowed_patch_basenames") or ())
 )
 
 
@@ -117,7 +115,7 @@ async def prepare_bugfix_workspace(
         await upload_files(provider, handle, initial_files, base64_encoded=False)
     setup_cmd = task.metadata.get("setup_command")
     if setup_cmd:
-        res = await provider.exec(handle, str(setup_cmd), timeout_s=60.0)
+        res = await provider.exec(handle, str(setup_cmd), timeout_s=_SETUP_TIMEOUT_S)
         if res.exit_code != 0 or res.timed_out:
             raise RuntimeError(f"Sandbox setup_command failed (exit={res.exit_code}): {res.stderr}")
 
@@ -221,7 +219,7 @@ def score_python_bugfix(outcome: CleanRoomOutcome, ctx: VerifyContext) -> Reward
 def create_clean_room_verifier(
     verify_provider: SandboxProvider,
     *,
-    verify_timeout_s: float = 120.0,
+    verify_timeout_s: float = _DEFAULT_VERIFY_TIMEOUT_S,
 ) -> CleanRoomVerifier:
     """Build a reusable ``CleanRoomVerifier`` for ``python_bugfix`` & ``harness_coding``."""
 
@@ -231,7 +229,7 @@ def create_clean_room_verifier(
         ctx: VerifyContext,
     ) -> ExecResult:
         hidden_tests: dict[str, str | None] = ctx.task.ground_truth.get("hidden_tests", {})
-        test_cmd = str(ctx.task.ground_truth.get("test_command") or "bash tests/test.sh")
+        test_cmd = str(ctx.task.ground_truth.get("test_command") or _DEFAULT_TEST_COMMAND)
         await upload_files(provider, handle, hidden_tests, base64_encoded=True)
         return await provider.exec(handle, test_cmd, timeout_s=verify_timeout_s)
 
@@ -275,9 +273,7 @@ def load_tasks(dataset_path: Path | str | None = None) -> list[TaskSpec]:
                 prompt=list(row["prompt"]),
                 ground_truth={
                     "hidden_tests": encoded_hidden_tests,
-                    "test_command": str(
-                        row.get("test_command", 'python3 -m unittest discover -s tests -p "test_hidden.py" -v')
-                    ),
+                    "test_command": str(row.get("test_command", _DEFAULT_TEST_COMMAND)),
                 },
                 metadata={
                     "initial_files": dict(initial_files),
@@ -293,8 +289,8 @@ def create_env(
     sandbox_provider: SandboxProvider | None = None,
     *,
     verify_provider: SandboxProvider | None = None,
-    exec_timeout_s: float = 30.0,
-    verify_timeout_s: float = 120.0,
+    exec_timeout_s: float = _DEFAULT_EXEC_TIMEOUT_S,
+    verify_timeout_s: float = _DEFAULT_VERIFY_TIMEOUT_S,
 ) -> Environment:
     """Create a Clean-Room ``SandboxEnvironment`` for ``python_bugfix``."""
     provider = sandbox_provider or LocalSubprocessSandboxProvider()
@@ -418,16 +414,16 @@ def main() -> None:
     parser.add_argument("--mode", choices=("eval", "serve"), default="eval")
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET_PATH)
     parser.add_argument("--task-id", default=None, help="Run a single task_id in eval mode.")
-    parser.add_argument("--base-url", default="https://api.deepseek.com/v1")
-    parser.add_argument("--model", default="deepseek-chat")
+    parser.add_argument("--base-url", default=str(_CLI_CFG.get("base_url", "https://api.deepseek.com/v1")))
+    parser.add_argument("--model", default=str(_CLI_CFG.get("model", "deepseek-chat")))
     parser.add_argument("--api-key", default=None)
-    parser.add_argument("--group-size", type=int, default=1)
-    parser.add_argument("--max-turns", type=int, default=10)
-    parser.add_argument("--max-concurrency", type=int, default=2)
+    parser.add_argument("--group-size", type=int, default=int(_CLI_CFG.get("group_size", 1)))
+    parser.add_argument("--max-turns", type=int, default=int(_CLI_CFG.get("max_turns", 10)))
+    parser.add_argument("--max-concurrency", type=int, default=int(_CLI_CFG.get("max_concurrency", 2)))
     parser.add_argument("--temperature", type=float, default=None)
-    parser.add_argument("--max-tokens", type=int, default=4096)
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8100)
+    parser.add_argument("--max-tokens", type=int, default=int(_CLI_CFG.get("max_tokens", 4096)))
+    parser.add_argument("--host", default=str(_CLI_CFG.get("host", "127.0.0.1")))
+    parser.add_argument("--port", type=int, default=int(_CLI_CFG.get("port", 8100)))
     args = parser.parse_args()
 
     if args.mode == "serve":

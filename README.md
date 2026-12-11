@@ -22,7 +22,11 @@ uv sync
 # 2. Run the full pure-CPU unit & contract test suite
 uv run pytest -v
 
-# 3. Install optional extras as needed
+# 3. Validate a dataset + verl/lego_rl config + live env.reset() dry-run before GPU launch
+uv run lego-rl check-data examples/environments/python_bugfix/data/example.jsonl \
+  --config examples/environments/python_bugfix/configs/verl_grpo.yaml
+
+# 4. Install optional extras as needed
 uv sync --extra harbor   # Harbor / Docker / Modal sandbox integration
 uv sync --extra k8s      # Kubernetes Pod / gVisor / Kata sandbox integration
 uv sync --extra verl     # Upstream verl V1 training runtime integration
@@ -34,6 +38,7 @@ uv sync --extra verl     # Upstream verl V1 training runtime integration
 - **Examples Catalog (Environments, Verifiers & Recipes)**: [`examples/README.md`](examples/README.md) ([`calculator_math`](examples/environments/calculator_math/), [`deepcoder`](examples/environments/deepcoder/), [`python_bugfix`](examples/environments/python_bugfix/), [`terminal_bench`](examples/environments/terminal_bench/), [`harness_coding`](examples/environments/harness_coding/))
 - **Multi-Domain Offline API Eval Recipe**: [`examples/recipes/eval_openai_api.py`](examples/recipes/eval_openai_api.py)
 - **`verl` V1 Multi-Domain Training Recipe**: [`examples/recipes/verl_v1_grpo_multi_domain.yaml`](examples/recipes/verl_v1_grpo_multi_domain.yaml)
+- **Production K8s Sandbox `NetworkPolicy` & `gVisor` Manifest**: [`examples/recipes/k8s_sandbox_network_policy.yaml`](examples/recipes/k8s_sandbox_network_policy.yaml)
 
 ---
 
@@ -89,8 +94,8 @@ flowchart TB
 
 - **Zero-Dependency Environment Layer (`lego_rl.env`)**: Inspired by **NeMo-Gym** (`ResourcesServer` + `/verify`) and **Tinker Cookbook** (`Env` / `EnvGroupBuilder`). Zero `verl` or `torch` dependencies—supports both in-process async environments and remote HTTP REST Env Servers (`RemoteEnvServer`). Write once; run locally for unit tests, offline evals, and large-scale RL training.
 - **Lossless Rollout Provenance Passthrough (`lego_rl.provenance`)**: Keeps sampling control on the `verl` side and all RL loss/advantage math inside `verl`. Aligns per-token scalars (`rollout_logprobs`, `sampling_logprobs`, `token_policy_versions`) and native `verl` tensors directly into `TransferQueue`, while keeping `Environment` 100% unaware of training internals.
-- **Safe Multi-Turn & Extra Sampling (`lego_rl.bridge`)**: Enforces strict TITO alignment, automatic `SubTrajectory` splitting on context compaction, `TrajectoryGroup` modeling for extra/probe rollouts, group straggler timeouts, and strict **`INFRA_ERROR` isolation** (infrastructure failures are never turned into `reward = 0.0`).
-- **Pluggable Sandbox Management (`lego_rl.sandbox`)**: Defines a 5-primitive `SandboxProvider` SPI. Ships with **Harbor** as the Stage 1 default for rapid onboarding and Terminal-Bench compatibility, while allowing seamless migration to stateless code pools and physically isolated **K8s WarmPool Brokers** at 2,000–20,000+ concurrency with zero changes to environment code.
+- **Safe Multi-Turn & Extra Sampling (`lego_rl.bridge`)**: Enforces strict TITO alignment, automatic `SubTrajectory` splitting on context compaction, `TrajectoryGroup` modeling for extra/probe rollouts, group straggler timeouts, unbiased pre-first-turn retry control (`retry_after_first_turn`), non-blocking JSONL trajectory debugging (`RolloutJsonlLogger` / `lego_rl.debug`), and strict **`INFRA_ERROR` isolation** (infrastructure failures are never turned into `reward = 0.0`).
+- **Pluggable Sandbox Management (`lego_rl.sandbox`)**: Defines a 5-primitive `SandboxProvider` SPI with host-credential scrubbing (`scrub_host_env=True`). Ships with **Harbor** (`harbor>=0.26`, `environment/Dockerfile` build contexts & `max_concurrent_acquires` cold-start throttling) for rapid Terminal-Bench 2.0 onboarding, while allowing seamless migration to stateless code pools and physically isolated **K8s WarmPool Brokers** (`gVisor`/`Kata` + default-deny `NetworkPolicy`) at 2,000–20,000+ concurrency with zero changes to environment code.
 - **Zero-Fork `verl` V1 Adapter (`lego_rl.adapters.verl`)**: Confines all `verl` imports to a single thin adapter package plugging `LegoAgentLoopManager` into `verl` V1 via `agent_loop_manager_class` and publishing directly to `TransferQueue` (`tq_schema`)—a single unified path covering simple tasks, full group orchestration, external black-box harnesses, partial-group fallback, and extra sampling.
 
 ---

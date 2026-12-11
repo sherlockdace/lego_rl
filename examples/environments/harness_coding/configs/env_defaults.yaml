@@ -1,0 +1,3 @@
+# Default timeouts for `harness_coding`.
+http_timeout_s: 120.0
+exec_timeout_s: 30.0

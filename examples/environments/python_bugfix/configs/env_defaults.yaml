@@ -1,0 +1,33 @@
+# Default patch policy, timeouts, and eval CLI settings for `python_bugfix`.
+domain: python_bugfix
+
+git_init_setup_command: >-
+  git init -q &&
+  git config user.email dev@lego-rl.local &&
+  git config user.name dev &&
+  git add -A &&
+  git commit -q -m init
+
+disallowed_patch_basenames:
+  - sitecustomize.py
+  - usercustomize.py
+  - conftest.py
+  - unittest.py
+  - pytest.py
+
+default_test_command: 'python3 -m unittest discover -s tests -p "test_hidden.py" -v'
+
+execution:
+  setup_timeout_s: 60.0
+  exec_timeout_s: 30.0
+  verify_timeout_s: 120.0
+
+cli:
+  base_url: "https://api.deepseek.com/v1"
+  model: "deepseek-chat"
+  group_size: 1
+  max_turns: 10
+  max_concurrency: 2
+  max_tokens: 4096
+  host: "127.0.0.1"
+  port: 8100

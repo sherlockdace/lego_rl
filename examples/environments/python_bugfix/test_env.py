@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-import importlib.util
-import sys
 from pathlib import Path
 
 import httpx
 import pytest
 
+from examples.environments.python_bugfix.env import (
+    create_env,
+    create_remote_server,
+    load_tasks,
+    validate_python_patch_paths,
+)
 from lego_rl.bridge import (
     GroupRolloutCoordinator,
     MockPolicyClient,
@@ -18,18 +22,6 @@ from lego_rl.bridge import (
 )
 from lego_rl.env import DefaultEnvGroupBuilder, RemoteEnvGroupBuilder, TaskSpec, ToolCall
 from lego_rl.sandbox import LocalSubprocessSandboxProvider
-
-_ENV_MODULE_PATH = Path(__file__).resolve().parent / "env.py"
-_SPEC = importlib.util.spec_from_file_location("lego_rl_example_python_bugfix", _ENV_MODULE_PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-_ENV_MOD = importlib.util.module_from_spec(_SPEC)
-sys.modules[_SPEC.name] = _ENV_MOD
-_SPEC.loader.exec_module(_ENV_MOD)
-
-load_tasks = _ENV_MOD.load_tasks
-create_env = _ENV_MOD.create_env
-create_remote_server = _ENV_MOD.create_remote_server
-validate_python_patch_paths = _ENV_MOD.validate_python_patch_paths
 
 
 _FIXED_CACHE_PY = """from collections import OrderedDict

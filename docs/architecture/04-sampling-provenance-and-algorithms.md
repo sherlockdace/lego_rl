@@ -97,6 +97,7 @@ class TurnSamplingRecord(BaseModel):
    - `response_mask` / `loss_mask` ← Model tokens 为 `1`，Env/Tool observation tokens 为 `0`
    - `rollout_log_probs` ← 对齐后的 `rollout_logprobs`（Env token 位置填 `0.0`）
    - `routed_experts` ← 若开启 MoE Router Replay 且走原生路径，则按总序列长度对齐透传
+   - `rollout_topk_ids` / `rollout_topk_log_probs` / `rollout_support_complete` ← 若开启 `topk_log_probs > 0`（如 Score Centering），按 `[prompt_len + response_len, K]` 在预测位偏移 `prompt_len - 1` 处严格对齐填充直通
    - `rm_scores` ← 奖励分值张量（与 `responses` 等长，默认落于末位有效 token）
 2. **声明式扩展字段注册表（`PluginTensorRegistry`）**：
    - 任何需要随响应逐 token 对齐的轻量扩展字段只需注册 `FieldSpec`，无需修改 `TrajectoryPacker` 核心代码：

@@ -85,6 +85,23 @@ def format_exec_observation(stdout: str, stderr: str, exit_code: int) -> str:
     return "\n".join(parts)
 
 
+async def _exec_bash_command(
+    provider: SandboxProvider,
+    handle: SandboxHandle,
+    raw_command: Any,
+    *,
+    timeout_s: float,
+) -> str:
+    if not isinstance(raw_command, str):
+        raise ToolError("Tool 'bash' requires a string 'command' argument.")
+    exec_res = await provider.exec(handle, raw_command, timeout_s=timeout_s)
+    if exec_res.timed_out:
+        raise TimeoutError(
+            f"{exec_res.stdout}\n{exec_res.stderr}\n[Command timed out after {timeout_s}s]".strip()
+        )
+    return format_exec_observation(exec_res.stdout, exec_res.stderr, exec_res.exit_code)
+
+
 async def execute_bash_tool_calls(
     provider: SandboxProvider,
     handle: SandboxHandle,
@@ -94,15 +111,8 @@ async def execute_bash_tool_calls(
 ) -> StepResult:
     """Execute ``bash`` tool calls inside ``handle`` using ``ToolEnvironment``'s unified dispatcher."""
 
-    async def _bash(command: str) -> str:
-        if not isinstance(command, str):
-            raise ToolError("Tool 'bash' requires a string 'command' argument.")
-        exec_res = await provider.exec(handle, command, timeout_s=exec_timeout_s)
-        if exec_res.timed_out:
-            raise TimeoutError(
-                f"{exec_res.stdout}\n{exec_res.stderr}\n[Command timed out after {exec_timeout_s}s]".strip()
-            )
-        return format_exec_observation(exec_res.stdout, exec_res.stderr, exec_res.exit_code)
+    async def _bash(command: Any = None) -> str:
+        return await _exec_bash_command(provider, handle, command, timeout_s=exec_timeout_s)
 
     dispatcher = ToolEnvironment(
         tools=[ToolDefinition(schema=BASH_TOOL_SCHEMA, handler=_bash, inject_context=False)]
@@ -163,19 +173,12 @@ class SandboxEnvironment(Environment):
         del ctx
         if self._handle is None:
             raise RuntimeError("No active sandbox handle.")
-        raw_command = kwargs.get("command")
-        if not isinstance(raw_command, str):
-            raise ToolError("Tool 'bash' requires a string 'command' argument.")
-        exec_res = await self._provider.exec(
+        return await _exec_bash_command(
+            self._provider,
             self._handle,
-            raw_command,
+            kwargs.get("command"),
             timeout_s=self._exec_timeout_s,
         )
-        if exec_res.timed_out:
-            raise TimeoutError(
-                f"{exec_res.stdout}\n{exec_res.stderr}\n[Command timed out after {self._exec_timeout_s}s]".strip()
-            )
-        return format_exec_observation(exec_res.stdout, exec_res.stderr, exec_res.exit_code)
 
     async def reset(
         self,

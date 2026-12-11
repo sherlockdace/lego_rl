@@ -128,6 +128,7 @@ sequenceDiagram
 
 ```text
 src/lego_rl/
+├── cli.py                # `uv run lego-rl check-data` 训练前数据集、配置与 env.reset() 静态预检工具
 ├── env/                  # [纯净层] 零 verl / 零 torch / 零 ray / 零 numpy / 零 sandbox 依赖
 │   ├── protocol.py       # Environment, EnvGroupBuilder, TaskSpec, Observation, Action, RewardResult
 │   ├── tools.py          # ToolEnvironment (@tool 装饰器与可组合单轮/多轮工具分发基座)
@@ -146,9 +147,10 @@ src/lego_rl/
 │   ├── records.py        # TurnSamplingRecord, Trajectory, TrajectoryGroup, ProvenanceRef
 │   ├── store.py          # 可选侧车 ProvenanceStore 与 MemoryProvenanceStore（UTC TTL + step GC）
 │   └── schema.py         # PluginTensorRegistry（声明响应对齐与 padding 规则）
-├── bridge/               # [编排桥接层] 独立于具体 trainer，依赖 env + provenance
-│   ├── episode.py        # EpisodeRunner（单条轨迹异步多轮执行、超时重试、Provenance 防泄漏）
+├── bridge/               # [编排桥接层] 独立于具体 trainer，依赖 env + sandbox + provenance
+│   ├── episode.py        # EpisodeRunner（单条轨迹异步多轮执行、超时与首轮前无偏重试、Provenance 防泄漏）
 │   ├── coordinator.py    # GroupRolloutCoordinator（组级协程并发调度、早停、故障与陈旧度治理）
+│   ├── rollout_logger.py # RolloutDebugConfig & RolloutJsonlLogger（非阻塞 O_APPEND 轨迹抽样与错误落盘）
 │   ├── policy_client.py  # AbstractPolicyClient、ToolParser（HermesToolParser）、MockPolicyClient
 │   ├── openai_client.py  # OpenAIPolicyClient（DeepSeek / OpenAI / vLLM 离线评测客户端）
 │   ├── token_builder.py  # ConversationTokenBuilder（只追加新观察 delta token，绝不重分词历史生成）
@@ -171,9 +173,10 @@ src/lego_rl/
 2. `lego_rl.sandbox` **禁止** import `verl`、`torch`、`ray`、`vllm`、`sglang`、`lego_rl.provenance`、`lego_rl.bridge` 或 `lego_rl.adapters`。
 3. `lego_rl.provenance` **禁止** import `verl`、`torch`、`ray`、`vllm`、`sglang`、`lego_rl.bridge` 或 `lego_rl.adapters`。
 4. `lego_rl.bridge` **禁止** import `verl`、`torch`、`ray`、`vllm`、`sglang` 或 `lego_rl.adapters`，仅通过抽象协议交互。
-4. 通过 `pyproject.toml` 的 optional dependencies 配合原生 `uv` 命令分离安装形态：
+5. 通过 `pyproject.toml` 的 optional dependencies 配合原生 `uv` 命令分离安装形态：
    - 环境开发者 / 独立 Eval：`uv sync`（极轻，秒级安装）
    - 接入 Harbor：`uv sync --extra harbor`（或作为下游依赖 `uv add "lego-rl[harbor]"`）
+   - 接入 Kubernetes 加固沙箱：`uv sync --extra k8s`（或 `uv add "lego-rl[k8s]"`）
    - 接入 `verl` 训练集群：`uv sync --extra verl`（或 `uv add "lego-rl[verl]"`）
    - 统一使用原生 `uv` 工作流管理依赖与运行：`uv add <pkg>`、`uv sync`、`uv run -m <module>`、`uv run pytest`。
 
@@ -181,7 +184,7 @@ src/lego_rl/
 
 ## 5. 大规模运行时关键治理机制
 
-直接借鉴 Microsoft MAI-2 (`Rocket`) 与生产级 Agentic RL 实战经验，`bridge/coordinator.py` 内置三项轻量但至关重要的治理机制：
+直接借鉴 Microsoft MAI-2 (`Rocket`)、Thinking Machines (`Tinker`) 与生产级 Agentic RL 实战经验，`bridge/episode.py` 与 `bridge/coordinator.py` 内置三项轻量但至关重要的治理机制：
 
 ### 5.1 故障分级隔离（`infra_error` 严禁等于 `reward = 0`）
 
@@ -197,7 +200,7 @@ src/lego_rl/
 | `TRUNCATED_TURNS` | 超过 `max_turns` | 正常打分并参与训练 |
 | `TRUNCATED_TIMEOUT` | 达到 `episode_timeout_s` 软截止时间或沙箱内命令执行超时（`StepStatus.TIMEOUT`） | **属于模型/任务耗时问题（非基础设施故障）**：正常执行 `verify()` 打分（注：Coding 环境下隐藏测试因模型死循环超时也直接记 `reward=0.0, VerifyStatus.OK`，防止丢弃差轨迹导致幸存者偏差），**严禁当作 `INFRA_ERROR` 重试丢弃** |
 | `ENV_TASK_ERROR` | 模型发出非法命令/语法错误导致环境报错 | **属于模型能力问题**，正常返回观察或低分参与训练 |
-| `INFRA_ERROR` | 沙箱创建失败、网络断连、控制面 RPC 挂死、Verifier 服务 5xx、宿主机 OOM | **严禁当作 0 分训练！** 先按策略自动重试（如最多 2 次）；若仍失败则标记 `is_valid=False`，在组打包时剔除或整体丢弃该样本并上报监控告警 |
+| `INFRA_ERROR` | 沙箱创建失败、网络断连、控制面 RPC 挂死、Verifier 服务 5xx、宿主机 OOM | **严禁当作 0 分训练！** 先按策略自动重试（如最多 2 次；有状态容器任务可设 `retry_after_first_turn=False`，仅重试首轮前启动故障而对行动后崩溃直接剔除，消除 GRPO Selection Bias）；若仍失败则从组内剔除（`RolloutJsonlLogger` 在 `always_log_errors=True` 下仍会落盘完整诊断轨迹） |
 
 ### 5.2 组级拖尾治理（Group Straggler Control）
 

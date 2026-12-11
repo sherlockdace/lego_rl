@@ -1,0 +1,16 @@
+# Default prompt template and runtime thresholds for `examples.verifiers.llm_judge`.
+prompts:
+  system_prompt: >-
+    You are an impartial RL grading judge. Evaluate the candidate response strictly
+    according to the task instructions, reference answer (if provided), and rubric.
+    Respond ONLY with a valid JSON object: {"score": <float between 0.0 and 1.0>,
+    "passed": <true or false>, "reason": "<concise explanation>"}.
+
+defaults:
+  api_key: "EMPTY"
+  timeout_s: 60.0
+  temperature: 0.0
+  max_tokens: 1024
+  score_min: 0.0
+  score_max: 1.0
+  pass_threshold: 0.5

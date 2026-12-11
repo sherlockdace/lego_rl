@@ -31,16 +31,17 @@ import json
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 ENV_DIR = Path(__file__).resolve().parent
 DEFAULT_OUT_DIR = ENV_DIR / "data"
-DATASET_REPO = "agentica-org/DeepCoder-Preview-Dataset"
-DOMAIN = "deepcoder"
+_CFG: dict[str, Any] = yaml.safe_load((ENV_DIR / "configs" / "env_defaults.yaml").read_text(encoding="utf-8")) or {}
+_PROMPT_CFG: dict[str, Any] = _CFG.get("prompts", {})
+_PREP_CFG: dict[str, Any] = _CFG.get("data_prep", {})
 
-SYSTEM_PROMPT = (
-    "You are an expert competitive programmer. Think carefully about edge cases "
-    "and time complexity, then provide your complete Python 3 solution inside a "
-    "single ```python ... ``` code block."
-)
+DATASET_REPO: str = str(_CFG.get("dataset_repo", "agentica-org/DeepCoder-Preview-Dataset"))
+DOMAIN: str = str(_CFG.get("domain", "deepcoder"))
+SYSTEM_PROMPT: str = str(_PROMPT_CFG["system_prompt"])
 
 
 def normalize_deepcoder_tests(
@@ -113,26 +114,23 @@ def build_user_prompt(
     starter_code: str | None = None,
     fn_name: str | None = None,
 ) -> str:
-    """Format a competitive programming prompt for Qwen3-4B-Instruct-2507."""
+    """Format a competitive programming prompt using templates from ``configs/env_defaults.yaml``."""
     parts = [problem.strip()]
     if starter_code and starter_code.strip():
         parts.extend(
             [
                 "",
-                "Use the following starter code template:",
+                str(_PROMPT_CFG["starter_code_header"]),
                 "```python",
                 starter_code.strip(),
                 "```",
             ]
         )
     elif mode == "functional" and fn_name:
-        parts.append(f"\nImplement the function `{fn_name}` in Python 3.")
+        parts.append("\n" + str(_PROMPT_CFG["functional_instruction_template"]).format(fn_name=fn_name))
     else:
-        parts.append(
-            "\nWrite a complete standalone Python 3 program that reads from standard input "
-            "and writes the answer to standard output."
-        )
-    parts.append("\nPut your final Python 3 code inside a single ```python ... ``` block.")
+        parts.append("\n" + str(_PROMPT_CFG["stdio_instruction"]))
+    parts.append("\n" + str(_PROMPT_CFG["code_block_footer"]))
     return "\n".join(parts)
 
 
@@ -179,44 +177,17 @@ def build_verl_row(
 
 
 def _smoke_rows() -> list[dict[str, Any]]:
-    """Built-in offline smoke tasks covering both stdio and functional evaluation modes."""
+    """Built-in offline smoke tasks loaded from ``configs/env_defaults.yaml``."""
     return [
         build_verl_row(
-            task_id="deepcoder-smoke-stdio",
+            task_id=str(item["task_id"]),
             subset="smoke",
             split="smoke",
-            problem=(
-                "Given an integer N on the first line followed by N integers on the second line, "
-                "print the maximum sum of any non-empty contiguous subarray (Kadane's problem)."
-            ),
-            normalized_tests={
-                "mode": "stdio",
-                "fn_name": None,
-                "cases": [
-                    {"input": "5\n-2 1 -3 4 -1\n", "output": "4\n"},
-                    {"input": "3\n-5 -2 -8\n", "output": "-2\n"},
-                    {"input": "4\n1 2 3 4\n", "output": "10\n"},
-                ],
-            },
-        ),
-        build_verl_row(
-            task_id="deepcoder-smoke-func",
-            subset="smoke",
-            split="smoke",
-            problem=(
-                "Given a sorted list of distinct integers `nums` and a target integer `target`, "
-                "return the index of `target` if found, otherwise return `-1`."
-            ),
-            starter_code="class Solution:\n    def search(self, nums: list[int], target: int) -> int:\n        pass",
-            normalized_tests={
-                "mode": "functional",
-                "fn_name": "search",
-                "cases": [
-                    {"input": "[[-1, 0, 3, 5, 9, 12], 9]", "output": "4"},
-                    {"input": "[[-1, 0, 3, 5, 9, 12], 2]", "output": "-1"},
-                ],
-            },
-        ),
+            problem=str(item["problem"]),
+            starter_code=item.get("starter_code"),
+            normalized_tests=dict(item["normalized_tests"]),
+        )
+        for item in (_PREP_CFG.get("smoke_tasks") or [])
     ]
 
 
@@ -290,10 +261,15 @@ def main() -> None:
     parser.add_argument(
         "--train-subsets",
         nargs="+",
-        default=["taco", "primeintellect", "lcbv5"],
+        default=list(_PREP_CFG.get("default_train_subsets", ["taco", "primeintellect", "lcbv5"])),
         choices=("taco", "primeintellect", "lcbv5"),
     )
-    parser.add_argument("--max-train-tests", type=int, default=16, help="Cap test cases per train task.")
+    parser.add_argument(
+        "--max-train-tests",
+        type=int,
+        default=int(_PREP_CFG.get("max_train_tests", 16)),
+        help="Cap test cases per train task.",
+    )
     parser.add_argument("--max-val-tests", type=int, default=None, help="Optional cap for validation test cases.")
     parser.add_argument("--smoke", action="store_true", help="Write 2 offline smoke tasks to JSONL.")
     args = parser.parse_args()

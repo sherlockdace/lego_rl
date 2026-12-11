@@ -236,3 +236,19 @@ async def test_remote_env_server_lifecycle_idempotency_ttl_and_affinity() -> Non
         group_envs = await gb.make_envs(client_task, 2)
         await asyncio.gather(*(e.reset(client_task) for e in group_envs))
         await asyncio.gather(*(e.close() for e in group_envs))
+
+        # Regression: TTL expiry racing behind an in-flight `entry.lock` must NOT self-deadlock
+        race_client = RemoteEnvClient("http://remote.local", lease_ttl_s=10.0, use_task_id_only=True, http_client=http)
+        await race_client.reset(client_task)
+        race_sid = race_client._session_id
+        assert race_sid is not None
+        race_entry = server._sessions[race_sid]
+        async with race_entry.lock:
+            waiter = asyncio.create_task(
+                http.post(f"/v1/sessions/{race_sid}/verify", json={"trajectory_summary": {"task_id": "secret-1"}})
+            )
+            await asyncio.sleep(0.01)  # waiter passes pre-lock TTL check and blocks on race_entry.lock
+            clock[0] += 20.0           # expire TTL while lock is held
+        race_resp = await asyncio.wait_for(waiter, timeout=2.0)
+        assert race_resp.status_code == 404
+        assert race_entry.closed is True

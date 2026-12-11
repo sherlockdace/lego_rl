@@ -66,7 +66,8 @@ lego_rl:
     use_task_id_only: true
   sandbox:
     provider: "harbor"                  # "local" | "harbor" | "code_pool" | "warm_pool" | "k8s"
-    backend: "modal"                    # harbor: docker | modal | daytona
+    backend: "modal"                    # harbor: docker | modal | daytona | e2b | kata
+    max_concurrent_acquires: 16         # 限制瞬时容器冷启动/构建并发峰值
   rollout:
     group_size: 8
     min_group_size: 6                   # Partial-Group Fallback 阈值
@@ -77,11 +78,16 @@ lego_rl:
     episode_timeout_s: 900.0
     max_staleness: 4                    # 半异步陈旧度上限
     infra_error_retries: 2              # infra_error 自动重试，严禁当 0 分
+    retry_after_first_turn: false       # 容器任务推荐：仅重试首轮前启动故障，防 GRPO 采样偏置
   provenance:
     record_rollout_logprobs: true
     record_sampling_logprobs: true
     record_stability_info: false        # 仅在需要 TransferQueue 之外的外部侧车存储时开启
     ttl_s: 1800.0
+  debug:
+    dump_jsonl_dir: null                # 填目录路径即可开启无锁抽样 + 错误 100% 轨迹 JSONL 落盘
+    sample_rate: 0.05
+    always_log_errors: true
 ```
 
 只要更换配置中的任意一块积木（例如把 `sandbox.provider` 从 `local` / `harbor` 换成 `warm_pool` / `k8s`，或把 `environment.type` 从 `custom` 换成 `remote_http` / `harness`），其余三层代码**零修改**。每个配置项的精确类型、默认值及 `verl` V1 Score Centering 必配清单见 [**`docs/guides/configuration-reference.md`**](../guides/configuration-reference.md)。
@@ -123,7 +129,7 @@ lego_rl:
     - `LegoAgentLoopManager` & `LegoRolloutWorker`（对接 `agent_loop_manager_class` 与 `TransferQueue` `tq_schema`，统一覆盖简单单轨、复杂多轮、多任务分域路由与按域 `rollout` 覆盖、组级调度与 Partial-Group Fallback）；
     - `VerlPolicyClient`（封装 `LLMServerClient` + 精确提取 `global_steps` + 按环境是否声明工具自动门控 `verl` `ToolParser`）、`VerlContinuousTokenBuilder`、`VerlTrajectoryConverter` 与 4 种通用模式 Hydra Worker `factory`；
   - `lego_rl.sandbox`（`SandboxProvider` SPI + `LocalSubprocessSandboxProvider` + `HarborSandboxProvider` + `SandboxEnvironment`，配合 [`examples/environments/terminal_bench/`](../../examples/environments/terminal_bench/) 示范 Post-Rollout Test Injection）；
-  - `lego_rl.bridge.eval_runner`（离线批量 Eval 与分域指标汇总）、`OpenAIPolicyClient` 与 `LocalHarnessProxy`（本地 Token-Tracking Proxy）。
+  - `lego_rl.bridge.eval_runner`（离线批量 Eval 与分域指标汇总）、`OpenAIPolicyClient`、`LocalHarnessProxy`（本地 Token-Tracking Proxy）、`RolloutJsonlLogger`（`lego_rl.debug` 抽样与错误轨迹落盘）以及 `lego_rl.cli`（`uv run lego-rl check-data` 训练前静态预检 CLI）。
 
 ### Phase 2（已完成）：`verl` 原生多轮张量直通与可组合验证积木（纯本职收口，不越界写算法）
 - **已交付**：
@@ -136,7 +142,7 @@ lego_rl:
 - **已交付**：
   - [`StatelessCodePoolProvider`](../../src/lego_rl/sandbox/code_pool.py)：Tier 1 无状态轻量代码执行池适配（兼容 SandboxFusion `/run_code`，同时提供直调 `run_code()` 与 `SandboxProvider` SPI）；
   - [`WarmPoolBroker` & `WarmPoolSandboxProvider`](../../src/lego_rl/sandbox/warm_pool.py)：独立温池 Broker 参考服务与客户端（按镜像预热温池、`prefetch_images` 批量预取、`503` 背压限流、锁保护 Lease Reaper 孤儿回收、Prometheus `/metrics` 指标暴露）；
-  - [`K8sSandboxProvider`](../../src/lego_rl/sandbox/k8s.py)：加固型 Kubernetes Pod 后端（默认 `runtimeClassName="gvisor"`、Default-Deny Egress 标签、CPU/内存/临时磁盘硬限与禁用 ServiceAccount token 挂载），可与 `WarmPoolBroker` 自由组合。
+  - [`K8sSandboxProvider`](../../src/lego_rl/sandbox/k8s.py)：加固型 Kubernetes Pod 后端（默认 `runtimeClassName="gvisor"`、Default-Deny Egress 标签、CPU/内存/临时磁盘硬限与禁用 ServiceAccount token 挂载，配套 [`examples/recipes/k8s_sandbox_network_policy.yaml`](../../examples/recipes/k8s_sandbox_network_policy.yaml)），可与 `WarmPoolBroker` 自由组合。
 
 ### 当前状态与后续实测事项
 

@@ -416,23 +416,15 @@ class LegoAgentLoopManager:
     @staticmethod
     def _build_workers_from_config(config: Any, llm_client: Any) -> list[Any]:
         """Optional Hydra-config bootstrap hook for ``verl`` V1 ``agent_loop_manager_class``."""
-        import importlib
+        from lego_rl.adapters.verl.factory import _cfg_get, _import_symbol, create_verl_workers
 
-        lego_cfg = config.get("lego_rl", None) if hasattr(config, "get") else getattr(config, "lego_rl", None)
+        lego_cfg = _cfg_get(config, "lego_rl")
         if lego_cfg is None:
             return []
-        factory_fqn = (
-            lego_cfg.get("worker_factory", None)
-            if hasattr(lego_cfg, "get")
-            else getattr(lego_cfg, "worker_factory", None)
-        )
+        factory_fqn = _cfg_get(lego_cfg, "worker_factory")
         if factory_fqn:
-            module_path, attr_name = str(factory_fqn).rsplit(".", 1)
-            factory = getattr(importlib.import_module(module_path), attr_name)
+            factory = _import_symbol(str(factory_fqn))
             return list(factory(config, llm_client))
-
-        from lego_rl.adapters.verl.factory import create_verl_workers
-
         return create_verl_workers(config, llm_client)
 
     def _split_chunks(self, prompts: Any) -> list[Any]:
@@ -485,9 +477,7 @@ class LegoAgentLoopManager:
         """Await in-flight tasks and shut down all local or Ray workers."""
         await self.wait_all()
         if self.workers and hasattr(self.workers[0], "aclose") and hasattr(self.workers[0].aclose, "remote"):
-            import ray  # type: ignore[import-not-found]
-
-            ray.get([worker.aclose.remote() for worker in self.workers])
+            await asyncio.gather(*(worker.aclose.remote() for worker in self.workers))
             return
         await asyncio.gather(
             *[worker.aclose() for worker in self.workers if hasattr(worker, "aclose")]

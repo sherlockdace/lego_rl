@@ -33,10 +33,10 @@ uv run pytest
 ### 1.2 用内置环境和真实 API 跑一次离线 Eval
 
 仓库内置了通用多域离线评测脚本 [`examples/recipes/eval_openai_api.py`](../../examples/recipes/eval_openai_api.py)，以及 5 个自包含示范环境：
-- **多轮工具数学范例**：[`examples/environments/calculator_math/`](../../examples/environments/calculator_math/)（`@tool` + `ToolEnvironment`，35 行零样板代码）；
+- **多轮工具数学范例**：[`examples/environments/calculator_math/`](../../examples/environments/calculator_math/)（`@tool` + `ToolEnvironment`，零 `step()` 工具分发样板）；
 - **竞赛编程真实训练范例**：[`examples/environments/deepcoder/`](../../examples/environments/deepcoder/)（`Qwen/Qwen3-4B-Instruct-2507` + `DeepCoder-Preview-Dataset` / `LiveCodeBench v5` + `verl` V1 Score Centering）；
 - **Clean-Room 防作弊代码修复范例**：[`examples/environments/python_bugfix/`](../../examples/environments/python_bugfix/)（`SandboxEnvironment` 多轮 `bash` + `CleanRoomVerifier` 净室验证 + `RemoteEnvServer`）；
-- **Harbor / Terminal-Bench 终端范例**：[`examples/environments/terminal_bench/`](../../examples/environments/terminal_bench/)（`HarborTaskAdapter` + Post-Rollout 隐藏测试注入）；
+- **Harbor / Terminal-Bench 2.0 终端范例**：[`examples/environments/terminal_bench/`](../../examples/environments/terminal_bench/)（`HarborTaskAdapter` `environment/Dockerfile` 构建上下文 + Post-Rollout 防刷分 `/logs/verifier/reward.{txt,json}` 判分 + [`configs/verl_grpo.yaml`](../../examples/environments/terminal_bench/configs/verl_grpo.yaml)）；
 - **外部黑盒 Agent Harness 范例**：[`examples/environments/harness_coding/`](../../examples/environments/harness_coding/)（OpenAI `stream=True` SSE 外部 Agent + `LocalHarnessProxy` + `CleanRoomVerifier`）。
 
 直接用任意 OpenAI 兼容 API（如 DeepSeek、OpenAI、vLLM）验证多轮工具调用环境与本地沙箱：
@@ -261,7 +261,7 @@ uv run python -m verl.trainer.main_ppo \
   ++actor_rollout_ref.rollout.agent.agent_loop_manager_class=lego_rl.adapters.verl.manager.LegoAgentLoopManager \
   +lego_rl.tool_parser=hermes \
   +lego_rl.environment.type=custom \
-  +lego_rl.environment.factory=my_pkg.envs.make_quiz_env \
+  +lego_rl.environment.factory=my_pkg.envs:create_quiz_env \
   +lego_rl.sandbox.provider=harbor \
   +lego_rl.sandbox.backend=docker
 ```
@@ -269,10 +269,10 @@ uv run python -m verl.trainer.main_ppo \
 ### 3.3 从本地开发平滑扩展到大规模集群（代码零修改）
 
 只需改 `lego_rl.sandbox.provider` 一行配置：
-- **本地/单卡调试**：`provider: local`（零 Docker 依赖，基于临时目录子进程）
-- **小中规模（10 ~ 200 并发）**：`provider: harbor` + `backend: docker | modal | daytona`
+- **本地/单卡调试**：`provider: local`（零 Docker 依赖，基于临时目录子进程，默认 `scrub_host_env: true` 自动剥离宿主机 `*_API_KEY`/`*_TOKEN`/`KUBECONFIG`/`SSH_AUTH_SOCK`；无 OS 隔离，不用于多卡正式集群）
+- **小中规模（10 ~ 200 并发）**：`provider: harbor` + `backend: docker | modal | daytona | e2b | kata`（原生支持 `environment/Dockerfile` 构建上下文与 `max_concurrent_acquires` 冷启动限流）
 - **算法竞赛单文件代码（Tier 1）**：`provider: code_pool` + `endpoint: http://sandboxfusion:8080`
-- **千级~万级自建集群（Tier 2）**：部署独立 `WarmPoolBroker`（后端接 `K8sSandboxProvider(runtime_class_name="gvisor")`），训练侧配 `provider: warm_pool` + `endpoint: http://warm-pool-broker:8090`
+- **千级~万级自建集群（Tier 2）**：先执行 `kubectl apply -f examples/recipes/k8s_sandbox_network_policy.yaml`，部署独立 `WarmPoolBroker`（后端接 `K8sSandboxProvider(runtime_class_name="gvisor")`），训练侧配 `provider: warm_pool` + `endpoint: http://warm-pool-broker:8090`
 
 ---
 
@@ -282,7 +282,7 @@ uv run python -m verl.trainer.main_ppo \
 
 1. **绝不把基础设施故障标为 `reward = 0.0`**：
    - 模型写错语法/调错工具 → 返回 `StepStatus.TASK_ERROR`（属于模型能力，正常训练）；
-   - 沙箱 OOM / 网络断连 / Verifier 5xx → 返回 `StepStatus.INFRA_ERROR` 或 `VerifyStatus.INFRA_ERROR`（自动重试，仍失败则剔除，绝不污染梯度）。
+   - 沙箱 OOM / 网络断连 / Verifier 5xx → 返回 `StepStatus.INFRA_ERROR` 或 `VerifyStatus.INFRA_ERROR`（自动重试，仍失败则剔除，绝不污染梯度；在有状态容器/终端环境中建议设 `lego_rl.rollout.retry_after_first_turn: false`，仅对首轮前启动故障重试，避免对模型行动后引发的崩溃反复重抽带来 GRPO Selection Bias）。
 2. **重型 CPU 校验必须进程外隔离**：
    - 不要在进程内 `async def verify()` 中直接跑耗时的同步 `SymPy` 或本地编译；放到 `RemoteEnvServer` 或沙箱中执行，避免卡死 `asyncio` 事件循环。
 3. **隐藏测试绝不能放进初始沙箱**：

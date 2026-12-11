@@ -13,7 +13,6 @@ Usage examples:
 from __future__ import annotations
 
 import argparse
-import ast
 import asyncio
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -99,33 +98,17 @@ class DatasetCheckReport:
 
 def _parse_scalar(raw: str) -> Any:
     val = raw.strip()
-    if val == "" or val.lower() in ("null", "none", "~"):
+    if not val:
         return None
-    if val.lower() == "true":
-        return True
-    if val.lower() == "false":
-        return False
-    if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
-        try:
-            return ast.literal_eval(val)
-        except Exception:
-            return val[1:-1]
-    if (val.startswith("[") and val.endswith("]")) or (val.startswith("{") and val.endswith("}")):
-        try:
-            return json.loads(val)
-        except Exception:
-            try:
-                return ast.literal_eval(val)
-            except Exception:
-                return val
     try:
-        return int(val)
-    except ValueError:
-        pass
-    try:
-        return float(val)
-    except ValueError:
+        parsed = yaml.safe_load(val)
+    except yaml.YAMLError:
         return val
+    # Guard unquoted strings containing ': ' (e.g. 'pkg.mod:fn' is already fine,
+    # whereas 'foo: bar' without braces should remain a string scalar).
+    if isinstance(parsed, dict) and not (val.startswith("{") and val.endswith("}")):
+        return val
+    return parsed
 
 
 def load_config_file(path: str | Path) -> dict[str, Any]:
@@ -630,7 +613,7 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
-    if args.command is None:
+    if args.version or args.command is None:
         print(f"lego-rl {__version__}")
         return 0
 

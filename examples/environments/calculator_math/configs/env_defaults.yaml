@@ -1,0 +1,6 @@
+# Default thresholds and tool metadata for `calculator_math`.
+domain: calculator_math
+tool_description: "Evaluate a basic arithmetic expression (e.g. '12 * (3 + 4)')."
+max_expr_len: 512
+max_pow_exponent: 1000.0
+tolerance: 1.0e-6

@@ -1,0 +1,31 @@
+# Default prompts and API/rollout parameters for `examples/recipes/eval_openai_api.py`.
+api:
+  base_url: "https://api.deepseek.com/v1"
+  model: "deepseek-chat"
+  max_tokens: 4096
+
+rollout:
+  group_size: 1
+  min_group_size: 1
+  max_turns: 6
+  infra_error_retries: 1
+  max_concurrency: 2
+
+sample_tasks:
+  math:
+    task_id: "math-1"
+    domain: "math"
+    prompt: >-
+      Compute (137 * 29) + 412 using the calculate tool,
+      then end your final reply with 'ANSWER: <number>'.
+    answer: 4385
+  terminal:
+    name: "hello-terminal"
+    domain: "terminal_bench"
+    instruction: >-
+      Use the bash tool to create a file named `result.txt` in the current directory
+      containing exactly the text `lego-rl-ok` (with no extra lines).
+      When done, reply with a short confirmation without tool calls.
+    test_script: |
+      #!/bin/sh
+      test "$(cat result.txt)" = "lego-rl-ok"

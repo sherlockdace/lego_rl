@@ -10,9 +10,11 @@ OpenAI-compatible ``/v1/chat/completions`` endpoint with ``stream=True``) into
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import httpx
+import yaml
 
 from examples.environments.python_bugfix.env import (
     create_clean_room_verifier,
@@ -23,7 +25,15 @@ from lego_rl.sandbox import (
     BASH_TOOL_SCHEMA,
     LocalSubprocessSandboxProvider,
     SandboxProvider,
+    format_exec_observation,
 )
+
+_CFG: dict[str, Any] = (
+    yaml.safe_load((Path(__file__).resolve().parent / "configs" / "env_defaults.yaml").read_text(encoding="utf-8"))
+    or {}
+)
+_HTTP_TIMEOUT_S = float(_CFG.get("http_timeout_s", 120.0))
+_EXEC_TIMEOUT_S = float(_CFG.get("exec_timeout_s", 30.0))
 
 
 async def run_streaming_openai_coding_agent(ctx: HarnessContext) -> None:
@@ -37,7 +47,7 @@ async def run_streaming_openai_coding_agent(ctx: HarnessContext) -> None:
     client_kwargs: dict[str, Any] = (
         {"transport": httpx.ASGITransport(app=ctx.asgi_app), "base_url": ctx.base_url}
         if use_asgi
-        else {"base_url": ctx.base_url, "timeout": 120.0}
+        else {"base_url": ctx.base_url, "timeout": _HTTP_TIMEOUT_S}
     )
 
     async with httpx.AsyncClient(**client_kwargs) as client:
@@ -115,8 +125,8 @@ async def run_streaming_openai_coding_agent(ctx: HarnessContext) -> None:
                     )
                     continue
                 cmd = str(args.get("command", ""))
-                exec_res = await ctx.sandbox_provider.exec(ctx.sandbox_handle, cmd, timeout_s=30.0)
-                tool_out = f"{exec_res.stdout}\n{exec_res.stderr}\n[exit_code={exec_res.exit_code}]".strip()
+                exec_res = await ctx.sandbox_provider.exec(ctx.sandbox_handle, cmd, timeout_s=_EXEC_TIMEOUT_S)
+                tool_out = format_exec_observation(exec_res.stdout, exec_res.stderr, exec_res.exit_code)
                 messages.append(
                     {
                         "role": "tool",

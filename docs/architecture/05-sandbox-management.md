@@ -51,8 +51,8 @@
 
 ### 3.3 `lego-rl` 接入 Harbor 的正确姿势（薄适配）
 我们把 Harbor 拆为两个独立适配器，**不让任何 Harbor 类泄漏到 `lego_rl.bridge` 或 `lego_rl.adapters.verl`**：
-1. **核心机制积木 `HarborSandboxProvider(SandboxProvider)`（`lego_rl.sandbox.harbor`）**：仅复用 Harbor 的环境/容器后端（Docker / Modal / Daytona）实现纯粹的 5 原语 `acquire / exec / upload_bytes / download_bytes / release` SPI，不包含任何特定数据集目录约定或打分规则。
-2. **任务侧领域适配 `HarborTaskAdapter` + `HarborTaskEnvironment`（[`examples/environments/terminal_bench/env.py`](../../examples/environments/terminal_bench/env.py)）**：在 `examples/` 中组合 `SandboxEnvironment` 实现，将 Harbor 格式任务目录（`task.toml` / `instruction.md` / `tests/`）转换为标准 `TaskSpec`，并在 `verify()` 阶段执行 Post-Rollout Test Injection 防作弊验证。
+1. **核心机制积木 `HarborSandboxProvider(SandboxProvider)`（`lego_rl.sandbox.harbor`）**：对接 `harbor>=0.26` `EnvironmentFactory.create_environment` 与 `TrialPaths` 生命周期回收，支持 `SandboxSpec.environment_dir`（`environment/Dockerfile` 构建上下文）与 `workdir`、`max_concurrent_acquires` 冷启动并发信号量限流及 `backend_kwargs` 透传，实现纯粹的 5 原语 `acquire / exec / upload_bytes / download_bytes / release` SPI，不包含任何特定数据集目录约定或打分规则。
+2. **任务侧领域适配 `HarborTaskAdapter` + `HarborTaskEnvironment`（[`examples/environments/terminal_bench/env.py`](../../examples/environments/terminal_bench/env.py)）**：在 `examples/` 中组合 `SandboxEnvironment` 实现，将 Harbor 格式任务目录与 `~/.cache/harbor/tasks/` 缓存（`task.toml` / `instruction.md` / `environment/` / `tests/`，含 >256 KiB 大夹具 `tests_dir` 懒加载）转换为标准 `TaskSpec`，并在 `verify()` 阶段先强清预置刷分文件、再注入隐藏测试读取 `/logs/verifier/reward.{txt,json}` 判分。
 
 ---
 
@@ -215,19 +215,8 @@ if __name__ == "__main__":
 
 **K8s 集群前置要求（Node Label 与 Default-Deny `NetworkPolicy`）**：
 1. `K8sSandboxProvider` 默认设置 `nodeSelector: {"lego-rl.io/pool": "cpu-sandbox"}` 以强制将沙箱调度到独立 CPU 节点池（请为沙箱节点打标签 `kubectl label nodes <node> lego-rl.io/pool=cpu-sandbox`，或在单池开发集群传 `node_selector={}`）。
-2. `build_hardened_pod_manifest()` 会给 `network_mode="none"` 的 Pod 打上标签 `lego-rl.io/network-mode: none`；请在沙箱命名空间部署如下 Kubernetes `NetworkPolicy` 以在网络层强制阻断出向流量：
+2. `build_hardened_pod_manifest()` 会给沙箱 Pod 打上 `app.kubernetes.io/managed-by: lego-rl` 与 `lego-rl.io/network-mode: none | egress_proxy` 标签；在集群启动前请直接应用仓库提供的完整隔离清单 [`examples/recipes/k8s_sandbox_network_policy.yaml`](../../examples/recipes/k8s_sandbox_network_policy.yaml)（同时包含 `Namespace`、`gvisor` `RuntimeClass`、`network-mode: none` 全禁 `Ingress/Egress` 以及 `egress_proxy` 封禁私网与 `169.254.169.254` 的 `NetworkPolicy`）：
 
-```yaml
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: lego-rl-default-deny-egress
-  namespace: lego-rl-sandboxes
-spec:
-  podSelector:
-    matchLabels:
-      lego-rl.io/network-mode: "none"
-  policyTypes:
-    - Egress
-  egress: []
+```bash
+kubectl apply -f examples/recipes/k8s_sandbox_network_policy.yaml
 ```
