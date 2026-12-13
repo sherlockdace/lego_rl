@@ -36,6 +36,28 @@ async def test_check_data_verl_row(tmp_path: Path) -> None:
     assert exit_ok == 0
 
 
+async def test_check_data_null_uid_and_row_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Record IDs reaching the verl converter for a limited scan of rows in tmp_path."""
+    from lego_rl.adapters.verl import dataset
+
+    path = tmp_path / "rows.jsonl"
+    path.write_text('{"prompt":"x","uid":null}\n{"prompt":"y"}', encoding="utf-8")
+    convert = dataset.prompt_dict_to_task_spec
+    ids = []
+
+    def record(row):
+        """Convert row and capture the resulting task ID."""
+        task = convert(row)
+        ids.append(task.task_id)
+        return task
+
+    monkeypatch.setattr(dataset, "prompt_dict_to_task_spec", record)
+    await check_datasets([path], adapter="verl", max_rows=1)
+    assert ids == ["row-0"]
+    report = await check_datasets([path], max_rows=0)
+    assert [error.code for error in report.errors] == ["invalid_max_rows"]
+
+
 async def test_check_data_reports_adapter_contract_errors(tmp_path: Path) -> None:
     """Check queue and routing failures plus empty reset warnings for rows under tmp_path."""
     bad_jsonl = tmp_path / "bad.jsonl"

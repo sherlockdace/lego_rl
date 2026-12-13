@@ -43,9 +43,9 @@ uv run python examples/environments/python_bugfix/env.py --mode serve --port 810
 # 5. 运行跨多域通用离线评测脚本
 uv run python -m examples.recipes.eval_openai_api
 
-# 6. 上 GPU 训练前 1 秒静态预检数据集、配置与 env.reset() 干跑
+# 6. 用原始 JSONL 对应的转换器预检数据集并干跑 env.reset()
 uv run lego-rl check-data examples/environments/python_bugfix/data/example.jsonl \
-  --config examples/environments/python_bugfix/configs/verl_grpo.yaml
+  --adapter native --config examples/environments/python_bugfix/configs/eval.yaml
 ```
 
 ---

@@ -22,7 +22,7 @@ def rollout_options(node: Any, path: str) -> tuple[dict[str, Any], dict[str, Any
         raise ValueError(f"{path}: unknown rollout settings {sorted(unknown)}")
     shared = {k: v for k, v in raw.items() if k in _SHARED}
     group = {k: v for k, v in raw.items() if k in _GROUP}
-    sampling = {k: cast(raw[k]) for k, cast in _SAMPLING.items() if k in raw}
+    sampling = {k: cast(raw[k]) for k, cast in _SAMPLING.items() if raw.get(k) is not None}
     if raw.get("sampling_params") is not None:
         sampling.update(config_dict(raw["sampling_params"], f"{path}.sampling_params"))
     group["sampling_params"] = sampling

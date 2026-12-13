@@ -66,7 +66,7 @@ def _unwrap_value(value: Any) -> Any:
 
 
 def _extract_prompt_items(batch: Any) -> tuple[list[dict[str, Any]], bool]:
-    """Unpack a ``verl`` ``TensorDict`` or plain list of prompt dicts."""
+    """Return prompt copies and a validation flag without mutating the incoming batch."""
     if isinstance(batch, Sequence) and not isinstance(batch, (str, bytes)):
         items = [dict(item) for item in batch]
         validate = False
@@ -84,7 +84,6 @@ def _extract_prompt_items(batch: Any) -> tuple[list[dict[str, Any]], bool]:
             validate = bool(raw_val[0]) if len(raw_val) > 0 else False
         else:
             validate = bool(raw_val)
-        batch.pop("validate", None)
     else:
         validate = False
 
@@ -93,13 +92,8 @@ def _extract_prompt_items(batch: Any) -> tuple[list[dict[str, Any]], bool]:
     for i in range(n):
         row: dict[str, Any] = {}
         for k, v in batch.items():
-            v_type = type(v).__name__
-            if v_type == "NonTensorData":
-                row[k] = v.data
-            elif v_type == "NonTensorStack":
-                row[k] = _unwrap_value(v[i])
-            else:
-                row[k] = _unwrap_value(v[i])
+            if k != "validate":
+                row[k] = v.data if type(v).__name__ == "NonTensorData" else _unwrap_value(v[i])
         items.append(row)
     return items, validate
 
@@ -425,11 +419,14 @@ class LegoAgentLoopManager:
         return create_verl_workers(config, llm_client)
 
     def _split_chunks(self, prompts: Any) -> list[Any]:
+        """Split prompts into nonempty batches for available workers."""
         num_workers = len(self.workers)
         if hasattr(prompts, "chunk"):
-            return list(prompts.chunk(num_workers))
+            if len(prompts) == 0:
+                return []
+            return [chunk for chunk in prompts.chunk(num_workers) if len(chunk)]
         items = list(prompts)
-        return [items[i::num_workers] for i in range(num_workers) if items[i::num_workers]]
+        return [items[i::num_workers] for i in range(min(num_workers, len(items)))]
 
     def generate_sequences(self, prompts: Any) -> None:
         """Submit prompts round-robin. Surface Ray dispatch errors on the next submission or wait_all."""

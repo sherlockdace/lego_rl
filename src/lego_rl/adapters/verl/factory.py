@@ -38,6 +38,7 @@ from lego_rl.adapters.verl.tq_backend import (
 )
 from lego_rl.bridge.environment_config import (
     build_env_registry_from_lego_config,
+    close_after_init_failure,
     configured_task_converter,
 )
 from lego_rl.bridge.packer import TrajectoryPacker
@@ -63,7 +64,6 @@ def _create_single_worker(
         config, train_cfg, val_cfg
     )
     task_converter = configured_task_converter(lego_cfg) or prompt_dict_to_task_spec
-    registry, default_env_name = build_env_registry_from_lego_config(lego_cfg)
 
     model_cfg = cfg_get(cfg_get(config, "actor_rollout_ref"), "model")
     rollout_cfg = cfg_get(cfg_get(config, "actor_rollout_ref"), "rollout")
@@ -141,24 +141,29 @@ def _create_single_worker(
     rollout_logger = RolloutJsonlLogger(debug_cfg) if debug_cfg.enabled else None
     backend = tq_backend if tq_backend is not None else VerlTransferQueueBackend()
 
-    return LegoRolloutWorker(
-        policy_client=policy_client,
-        task_spec_converter=task_converter,
-        tokenizer=resolved_tokenizer,
-        tq_backend=backend,
-        rollout_config=train_cfg,
-        val_rollout_config=val_cfg,
-        domain_rollout_configs=domain_train_cfgs,
-        domain_val_rollout_configs=domain_val_cfgs,
-        env_registry=registry,
-        owns_env_registry=True,
-        default_env_name=default_env_name,
-        provenance_store=prov_store,
-        tool_parser=fallback_tool_parser,
-        packer=packer,
-        converter=VerlTrajectoryConverter(place_step_rewards=place_step_rewards),
-        rollout_logger=rollout_logger,
-    )
+    registry, default_env_name = build_env_registry_from_lego_config(lego_cfg)
+    try:
+        return LegoRolloutWorker(
+            policy_client=policy_client,
+            task_spec_converter=task_converter,
+            tokenizer=resolved_tokenizer,
+            tq_backend=backend,
+            rollout_config=train_cfg,
+            val_rollout_config=val_cfg,
+            domain_rollout_configs=domain_train_cfgs,
+            domain_val_rollout_configs=domain_val_cfgs,
+            env_registry=registry,
+            owns_env_registry=True,
+            default_env_name=default_env_name,
+            provenance_store=prov_store,
+            tool_parser=fallback_tool_parser,
+            packer=packer,
+            converter=VerlTrajectoryConverter(place_step_rewards=place_step_rewards),
+            rollout_logger=rollout_logger,
+        )
+    except BaseException:
+        close_after_init_failure(registry.aclose())
+        raise
 
 
 class _RayLegoRolloutWorkerImpl:
@@ -215,10 +220,15 @@ def create_verl_workers(
             use_ray = False
 
     if not use_ray:
-        return [
-            _create_single_worker(config, llm_client, tq_backend=tq_backend, tokenizer=tokenizer)
-            for _ in range(num_workers)
-        ]
+        local_workers = []
+        try:
+            for _ in range(num_workers):
+                local_workers.append(_create_single_worker(config, llm_client, tq_backend=tq_backend, tokenizer=tokenizer))
+        except BaseException:
+            for worker in local_workers:
+                close_after_init_failure(worker.aclose())
+            raise
+        return local_workers
 
     import ray  # type: ignore[import-not-found]
 

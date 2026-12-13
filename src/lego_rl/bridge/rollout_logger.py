@@ -19,7 +19,7 @@ import time
 from typing import Any
 
 import anyio
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from lego_rl.bridge.packer import TrajectoryPacker
 from lego_rl.env.protocol import RewardResult, TaskSpec, TrajectorySummary
@@ -77,6 +77,8 @@ def _json_default(obj: Any) -> Any:
 
 class RolloutDebugConfig(BaseModel):
     """Configuration for opt-in sampled rollout JSONL dumping (``lego_rl.debug``)."""
+
+    model_config = ConfigDict(extra="forbid")
 
     dump_jsonl_dir: str | None = None
     file_path: str | None = None

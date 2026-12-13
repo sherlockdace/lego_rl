@@ -21,7 +21,7 @@ from lego_rl.bridge.environment_config import (
     configured_task_converter,
     convert_task_row,
 )
-from lego_rl.bridge.policy_client import AbstractPolicyClient
+from lego_rl.bridge.policy_client import AbstractPolicyClient, HermesToolParser, ToolParser
 from lego_rl.bridge.rollout_config import build_eval_rollout_configs
 from lego_rl.bridge.rollout_logger import RolloutDebugConfig, RolloutJsonlLogger
 from lego_rl.bridge.token_builder import (
@@ -130,12 +130,23 @@ class EvalRunner:
         )
 
 
+def eval_tool_parser(lego_cfg: Any) -> ToolParser | None:
+    """Resolve the optional standalone text parser in lego_cfg, rejecting unsupported names."""
+    name = cfg_get(lego_cfg, "tool_parser")
+    if name is None:
+        return None
+    if name == "hermes":
+        return HermesToolParser()
+    raise ValueError(f"Unknown standalone tool_parser {name!r}. Use 'hermes' or supply a parser object.")
+
+
 async def evaluate_from_config(
     lego_cfg: Any,
     rows: Sequence[TaskSpec | Mapping[str, Any]],
     policy_client: AbstractPolicyClient,
     *,
     tokenizer: ConversationTokenBuilder | TokenizerProtocol | None = None,
+    tool_parser: ToolParser | None = None,
     max_concurrency: int = 16,
 ) -> EvalReport:
     """Run standalone evaluation from the lego_rl node and return per-task results.
@@ -143,8 +154,10 @@ async def evaluate_from_config(
     Convert raw rows with the configured converter or native schema. TaskSpec inputs
     bypass conversion. The caller owns policy_client. For exact token budgets supply
     its tokenizer, otherwise text evaluation uses UTF-8 bytes. Limit concurrent
-    groups with max_concurrency.
+    groups with max_concurrency. An explicit tool_parser overrides the configured text parser.
     """
+    if tool_parser is None:
+        tool_parser = eval_tool_parser(lego_cfg)
     convert = configured_task_converter(lego_cfg)
     tasks = [
         row if isinstance(row, TaskSpec) else convert_task_row(row, convert, row_idx=index)
@@ -159,6 +172,7 @@ async def evaluate_from_config(
         coordinator = GroupRolloutCoordinator(
             policy_client,
             tokenizer if tokenizer is not None else SimpleUTF8TokenBuilder(),
+            tool_parser=tool_parser,
             rollout_logger=RolloutJsonlLogger(debug) if debug.enabled else None,
         )
         cleanup.push_async_callback(coordinator.aclose)

@@ -34,6 +34,7 @@ from lego_rl.bridge.environment_config import (
     configured_task_converter,
     convert_task_row,
 )
+from lego_rl.bridge.eval_runner import eval_tool_parser
 from lego_rl.bridge.harness_runner import HarnessEnvironment
 from lego_rl.bridge.rollout_config import build_eval_rollout_configs
 from lego_rl.bridge.rollout_logger import RolloutDebugConfig
@@ -148,6 +149,8 @@ def apply_dot_overrides(config: dict[str, Any], overrides: Sequence[str]) -> dic
 
 def load_dataset_rows(path: str | Path, *, max_rows: int | None = None) -> list[dict[str, Any]]:
     """Load dataset rows from ``.parquet`` / ``.pq``, ``.jsonl`` / ``.ndjson``, or ``.json``."""
+    if max_rows is not None and max_rows <= 0:
+        raise ValueError("max_rows must be positive.")
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"Dataset file not found: {p}")
@@ -161,10 +164,15 @@ def load_dataset_rows(path: str | Path, *, max_rows: int | None = None) -> list[
                 f"Reading Parquet file '{p}' requires `pyarrow` "
                 "(included with `verl`, or install via `uv add --dev pyarrow`)."
             ) from exc
-        table = pq.read_table(str(p))
-        if max_rows is not None:
-            table = table.slice(0, max_rows)
-        return list(table.to_pylist())
+        if max_rows is None:
+            return pq.read_table(str(p)).to_pylist()
+        sample = []
+        with pq.ParquetFile(str(p)) as dataset:
+            for batch in dataset.iter_batches(batch_size=min(max_rows, 65536)):
+                sample.extend(batch.slice(0, max_rows - len(sample)).to_pylist())
+                if len(sample) == max_rows:
+                    break
+        return sample
 
     if suffix in (".jsonl", ".ndjson"):
         rows: list[dict[str, Any]] = []
@@ -240,6 +248,7 @@ def _validate_config_and_registry(
                 report.issues.append(CheckIssue("error", code, message))
         elif lego is not None:
             build_eval_rollout_configs(lego)
+            eval_tool_parser(lego)
             RolloutDebugConfig.model_validate(lego.get("debug") or {})
     except Exception as exc:
         report.issues.append(
@@ -305,7 +314,8 @@ def _scan_dataset_file(
         if uses_verl:
             for code, message in validate_row_uid(row, seen_uids):
                 report.issues.append(CheckIssue("error", code, message, file=file_str, row=idx))
-            row = {"uid": f"row-{idx}", **row}
+            if row.get("uid") is None:
+                row = {**row, "uid": f"row-{idx}"}
 
         try:
             task = convert_task_row(row, task_converter, row_idx=idx)
@@ -385,6 +395,9 @@ async def check_datasets(
     samples per domain (zero disables resets). Close created environments and pools.
     """
     report = DatasetCheckReport()
+    if max_rows is not None and max_rows <= 0:
+        report.issues.append(CheckIssue("error", "invalid_max_rows", "max_rows must be positive."))
+        return report
     cfg_dict: dict[str, Any] = dict(config) if config is not None else {}
     if adapter not in ("auto", "native", "verl"):
         raise ValueError(f"Unknown adapter {adapter!r}.")

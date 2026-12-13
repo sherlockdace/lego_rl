@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
-from collections.abc import Callable, Mapping
+import logging
+from collections.abc import Callable, Coroutine, Mapping
 from functools import partial
 from typing import Any
 
@@ -21,9 +23,27 @@ from lego_rl.env.protocol import DefaultEnvGroupBuilder, EnvGroupBuilder, TaskSp
 from lego_rl.env.registry import EnvRegistry
 from lego_rl.env.server import RemoteEnvGroupBuilder
 from lego_rl.sandbox.config import build_sandbox_provider
-from lego_rl.sandbox.spi import SandboxSpec
+from lego_rl.sandbox.spi import SandboxProvider, SandboxSpec
 
 _BOOL = TypeAdapter(bool)
+_TOP_KEYS = {
+    "environment", "environments", "sandbox", "verify_sandbox", "task_spec_converter",
+    "tool_parser", "worker_factory", "rollout", "provenance", "debug",
+}
+_PROVENANCE_KEYS = {"record_rollout_logprobs", "record_sampling_logprobs", "record_stability_info", "ttl_s"}
+_FACTORY_KEYS = {"factory", "kwargs", "sandbox", "verify_sandbox"}
+_HARNESS_KEYS = {
+    "harness", "kwargs", "sandbox", "verify_sandbox", "proxy_host", "proxy_port",
+    "use_tcp_server", "enforce_sampling_params", "model_name",
+}
+_MODE_OPTIONS = {
+    "custom": _FACTORY_KEYS,
+    "custom_group": _FACTORY_KEYS,
+    "harness": _HARNESS_KEYS,
+    "remote_http": {"endpoint", "timeout_s", "lease_ttl_s", "use_task_id_only"},
+}
+_PENDING_CLEANUP: set[asyncio.Task[None]] = set()
+_ProviderResolver = Callable[[Any, str], SandboxProvider | None]
 _TASK_SPEC_CORE_KEYS = frozenset(TaskSpec.model_fields)
 
 
@@ -132,41 +152,39 @@ def _environment_mode(env: Any) -> str:
         raise ValueError(f"Unsupported environment type {mode!r}. Choose one of {list(required)}.")
     if selectors != [required[mode]]:
         raise ValueError(f"{mode} requires only {required[mode]} as selector, got {selectors}.")
+    unknown = config_dict(env, "environment").keys() - _MODE_OPTIONS[mode] - {"type", "domain", "rollout"}
+    if unknown:
+        raise ValueError(f"Unknown {mode} environment settings: {sorted(unknown)}")
     return mode
 
 
-def _factory_call(env: Any, lego_cfg: Any, registry: EnvRegistry, key: str) -> partial:
-    """Bind env's factory at key with kwargs and providers inherited from lego_cfg.
+def _factory_call(env: Any, provider_for: _ProviderResolver, key: str) -> partial:
+    """Bind env's factory at key using provider_for to resolve its declared sandbox arguments.
 
-    Return a zero-argument callable. Register owned providers with registry and
-    raise on missing or unexpected arguments before starting any episodes.
+    Return a zero-argument callable and raise on missing or unexpected arguments before starting any episodes.
     """
     target = import_symbol(cfg_get(env, key))
     if inspect.iscoroutinefunction(target):
         raise ValueError(f"{key} must be a synchronous factory.")
     signature = inspect.signature(target)
     kwargs = config_dict(cfg_get(env, "kwargs", {}), "kwargs")
-    sandbox = cfg_get(env, "sandbox", cfg_get(lego_cfg, "sandbox"))
-    verify = cfg_get(env, "verify_sandbox", cfg_get(lego_cfg, "verify_sandbox"))
-    for name, settings in (("sandbox_provider", sandbox), ("verify_provider", verify)):
+    for name, section in (("sandbox_provider", "sandbox"), ("verify_provider", "verify_sandbox")):
         if name not in signature.parameters or name in kwargs:
             continue
-        if name == "verify_provider" and settings is None:
+        provider = provider_for(env, section)
+        if name == "verify_provider" and provider is None:
             if "sandbox_provider" in kwargs:
                 kwargs[name] = kwargs["sandbox_provider"]
                 continue
-            settings = sandbox
-        if settings is not None:
-            provider = build_sandbox_provider(settings)
-            if hasattr(provider, "aclose"):
-                registry.register_cleanup(provider.aclose)
+            provider = provider_for(env, "sandbox")
+        if provider is not None:
             kwargs[name] = provider
     signature.bind(**kwargs)
     return partial(target, **kwargs)
 
 
-def _build_group_builder(env: Any, lego_cfg: Any, registry: EnvRegistry) -> EnvGroupBuilder:
-    """Resolve env with defaults from lego_cfg and register shared resources on registry.
+def _build_group_builder(env: Any, provider_for: _ProviderResolver) -> EnvGroupBuilder:
+    """Resolve env with sandbox injection supplied by provider_for.
 
     Return a reusable builder that creates fresh environments for each episode.
     """
@@ -179,7 +197,7 @@ def _build_group_builder(env: Any, lego_cfg: Any, registry: EnvRegistry) -> EnvG
             use_task_id_only=_BOOL.validate_python(cfg_get(env, "use_task_id_only", False)),
         )
     if mode == "harness":
-        make_harness = _factory_call(env, lego_cfg, registry, "harness")
+        make_harness = _factory_call(env, provider_for, "harness")
         options = {
             "enforce_sampling_params": _BOOL.validate_python(cfg_get(env, "enforce_sampling_params", True)),
             "use_tcp_server": _BOOL.validate_python(cfg_get(env, "use_tcp_server", True)),
@@ -189,13 +207,32 @@ def _build_group_builder(env: Any, lego_cfg: Any, registry: EnvRegistry) -> EnvG
         }
         return DefaultEnvGroupBuilder(lambda: HarnessEnvironment(make_harness(), **options))
 
-    factory = _factory_call(env, lego_cfg, registry, "factory")
+    factory = _factory_call(env, provider_for, "factory")
     if mode == "custom":
         return DefaultEnvGroupBuilder(factory)
     builder = factory()
     if not all(callable(getattr(builder, name, None)) for name in ("make_envs", "compute_group_rewards")):
         raise TypeError("custom_group factory must return an EnvGroupBuilder.")
     return builder
+
+
+def close_after_init_failure(cleanup: Coroutine[Any, Any, None]) -> None:
+    """Run cleanup after a synchronous constructor fails, scheduling it on the active loop if present."""
+    async def rollback() -> None:
+        """Preserve the original initialization error if cleanup also fails."""
+        try:
+            await cleanup
+        except Exception:
+            logging.getLogger(__name__).exception("Error rolling back environment initialization")
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(rollback())
+    else:
+        job = loop.create_task(rollback())
+        _PENDING_CLEANUP.add(job)
+        job.add_done_callback(_PENDING_CLEANUP.discard)
 
 
 def build_env_registry_from_lego_config(
@@ -209,20 +246,50 @@ def build_env_registry_from_lego_config(
     ValueError during construction. Otherwise create one. Call registry.aclose()
     to close configured builders and injected providers.
     """
+    if lego_cfg is not None:
+        unknown = config_dict(lego_cfg, "lego_rl").keys() - _TOP_KEYS
+        if unknown:
+            raise ValueError(f"Unknown lego_rl settings: {sorted(unknown)}")
+        provenance = config_dict(cfg_get(lego_cfg, "provenance", {}), "lego_rl.provenance")
+        unknown = provenance.keys() - _PROVENANCE_KEYS
+        if unknown:
+            raise ValueError(f"Unknown lego_rl.provenance settings: {sorted(unknown)}")
     entries = environment_entries(lego_cfg)
     if not entries:
         raise ValueError(
             "config.lego_rl must configure at least one environment under "
             "`lego_rl.environment` or `lego_rl.environments`."
         )
+    owned = registry is None
     if registry is None:
         registry = EnvRegistry()
+    shared: dict[str, SandboxProvider] = {}
+
+    def provider_for(env: Any, key: str) -> SandboxProvider | None:
+        """Use env's explicit key privately or lazily share the corresponding top-level provider."""
+        settings = cfg_get(env, key)
+        inherited = settings is None
+        if inherited:
+            if key in shared:
+                return shared[key]
+            settings = cfg_get(lego_cfg, key)
+        if settings is None:
+            return None
+        provider = build_sandbox_provider(settings)
+        if hasattr(provider, "aclose"):
+            registry.register_cleanup(provider.aclose)
+        if inherited:
+            shared[key] = provider
+        return provider
+
     for domain, env in entries.items():
         try:
-            builder = _build_group_builder(env, lego_cfg, registry)
+            builder = _build_group_builder(env, provider_for)
+            if hasattr(builder, "aclose"):
+                registry.register_cleanup(builder.aclose)
+            registry.register_group_builder(domain, lambda b=builder: b)
         except Exception as exc:
+            if owned:
+                close_after_init_failure(registry.aclose())
             raise ValueError(f"Invalid environment {domain!r}: {exc}") from exc
-        if hasattr(builder, "aclose"):
-            registry.register_cleanup(builder.aclose)
-        registry.register_group_builder(domain, lambda b=builder: b)
     return registry, next(iter(entries)) if cfg_get(lego_cfg, "environment") is not None else None

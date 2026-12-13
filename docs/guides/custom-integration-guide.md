@@ -413,7 +413,7 @@ lego_rl:
       scrub_host_env: true  # 过滤宿主机敏感变量，不能替代进程隔离
 ```
 
-同一 Worker 的同一域共享注入的 Provider，逐条创建独立的环境和沙箱租约。需要不同的验证后端时，单独配置 `verify_sandbox`。未配置时，`verify_provider` 复用 `sandbox_provider`。环境在 `close()` 归还自己的租约，Provider 如需释放共享连接池可实现异步 `aclose()`。默认 Worker 和预检负责关闭它们。
+同一注册表内，继承顶层配置的各域共享 Provider，逐条创建独立的环境和沙箱租约。若要隔离某个域的资源或并发限额，在该域下单独配置 `sandbox`。需要不同的验证后端时，单独配置 `verify_sandbox`。未配置时，`verify_provider` 复用 `sandbox_provider`。环境在 `close()` 归还自己的租约，Provider 如需释放共享连接池可实现异步 `aclose()`。默认 Worker 和预检负责关闭它们。
 
 离线评测可直接复用 [eval.yaml](../../examples/environments/python_bugfix/configs/eval.yaml) 的 `lego_rl` 节点。下面的代码在异步函数内运行。调用方提供原始行列表 `rows` 或已转换的 `TaskSpec` 列表，并管理策略客户端的生命周期。
 

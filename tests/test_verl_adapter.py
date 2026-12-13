@@ -697,6 +697,7 @@ async def test_single_environment_rollout_applies_to_fallback_and_preflight(tmp_
         ({"rollout": {"max_turns": 0}}, "max_turns"),
         ({"rollout": {"max_truns": 2}}, "max_truns"),
         ({"kwargs": {"bonnus": 1}}, "bonnus"),
+        ({"endpoint": "http://local", "factory": None, "use_task_id": True}, "use_task_id"),
         ({"sandbox": {"provider": "code_pool"}}, "endpoint"),
         ({"sandbox": {"provider": "custom", "factory": "builtins:dict"}}, "SandboxProvider"),
         ({"type": "remote_http", "factory": None}, "endpoint"),
@@ -728,10 +729,12 @@ async def test_configured_provider_sharing_and_shutdown(monkeypatch: pytest.Monk
     monkeypatch.setattr(f"{__name__}.make_provider", factory, raising=False)
     lego = {
         "environment": {"factory": f"{__name__}:make_injected_env"},
+        "environments": {"other": {"factory": f"{__name__}:make_injected_env"}},
         "sandbox": {"provider": "custom", "factory": f"{__name__}:make_provider", "kwargs": {"pool": "dev"}},
     }
     registry, domain = build_env_registry_from_lego_config(lego)
     envs = await registry.create_group_builder(domain).make_envs(TaskSpec(task_id="x", prompt=[]), 2)
+    envs.extend(await registry.create_group_builder("other").make_envs(TaskSpec(task_id="y", prompt=[]), 1))
     assert envs[0] is not envs[1]
     assert all(env.sandbox_provider is env.verify_provider is provider for env in envs)
     factory.assert_called_once_with(pool="dev")

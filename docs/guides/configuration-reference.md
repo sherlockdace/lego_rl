@@ -10,13 +10,15 @@
 | --- | --- |
 | `evaluate_from_config(lego_cfg, rows, policy_client, max_concurrency=16)` | 只传 `lego_rl` 的内容。并发数为正整数，控制同时推进的任务组数，作为函数参数传入。 |
 | `lego-rl check-data --config file.yaml` | 读取包含 `lego_rl` 的完整文件。默认只抽样重置每个域的一个本地环境。 |
-| 可选的 verl 适配器 | 读取上游完整配置，适配器专属项包括 `worker_factory`、`tool_parser`、`provenance` 和全局 `rollout.place_step_rewards`。 |
+| 可选的 verl 适配器 | 读取上游完整配置，适配器专属项包括 `worker_factory`、`provenance` 和全局 `rollout.place_step_rewards`。 |
 
-同域的环境实例共享注入的 Provider。单条轨迹单独申请租约。远程环境由 HTTP 服务管理，服务容量与客户端并发数分别设置。见[并发与资源](../architecture/02-system-architecture.md)。
+同一注册表中，继承顶层 `sandbox` 的域共享一个 Provider 和并发限额。域内覆盖使用独立实例。`verify_sandbox` 遵循相同规则。单条轨迹单独申请租约。远程环境由 HTTP 服务管理，服务容量与客户端并发数分别设置。见[并发与资源](../architecture/02-system-architecture.md)。
 
 ## 2. `lego_rl` 全量配置参数参考
 
 在 `verl` V1 中，`lego_rl` 作为顶层配置节点使用（命令行覆盖时需带 Hydra `+` 前缀，如 `+lego_rl.rollout.max_turns=8`）。
+
+预检和默认运行入口会拒绝 `lego_rl` 顶层、环境、`provenance` 和 `debug` 中的未知字段。自定义工厂参数放入 `kwargs`，模型专用采样选项放入 `rollout.sampling_params`。`rollout.temperature`、`top_p`、`top_k` 设为 `null` 时保留继承值或客户端默认值。
 
 ### 2.1 顶层参数
 
@@ -24,7 +26,7 @@
 | :--- | :--- | :--- | :--- |
 | `lego_rl.task_spec_converter` | `str \| null` | `null` | 可选的同步转换函数路径。预检和 Worker 均以一个行字典调用它，返回 `TaskSpec` 后再路由。适用于自定义数据字段。 |
 | `lego_rl.worker_factory` | `str` | `lego_rl.adapters.verl.factory.create_verl_workers` | 创建 Ray/本地 `LegoRolloutWorker` 的工厂函数全限定路径，通常无需修改。 |
-| `lego_rl.tool_parser` | `str \| null` | 未设置时回退到 `actor_rollout_ref.rollout.multi_turn.format` | 复用 `verl` 内置的 ToolParser 名称（如 `hermes`、`qwen3_coder`、`deepseek`）。**多域自适应门控**：当某个具体环境在 `reset()` 时返回空工具列表 `tools=[]`（或 `LocalHarnessProxy` 收到 `tool_choice="none"`）时，`EpisodeRunner` 与 `VerlPolicyClient` 会**自动在本轮跳过 `stop_token_ids` 注入与工具解析**，因此有工具环境（如 SWE / 工具数学）与无工具环境（如纯数学 CoT / DeepCoder）可零冲突共用同一个 Worker；若整场训练完全不用 tool calling，亦可直接设为 `null`。 |
+| `lego_rl.tool_parser` | `str \| null` | 独立评测默认关闭，verl 默认继承 `actor_rollout_ref.rollout.multi_turn.format` | 独立评测支持 `hermes` 解析文本中的 `<tool_call>`，也可以向 `evaluate_from_config` 传入 `tool_parser=` 对象覆盖配置。已有结构化工具调用时优先使用它。verl 适配器可使用上游解析器，如 `qwen3_coder`。无工具环境跳过解析。 |
 
 ---
 
@@ -68,7 +70,7 @@ uv run lego-rl check-data examples/environments/python_bugfix/data/example.jsonl
 
 ```yaml
 lego_rl:
-  tool_parser: qwen3_coder
+  tool_parser: hermes
   environments:
     math_with_calc:
       factory: examples.environments.calculator_math.env:create_env
@@ -194,7 +196,7 @@ uv run lego-rl check-data examples/environments/python_bugfix/data/example.jsonl
 - 省略位置参数 `files` 时，自动从 `--config` 的 `data.train_files` 与 `data.val_files` 读取数据路径；
 - `-c / --config`：指定 YAML/JSON 配置；`-s / --set KEY=VALUE`（可重复，亦支持直接在位置参数写 `+key=val`）注入 Hydra 风格覆盖；
 - `--dry-run-reset N`：每个域抽样执行真实 `env.reset()` + `close()` 的样本数（默认 `1`，传 `0` 关闭干跑）；
-- `--max-rows N`：限制每个文件最多扫描的行数（当前 Parquet 路径会先加载整表）；
+- `--max-rows N` 要求正整数，限制每个文件的扫描行数。Parquet 按批读取，取够即停。
 - `--json`：输出机器可读的 JSON 校验报告（适合接入 CI）；`uv run lego-rl --version` 打印版本号。
 
 ### 3.2 Parquet 列映射契约与单样本 `SandboxSpec` 字段

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import sys
@@ -91,10 +92,24 @@ async def test_eval_resolves_each_domain_without_training_config() -> None:
         await evaluate_from_config(lego, [*tasks, TaskSpec(task_id="x", domain="unknown", prompt=[])], client)
 
 
+async def test_standalone_hermes_tool_call() -> None:
+    """Complete a calculator task using a textual tool call and default sampling parameters."""
+    cfg = {
+        "environment": {"factory": "examples.environments.calculator_math.env:create_env"},
+        "tool_parser": "hermes",
+        "rollout": {"temperature": None, "top_k": None},
+    }
+    call = '<tool_call>{"name":"calculate","arguments":{"expression":"2+2"}}</tool_call>'
+    policy = MockPolicyClient(lambda req, turn: MockTurnScript(text=call if turn == 0 else "ANSWER: 4"))
+    report = await evaluate_from_config(cfg, [{"prompt": "2+2?", "ground_truth": {"answer": 4}}], policy)
+    assert report.avg_turns == 2 and report.metrics["reward/mean"] == 1
+
+
 async def test_eval_custom_converter_and_owned_cleanup(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Track a provider via monkeypatch in evaluation and preflight of data from tmp_path."""
     from unittest.mock import AsyncMock
 
+    from lego_rl.bridge.environment_config import build_env_registry_from_lego_config
     from lego_rl.cli import check_datasets
     from lego_rl.sandbox import LocalSubprocessSandboxProvider, SandboxProvider
 
@@ -124,6 +139,11 @@ async def test_eval_custom_converter_and_owned_cleanup(monkeypatch: pytest.Monke
     provider.aclose.reset_mock()
     with pytest.raises(ValueError, match="bad"):
         await evaluate_from_config(cfg, [], policy)
+    provider.aclose.assert_awaited_once()
+    provider.aclose.reset_mock()
+    with pytest.raises(ValueError, match="bad"):
+        build_env_registry_from_lego_config(cfg)
+    await asyncio.sleep(0)
     provider.aclose.assert_awaited_once()
     provider.aclose.reset_mock()
     path = tmp_path / "questions.jsonl"
