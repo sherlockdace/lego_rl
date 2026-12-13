@@ -607,3 +607,54 @@ async def test_code_pool_accepts_execution_results(body: dict, expected: int) ->
     async with httpx.AsyncClient(transport=transport) as client:
         pool = StatelessCodePoolProvider("http://pool.test", http_client=client)
         assert (await pool.run_code("pass")).exit_code == expected
+
+
+async def test_warm_pool_admission_does_not_wait_for_expired_command(tmp_path: Path) -> None:
+    """Allow another lease under tmp_path while an expired command still holds its own lock."""
+    now = [0.0]
+    running, finish = asyncio.Event(), asyncio.Event()
+
+    class SlowBackend(LocalSubprocessSandboxProvider):
+        async def exec(self, *args, **kwargs):
+            """Run the command in args with kwargs and hold the result until finish is set."""
+            result = await super().exec(*args, **kwargs)
+            running.set()
+            await finish.wait()
+            return result
+
+    backing = SlowBackend(base_dir=tmp_path, clock=lambda: now[0])
+    broker = WarmPoolBroker(backing, max_active_sandboxes=2, clock=lambda: now[0])
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=broker.app), base_url="http://wp") as http:
+        client = WarmPoolSandboxProvider("http://wp", http_client=http)
+        first = await client.acquire(SandboxSpec(lease_ttl_s=10))
+        command = asyncio.create_task(client.exec(first, "true"))
+        try:
+            await asyncio.wait_for(running.wait(), 2)
+            now[0] += 11
+            second = await asyncio.wait_for(client.acquire(SandboxSpec()), 1)
+            await client.release(second)
+        finally:
+            finish.set()
+            await command
+            await broker.reap_expired()
+            await broker.shutdown()
+    assert backing.active_count == 0
+
+
+async def test_warm_pool_bounds_standbys_across_concurrent_specs(tmp_path: Path) -> None:
+    """Bound simultaneous starts and ready leases under tmp_path, then reuse a freed slot."""
+    backing = LocalSubprocessSandboxProvider(base_dir=tmp_path)
+    broker = WarmPoolBroker(backing, max_active_sandboxes=2)
+    specs = [SandboxSpec(image=f"img-{i}") for i in range(8)]
+    try:
+        added = await asyncio.gather(*(broker.prefetch_images([spec]) for spec in specs))
+        assert sum(added) == broker.standby_count == backing.active_count == 2
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=broker.app), base_url="http://wp") as http:
+            client = WarmPoolSandboxProvider("http://wp", http_client=http)
+            handle = await client.acquire(specs[added.index(1)])
+            assert await broker.prewarm_image("extra", count=10) == 1
+            await client.release(handle)
+            assert broker.standby_count == backing.active_count == 2
+    finally:
+        await broker.shutdown()
+    assert backing.active_count == 0

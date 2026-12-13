@@ -17,12 +17,13 @@ import binascii
 import logging
 import time
 import uuid
-from collections import defaultdict, deque
+from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
+from weakref import WeakValueDictionary
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
@@ -126,16 +127,19 @@ class WarmPoolBroker:
         backend: SandboxProvider,
         *,
         max_active_sandboxes: int = 256,
+        max_standby_sandboxes: int | None = None,
         warm_pool_targets: dict[str, int] | None = None,
         reaper_interval_s: float = 5.0,
         prewarm_concurrency: int = 8,
         warm_lease_ttl_s: float = SandboxSpec().lease_ttl_s,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        """Wrap backend and reserve warm_pool_targets counts by image.
+        """Wrap backend and maintain warm_pool_targets counts by image.
 
         Limit active leases to max_active_sandboxes and concurrent warm starts to
-        prewarm_concurrency. Use clock (Unix seconds) for expiry. Every reaper_interval_s
+        prewarm_concurrency. Cap ready and starting leases at max_standby_sandboxes
+        (by default the larger of active capacity and the sum of configured targets).
+        Use clock (Unix seconds) for expiry. Every reaper_interval_s
         seconds refresh targets for a borrower lifetime of warm_lease_ttl_s seconds.
         """
         if max_active_sandboxes <= 0:
@@ -146,10 +150,17 @@ class WarmPoolBroker:
         self._backend = backend
         self._max_active = max_active_sandboxes
         self._warm_targets: dict[str, int] = dict(warm_pool_targets or {})
+        targets = sum(max(0, count) for count in self._warm_targets.values())
+        if max_standby_sandboxes is None:
+            max_standby_sandboxes = max(max_active_sandboxes, targets)
+        if max_standby_sandboxes < targets:
+            raise ValueError(f"max_standby_sandboxes must cover warm_pool_targets ({targets})")
+        self._max_standby = max_standby_sandboxes
+        self._inflight_standbys = 0
         self._reaper_interval_s = reaper_interval_s
         self._standby_spec = SandboxSpec(lease_ttl_s=2 * warm_lease_ttl_s)
         self._prewarm_slots = asyncio.Semaphore(prewarm_concurrency)
-        self._prewarm_locks = defaultdict(asyncio.Lock)
+        self._prewarm_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._clock = clock
 
         self._active: dict[str, _LeasedSandbox] = {}
@@ -166,6 +177,11 @@ class WarmPoolBroker:
     def standby_count(self) -> int:
         return sum(len(q) for q in self._warm_pools.values())
 
+    @property
+    def _standby_capacity(self) -> int:
+        """Return unreserved standby slots across all images and task specifications."""
+        return self._max_standby - self.standby_count - self._inflight_standbys
+
     async def prewarm_image(
         self,
         image: str,
@@ -173,31 +189,41 @@ class WarmPoolBroker:
         *,
         base_spec: SandboxSpec | None = None,
     ) -> int:
-        """Return the number of standbys added to reach count for image.
+        """Return the number added towards count for image, subject to available capacity.
 
         An explicit base_spec sets the backend's full lifetime. Reserve half
         for the borrower, the other half for waiting in the pool.
         """
         spec = (base_spec or self._standby_spec).model_copy(update={"image": image})
-        async with self._prewarm_locks[spec.image]:
-            pool = self._warm_pools.setdefault(spec.image, deque())
+        async with self._prewarm_locks.setdefault(image, asyncio.Lock()):
             deadline = self._clock() + spec.lease_ttl_s / 2
-            await self._discard_standbys(pool, deadline, spec)
+            await self._discard_standbys(image, deadline, spec)
+            pool = self._warm_pools.get(image, ())
             ready = sum(self._is_warm_spec_compatible(other, spec) for _, other in pool)
-            if ready >= count:
+            needed = min(count - ready, self._standby_capacity)
+            if needed <= 0:
                 return 0
 
+            # Reserve before creating tasks so concurrent images cannot queue the same slots.
+            self._inflight_standbys += needed
+            added = 0
+
             async def start() -> None:
-                """Register one backend lease as soon as it becomes available."""
+                """Move one reservation to the ready pool when its backend lease arrives."""
+                nonlocal added
                 async with self._prewarm_slots:
                     handle = await self._backend.acquire(spec)
-                    pool.append((handle, spec))
+                    self._warm_pools.setdefault(image, deque()).append((handle, spec))
+                    added += 1
+                    self._inflight_standbys -= 1
 
-            starts = (start() for _ in range(count - ready))
-            for result in await asyncio.gather(*starts, return_exceptions=True):
-                if isinstance(result, BaseException):
-                    raise result
-            return count - ready
+            try:
+                for result in await asyncio.gather(*(start() for _ in range(needed)), return_exceptions=True):
+                    if isinstance(result, BaseException):
+                        raise result
+                return added
+            finally:
+                self._inflight_standbys -= needed - added
 
     async def prefetch_images(
         self, images: Sequence[str | SandboxSpec], *, count_per_image: int = 1, lease_ttl_s: float | None = None
@@ -243,17 +269,24 @@ class WarmPoolBroker:
         for index, (handle, spec) in enumerate(pool):
             if handle.lease_expires_at >= deadline and self._is_warm_spec_compatible(spec, req_spec):
                 del pool[index]
+                if not pool:
+                    del self._warm_pools[req_spec.image]
                 return handle
         return None
 
     async def _release_entry_unlocked(self, entry: _LeasedSandbox, *, dirty: bool) -> None:
+        """Destroy entry unless it is clean, unexpired and needed for a target. Always destroy dirty leases."""
         if entry.released:
             return
         entry.released = True
         target = self._warm_targets.get(entry.spec.image, 0)
-        pool = self._warm_pools.setdefault(entry.spec.image, deque())
-        if not dirty and len(pool) < target and entry.backend_handle.lease_expires_at > self._clock():
-            pool.append((entry.backend_handle, entry.spec))
+        if (
+            not dirty
+            and len(self._warm_pools.get(entry.spec.image, ())) < target
+            and entry.backend_handle.lease_expires_at > self._clock()
+            and self._standby_capacity > 0
+        ):
+            self._warm_pools.setdefault(entry.spec.image, deque()).append((entry.backend_handle, entry.spec))
             return
         try:
             await self._backend.release(entry.backend_handle, dirty=True)
@@ -265,11 +298,13 @@ class WarmPoolBroker:
             await self._release_entry_unlocked(entry, dirty=dirty)
 
     async def _discard_standbys(
-        self, pool: deque[tuple[SandboxHandle, SandboxSpec]], deadline: float, spec: SandboxSpec | None = None
+        self, image: str, deadline: float, spec: SandboxSpec | None = None
     ) -> None:
-        """Release entries in pool that expire before deadline for spec, or all expired entries without spec."""
+        """Release standbys for image expiring before deadline for spec, or all expired if spec is omitted."""
+        pool = self._warm_pools.get(image)
+        if not pool:
+            return
         stale = []
-        # Keep the same queue object while backend acquisition is in flight.
         for _ in range(len(pool)):
             handle, other = pool.popleft()
             if spec is None:
@@ -280,6 +315,8 @@ class WarmPoolBroker:
                 stale.append(handle)
             else:
                 pool.append((handle, other))
+        if not pool:
+            del self._warm_pools[image]
         for handle in stale:
             try:
                 await self._backend.release(handle, dirty=True)
@@ -287,7 +324,7 @@ class WarmPoolBroker:
                 logger.exception("Error releasing standby sandbox '%s'", handle.sandbox_id)
 
     async def reap_expired(self) -> int:
-        """Reclaim all active leases and stale warm standbys whose TTL has elapsed."""
+        """Release expired leases and standbys and return the number of active leases reaped."""
         now = self._clock()
         expired_ids = [bid for bid, entry in list(self._active.items()) if entry.expires_at <= now]
         reaped = 0
@@ -299,8 +336,8 @@ class WarmPoolBroker:
             reaped += 1
             self.metrics.reaper_killed_orphans += 1
 
-        for pool in list(self._warm_pools.values()):
-            await self._discard_standbys(pool, now)
+        for image in list(self._warm_pools):
+            await self._discard_standbys(image, now)
         return reaped
 
     async def shutdown(self) -> None:
@@ -310,9 +347,8 @@ class WarmPoolBroker:
         for entry in active_entries:
             await self._release_entry(entry, dirty=True)
 
-        for pool in list(self._warm_pools.values()):
-            await self._discard_standbys(pool, float("inf"))
-        self._warm_pools.clear()
+        for image in list(self._warm_pools):
+            await self._discard_standbys(image, float("inf"))
 
     async def _get_valid_active_entry(self, sandbox_id: str) -> _LeasedSandbox:
         entry = self._active.get(sandbox_id)
@@ -380,7 +416,7 @@ class WarmPoolBroker:
         @app.post("/v1/sandboxes/acquire", response_model=SandboxHandle)
         async def acquire(req: AcquireSandboxRequest) -> SandboxHandle:
             """Lease a compatible sandbox for req or create one when standby lifetime is insufficient."""
-            await self.reap_expired()
+            # The lifespan reaper owns cleanup. Never wait for an unrelated lease's command here.
             if len(self._active) + self._inflight_acquires >= self._max_active:
                 self.metrics.infra_errors += 1
                 raise HTTPException(
@@ -494,10 +530,12 @@ class WarmPoolBroker:
 
         @app.get("/v1/health")
         async def health() -> dict[str, Any]:
+            """Return active and standby capacity, usage and acquisition metrics."""
             return {
                 "status": "ok",
                 "active_sandboxes": self.active_count,
                 "max_active_sandboxes": self._max_active,
+                "max_standby_sandboxes": self._max_standby,
                 "standby_sandboxes": self.standby_count,
                 "warm_pool_hit_rate": self.metrics.warm_pool_hit_rate,
                 "avg_acquire_latency_ms": self.metrics.avg_acquire_latency_ms,
