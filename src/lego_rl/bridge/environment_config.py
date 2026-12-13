@@ -20,7 +20,7 @@ from lego_rl.bridge.harness_runner import HarnessEnvironment
 from lego_rl.env.protocol import DefaultEnvGroupBuilder, EnvGroupBuilder, TaskSpec
 from lego_rl.env.registry import EnvRegistry
 from lego_rl.env.server import RemoteEnvGroupBuilder
-from lego_rl.sandbox.config import build_sandbox_provider, validate_sandbox_config
+from lego_rl.sandbox.config import build_sandbox_provider
 from lego_rl.sandbox.spi import SandboxSpec
 
 _BOOL = TypeAdapter(bool)
@@ -31,10 +31,9 @@ def native_task_from_row(row: Mapping[str, Any], row_idx: int) -> TaskSpec:
     """Convert a native row using row_idx for anonymous tasks and retain extra fields in metadata."""
     base = {k: row[k] for k in _TASK_SPEC_CORE_KEYS if k in row}
     base.setdefault("task_id", f"row-{row_idx}")
-    if not base.get("prompt"):
-        raise TaskRowError("missing_prompt", "Row requires a non-empty prompt.")
-    if isinstance(base.get("prompt"), str):
-        base["prompt"] = [{"role": "user", "content": base["prompt"]}]
+    prompt = base.get("prompt")
+    if isinstance(prompt, str):
+        base["prompt"] = [{"role": "user", "content": prompt}] if prompt else []
     extra_meta = {k: v for k, v in row.items() if k not in _TASK_SPEC_CORE_KEYS}
     if extra_meta:
         merged_meta = dict(base.get("metadata") or {})
@@ -64,8 +63,6 @@ def convert_task_row(
     prompts and sandbox settings, propagating converter exceptions.
     """
     task = converter(dict(row)) if converter is not None else native_task_from_row(row, row_idx)
-    if not task.prompt:
-        raise TaskRowError("missing_prompt", "Converted task requires a non-empty prompt.")
     if not all(message.get("role") for message in task.prompt):
         raise TaskRowError("malformed_prompt_messages", "Each prompt message requires a role.")
     if task.sandbox_spec is not None:
@@ -215,14 +212,6 @@ def build_env_registry_from_lego_config(lego_cfg: Any) -> tuple[EnvRegistry, str
             "config.lego_rl must configure at least one environment under "
             "`lego_rl.environment` or `lego_rl.environments`."
         )
-    for location, node in [("lego_rl", lego_cfg), *entries.items()]:
-        for section in ("sandbox", "verify_sandbox"):
-            settings = cfg_get(node, section)
-            if settings is not None:
-                try:
-                    validate_sandbox_config(settings)
-                except ValueError as exc:
-                    raise ValueError(f"Invalid {location}.{section}: {exc}") from exc
     registry = EnvRegistry()
     for domain, env in entries.items():
         try:

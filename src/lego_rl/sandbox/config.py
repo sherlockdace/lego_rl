@@ -31,31 +31,21 @@ _OPTIONS = {
 }
 
 
-def validate_sandbox_config(settings: Any) -> dict[str, Any]:
-    """Return a copy of settings, rejecting mixed provider options without opening any clients."""
-    cfg = config_dict(settings, "sandbox")
-    kind = cfg.get("provider", "local")
-    if kind not in _OPTIONS:
-        hint = (
-            " Use provider=k8s with runtime_class_name for gVisor or Kata." if kind in ("gvisor", "kata") else ""
-        )
-        raise ValueError(f"Unsupported sandbox provider {kind!r}. Choose from {sorted(_OPTIONS)}.{hint}")
-    unknown = cfg.keys() - _OPTIONS[kind] - {"provider"}
-    if unknown:
-        raise ValueError(f"Unsupported sandbox settings for {kind!r}: {sorted(unknown)}")
-    if kind in ("code_pool", "warm_pool"):
-        http_endpoint(cfg)
-    if kind == "k8s":
-        name = cfg.get("runtime_class_name", "gvisor")
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError("runtime_class_name must name a Kubernetes RuntimeClass.")
-    return cfg
-
-
 def build_sandbox_provider(sandbox_cfg: Any) -> SandboxProvider:
-    """Construct the provider declared by sandbox_cfg or raise on invalid settings."""
-    sandbox_cfg = validate_sandbox_config(sandbox_cfg)
-    provider_type = cfg_get(sandbox_cfg, "provider", "local")
+    """Construct the provider selected by sandbox_cfg, rejecting unsupported or mixed settings."""
+    sandbox_cfg = config_dict(sandbox_cfg, "sandbox")
+    provider_type = sandbox_cfg.get("provider", "local")
+    if provider_type not in _OPTIONS:
+        hint = (
+            " Use provider=k8s with runtime_class_name for gVisor or Kata."
+            if provider_type in ("gvisor", "kata")
+            else ""
+        )
+        raise ValueError(f"Unsupported sandbox provider {provider_type!r}. Choose from {sorted(_OPTIONS)}.{hint}")
+    unknown = sandbox_cfg.keys() - _OPTIONS[provider_type] - {"provider"}
+    if unknown:
+        raise ValueError(f"Unsupported sandbox settings for {provider_type!r}: {sorted(unknown)}")
+
     if provider_type == "custom":
         target = import_symbol(cfg_get(sandbox_cfg, "factory"))
         if inspect.iscoroutinefunction(target):
@@ -92,6 +82,9 @@ def build_sandbox_provider(sandbox_cfg: Any) -> SandboxProvider:
             timeout_s=positive_seconds(sandbox_cfg, "timeout_s", 60.0),
         )
     if provider_type == "k8s":
+        name = sandbox_cfg.get("runtime_class_name", "gvisor")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("runtime_class_name must name a Kubernetes RuntimeClass.")
         raw_selector = cfg_get(sandbox_cfg, "node_selector", None)
         node_selector = (
             {str(k): str(v) for k, v in config_dict(raw_selector, "node_selector").items()}
@@ -100,7 +93,7 @@ def build_sandbox_provider(sandbox_cfg: Any) -> SandboxProvider:
         )
         return K8sSandboxProvider(
             namespace=str(cfg_get(sandbox_cfg, "namespace", "lego-rl-sandboxes")),
-            runtime_class_name=str(cfg_get(sandbox_cfg, "runtime_class_name", "gvisor")),
+            runtime_class_name=name,
             node_selector=node_selector,
             in_cluster=_BOOL.validate_python(cfg_get(sandbox_cfg, "in_cluster", False)),
         )

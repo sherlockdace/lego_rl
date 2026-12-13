@@ -27,7 +27,6 @@ from lego_rl.env import (
     Verifier,
     VerifyContext,
     VerifyStatus,
-    aggregate_metrics,
     aggregate_metrics_by_domain,
     ensure_verifier,
     tool,
@@ -164,6 +163,7 @@ async def test_verifier_callable_adapters_metrics_and_registry() -> None:
 
 @pytest.mark.asyncio
 async def test_remote_env_server_lifecycle_idempotency_ttl_and_affinity() -> None:
+    """Load the initial prompt by ID and exercise session affinity, retries and expiry."""
     clock = [1000.0]
     step_executions = 0
 
@@ -201,8 +201,9 @@ async def test_remote_env_server_lifecycle_idempotency_ttl_and_affinity() -> Non
 
     async with httpx.AsyncClient(transport=transport, base_url="http://remote.local") as http:
         client = RemoteEnvClient("http://remote.local", lease_ttl_s=30.0, use_task_id_only=True, http_client=http)
-        client_task = TaskSpec(task_id="secret-1", domain="remote", prompt=[{"role": "user", "content": "say ok"}])
-        _, tools = await client.reset(client_task)
+        client_task = TaskSpec(task_id="secret-1")
+        observation, tools = await client.reset(client_task)
+        assert observation.messages == store["secret-1"].prompt
         assert [t.name for t in tools] == ["echo"]
 
         # Duplicate network retry on same turn uses idempotent step cache

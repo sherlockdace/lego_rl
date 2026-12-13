@@ -343,7 +343,14 @@ async def _dry_run_registered_domains(
                 if isinstance(env, HarnessEnvironment):
                     report.dry_run_domains.setdefault(dom, ["<harness>"])
                     continue
-                _, tools = await env.reset(sample_task, seed=sample_idx)
+                observation, tools = await env.reset(sample_task, seed=sample_idx)
+                if not observation.messages:
+                    report.issues.append(
+                        CheckIssue(
+                            "warning", "missing_prompt",
+                            f"Domain {dom!r}, task {sample_task.task_id!r} returned no messages from reset().",
+                        )
+                    )
                 report.dry_run_domains[dom] = [t.name for t in tools]
             except Exception as exc:
                 report.issues.append(

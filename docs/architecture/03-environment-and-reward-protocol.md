@@ -27,7 +27,7 @@
 class TaskSpec(BaseModel):
     task_id: str                                # 全局唯一任务 ID
     domain: str = "default"                     # 领域标识，如 "terminal_bench", "swe", "math"
-    prompt: list[dict[str, Any]]                # 初始消息列表（system / user）
+    prompt: list[dict[str, Any]] = Field(default_factory=list)  # 可省略，由环境或 Harness 生成初始消息
     ground_truth: dict[str, Any] = {}           # 仅环境/Verifier可见，严禁泄露给模型
     sandbox_spec: dict[str, Any] | None = None  # 可选沙箱规格（传给 SandboxSpec.model_validate）
     metadata: dict[str, Any] = {}               # 难度、数据源、initial_files、setup_command 等

@@ -84,7 +84,7 @@ class TaskSpec(BaseModel):
 
     task_id: str
     domain: str = "default"
-    prompt: list[dict[str, Any]]
+    prompt: list[dict[str, Any]] = Field(default_factory=list)
     ground_truth: dict[str, Any] = Field(default_factory=dict)
     sandbox_spec: dict[str, Any] | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)

@@ -141,16 +141,21 @@ async def test_preflight_and_eval_use_same_native_route(tmp_path: Path) -> None:
     assert report.group_results[0].group.task_id == "case_1"
 
 
-async def test_mixed_harness_and_step_workflows_share_eval(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Register a Harness via monkeypatch and score it alongside a step-based workflow."""
+async def test_mixed_harness_and_step_workflows_share_eval(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Preflight rows in tmp_path and let the Harness registered via monkeypatch load its own question."""
     import httpx
 
     from lego_rl.bridge import AgentHarness, HarnessContext
+    from lego_rl.cli import check_datasets
+
+    questions = {"sum": "2+2?"}
 
     class QuizHarness(AgentHarness):
         async def run(self, ctx: HarnessContext) -> RewardResult:
             """Drive two model calls via ctx and return the final answer's score."""
-            messages = list(ctx.task.prompt)
+            messages = [{"role": "user", "content": questions[ctx.task.task_id]}]
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=ctx.asgi_app), base_url=ctx.base_url
             ) as client:
@@ -169,7 +174,11 @@ async def test_mixed_harness_and_step_workflows_share_eval(monkeypatch: pytest.M
         }
     }
     policy = MockPolicyClient(lambda req, turn: MockTurnScript(text="4"))
-    rows = [{"domain": name, "prompt": "2+2?"} for name in cfg["environments"]]
+    rows = [{"domain": "step", "prompt": "2+2?"}, {"domain": "agent", "task_id": "sum"}]
+    path = tmp_path / "mixed.jsonl"
+    path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    check = await check_datasets([path], config={"lego_rl": cfg})
+    assert check.ok and check.domain_counts == {"step": 1, "agent": 1}
     report = await evaluate_from_config(cfg, rows, policy)
     assert report.valid_groups == 2
     assert report.metrics["domain/step/reward/mean"] == report.metrics["domain/agent/reward/mean"] == 1

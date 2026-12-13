@@ -77,7 +77,7 @@ lego_rl:
 uv run lego-rl check-data examples/environments/python_bugfix/data/example.jsonl --config bugfix.yaml
 ```
 
-- **数据转换**对整个配置生效。标准 `verl` 数据可省略 `task_spec_converter`。示例中的转换器只适用于该原始 JSONL 格式。混合多种格式时，可先统一为标准数据，或让同一个转换函数按行分派。原生预检将原始行直接交给转换器，转换后的任务应包含有效消息。原始行可使用任意字段名。训练时转换函数只能访问上游实际传入的列，建议把业务字段放入 `extra_info` 和 `reward_model`，在接入前确认列名。
+- **数据转换**对整个配置生效。标准 `verl` 数据可省略 `task_spec_converter`。示例中的转换器只适用于该原始 JSONL 格式。混合多种格式时，可先统一为标准数据，或让同一个转换函数按行分派。原生预检和独立评测将原始行直接交给转换器，原始行可使用任意字段名。训练时转换函数只能访问上游实际传入的列，建议把业务字段放入 `extra_info` 和 `reward_model`，在接入前确认列名。
 - **扩展到多个环境**时，把 `environment` 下的内容移入 `environments.python_bugfix`，移除内部 `domain`，再增加同级域。无需改注册表或 Worker。工厂所在的 Python 包须在预检机和每个 Worker 上可导入。
 - **路由**使用转换后的 `TaskSpec.domain`。原生行读取 `domain`，缺省为 `"default"`。仅 verl 默认转换器依次读取 `domain`、`extra_info.domain`、`data_source`、`"default"`。匹配不到时，显式 `environment` 作为回退，预检报告 `fallback_domain` 警告。只配 `environments` 时，预检、评测和 Worker 都拒绝未知域。需要默认环境的旧配置请显式声明 `environment`。回退后使用目标环境的参数，保留原始任务域和数据来源。
 - **配置约束**要求至少一个环境。单数与复数可以同时使用，域名不可重复。`factory`、`endpoint`、`harness` 三选一，对应默认类型 `custom`、`remote_http`、`harness`。`custom_group` 需显式指定。远程地址须为完整 HTTP(S) URL。工厂须同步返回实例，自定义参数放在 `kwargs` 内。预检会按签名检查缺失和多余的关键字，接收 `**kwargs` 的工厂自行校验其内容。
@@ -128,7 +128,7 @@ lego_rl:
 
 ### 2.3 沙箱配置：`lego_rl.sandbox` 与 `lego_rl.verify_sandbox`
 
-`lego_rl.sandbox` 决定不可信代码/命令到底在哪个底层隔离后端执行；可选的 `lego_rl.verify_sandbox`（支持完全相同的参数表）用于为使用 `CleanRoomVerifier` 的环境单独指定洁净室验证沙箱池（未配置时自动回退复用 `lego_rl.sandbox`）。**只可替换具备任务所需能力的后端**。每个配置段只接受所选 Provider 的专属参数。多轮 shell、洁净室验证和预热池需要持久工作区。gVisor 属于 K8s 运行时选项。见[选型与组合](../architecture/05-sandbox-management.md)。
+`lego_rl.sandbox` 决定不可信代码/命令到底在哪个底层隔离后端执行；可选的 `lego_rl.verify_sandbox`（支持完全相同的参数表）用于为使用 `CleanRoomVerifier` 的环境单独指定洁净室验证沙箱池（未配置时自动回退复用 `lego_rl.sandbox`）。**只可替换具备任务所需能力的后端**。创建 Provider 时检查对应配置段的参数，未使用的沙箱配置不影响其他环境。多轮 shell、洁净室验证和预热池需要持久工作区。gVisor 属于 K8s 运行时选项。见[选型与组合](../architecture/05-sandbox-management.md)。
 
 | `provider` | 底层实现 | 适用场景 | 专属子参数（类型 / 默认值 / 含义） |
 | :--- | :--- | :--- | :--- |
@@ -201,6 +201,8 @@ lego_rl:
 ### 3.1 环境预检（`uv run lego-rl check-data`）
 
 原生数据可用 `task_id`、`domain`、`prompt`、`ground_truth`、`sandbox_spec` 和 `metadata`。字符串 prompt 转为单条用户消息，其余列并入 metadata。使用自定义转换器时由转换器决定字段映射。原生任务 ID 允许下划线。
+
+当 Harness 自己构造消息、环境在 `reset()` 时生成题目，或远程服务按 ID 加载任务时，可以直接传 `{"task_id": "sum_1"}`。省略 `prompt` 等同于传 `[]`。多域任务仍需指定 `domain`。本地预检只在抽样的 `reset()` 返回空消息时提示 `missing_prompt`，不阻止运行。上游数据加载器的列要求由各自的运行框架决定。
 
 - `--adapter native` 强制按原生配置和任务预检，即使包含 `data_source`、`uid` 等同名业务字段。
 - `--adapter verl` 使用适配器的提示行格式和队列键检查。配置了自定义转换器时仍使用该转换器。

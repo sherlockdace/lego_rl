@@ -37,7 +37,7 @@ async def test_check_data_verl_row(tmp_path: Path) -> None:
 
 
 async def test_check_data_reports_adapter_contract_errors(tmp_path: Path) -> None:
-    """Check queue, routing and prompt failures in tmp_path without interpreting training flags."""
+    """Check queue and routing failures plus empty reset warnings for rows under tmp_path."""
     bad_jsonl = tmp_path / "bad.jsonl"
     bad_rows = [
         {
@@ -69,11 +69,11 @@ async def test_check_data_reports_adapter_contract_errors(tmp_path: Path) -> Non
     assert {
         "uid_contains_underscore",
         "unregistered_domain",
-        "missing_prompt",
         "verl_return_raw_chat_false",
         "verl_transfer_queue_disabled",
     } == codes
-    assert await async_main(["check-data", str(bad_jsonl)]) == 1
+    assert any(issue.code == "missing_prompt" for issue in bad_report.warnings)
+    assert await async_main(["check-data", str(bad_jsonl), "--adapter", "verl"]) == 1
 
 
 def test_version_short_circuits_check_data() -> None:

@@ -133,15 +133,17 @@ def make_custom_group_builder(*, tag: str = "default") -> EnvGroupBuilder:
 
 
 def make_test_harness(sandbox_provider: SandboxProvider | None = None) -> AgentHarness:
+    """Build a task-ID-driven agent using the injected sandbox_provider."""
     assert sandbox_provider is not None
 
     async def _agent(ctx: HarnessContext) -> None:
+        """Prompt the tracked policy using the task ID from ctx."""
         assert ctx.asgi_app is not None
         transport = httpx.ASGITransport(app=ctx.asgi_app)
         async with httpx.AsyncClient(transport=transport, base_url="http://harness.local") as http:
             r = await http.post(
                 f"/sessions/{ctx.session_id}/v1/chat/completions",
-                json={"messages": list(ctx.task.prompt), "temperature": 0.0},
+                json={"messages": [{"role": "user", "content": ctx.task.task_id}], "temperature": 0.0},
             )
             assert r.status_code == 200
 
@@ -475,6 +477,7 @@ async def test_lego_agent_loop_manager_multi_domain_partial_fallback_and_prompt_
 
 
 async def test_nontensor_val_unwrap_uid_guard_and_universal_factory_wiring(tmp_path: Path) -> None:
+    """Exercise a mixed validation batch using sandbox workspaces under tmp_path."""
     tokenizer = SimpleUTF8TokenBuilder()
     fake_llm = _FakeLLMServerClient(tokenizer, global_steps=9)
     tq_backend = InMemoryTransferQueueBackend()
@@ -577,7 +580,7 @@ async def test_nontensor_val_unwrap_uid_guard_and_universal_factory_wiring(tmp_p
                 [
                     [{"role": "user", "content": "check providers"}],
                     [{"role": "user", "content": "check group"}],
-                    [{"role": "user", "content": "check harness"}],
+                    [],  # The harness builds the initial message from the task ID.
                 ]
             ),
         }
