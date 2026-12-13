@@ -31,6 +31,8 @@ from lego_rl.adapters.verl.rollout_config import (
     build_domain_rollout_configs_from_verl_config,
     build_rollout_configs_from_verl_config,
     build_rollout_debug_config_from_verl_config,
+    provenance_ttl,
+    worker_count,
 )
 from lego_rl.adapters.verl.tq_backend import (
     TransferQueueBackend,
@@ -63,6 +65,7 @@ def _create_single_worker(
     domain_train_cfgs, domain_val_cfgs = build_domain_rollout_configs_from_verl_config(
         config, train_cfg, val_cfg
     )
+    ttl_s = provenance_ttl(config)
     task_converter = configured_task_converter(lego_cfg) or prompt_dict_to_task_spec
 
     model_cfg = cfg_get(cfg_get(config, "actor_rollout_ref"), "model")
@@ -121,12 +124,7 @@ def _create_single_worker(
         elif str(parser_name) == "hermes":
             fallback_tool_parser = HermesToolParser()
 
-    prov_cfg = cfg_get(lego_cfg, "provenance")
-    prov_store = (
-        MemoryProvenanceStore(default_ttl_s=float(cfg_get(prov_cfg, "ttl_s", 1800.0)))
-        if train_cfg.record_stability_info
-        else None
-    )
+    prov_store = MemoryProvenanceStore(default_ttl_s=ttl_s) if train_cfg.record_stability_info else None
     policy_client = VerlPolicyClient(
         llm_client,
         resolved_tokenizer,
@@ -207,9 +205,7 @@ def create_verl_workers(
 
     Local workers may share an injected tq_backend and tokenizer for CPU evaluation.
     """
-    rollout_cfg = cfg_get(cfg_get(config, "actor_rollout_ref"), "rollout")
-    agent_cfg = cfg_get(rollout_cfg, "agent")
-    num_workers = int(cfg_get(agent_cfg, "num_workers", 1))
+    num_workers = worker_count(config)
 
     if use_ray is None:
         try:

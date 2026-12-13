@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from typing import Any
 
-from lego_rl._config import cfg_get, import_symbol
+from lego_rl._config import cfg_get
 from lego_rl.adapters.verl.converter import (
     PROMPT_FAILURE,
     PROMPT_FINISHED,
@@ -26,6 +26,7 @@ from lego_rl.adapters.verl.converter import (
     trajectory_key,
 )
 from lego_rl.adapters.verl.dataset import prompt_dict_to_task_spec
+from lego_rl.adapters.verl.rollout_config import configured_worker_factory
 from lego_rl.adapters.verl.tq_backend import (
     InMemoryTransferQueueBackend,
     TransferQueueBackend,
@@ -409,14 +410,10 @@ class LegoAgentLoopManager:
         """Build and return workers for config and llm_client, or an empty list without lego_rl."""
         from lego_rl.adapters.verl.factory import create_verl_workers
 
-        lego_cfg = cfg_get(config, "lego_rl")
-        if lego_cfg is None:
+        if cfg_get(config, "lego_rl") is None:
             return []
-        factory_fqn = cfg_get(lego_cfg, "worker_factory")
-        if factory_fqn:
-            factory = import_symbol(str(factory_fqn))
-            return list(factory(config, llm_client))
-        return create_verl_workers(config, llm_client)
+        factory = configured_worker_factory(config) or create_verl_workers
+        return list(factory(config, llm_client))
 
     def _split_chunks(self, prompts: Any) -> list[Any]:
         """Split prompts into nonempty batches for available workers."""

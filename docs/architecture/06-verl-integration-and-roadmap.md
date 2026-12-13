@@ -17,7 +17,7 @@
 | 批次派发 | [LegoAgentLoopManager](../../src/lego_rl/adapters/verl/manager.py) 挂载在 `actor_rollout_ref.rollout.agent.agent_loop_manager_class`。保留上游 `generate_sequences(prompts) -> None` 调用形式，按组分发给 Worker。 |
 | 资源初始化 | [factory](../../src/lego_rl/adapters/verl/factory.py) 组装本地或 Ray Worker。环境注册与按域路由复用独立评测逻辑。调用 `aclose()` 等待在途工作并关闭持有的资源。 |
 | 输入 | [dataset](../../src/lego_rl/adapters/verl/dataset.py) 处理队列 UID、原始消息与业务字段。队列键限制只适用于 UID，原生任务 ID 可以包含下划线。 |
-| 配置 | [rollout_config](../../src/lego_rl/adapters/verl/rollout_config.py) 区分训练和验证设置。验证的采样和组大小来自上游 `val_kwargs`。 |
+| 配置 | [rollout_config](../../src/lego_rl/adapters/verl/rollout_config.py) 区分训练和验证设置。验证的采样和组大小来自上游 `val_kwargs`。预检和默认启动路径共用 Worker 工厂、并发数和侧车租期的[配置校验](../guides/configuration-reference.md)。 |
 | 采样 | [VerlPolicyClient 与 VerlContinuousTokenBuilder](../../src/lego_rl/adapters/verl/llm_client.py) 对接生成服务，处理实际 token、工具调用、模型版本和可选采样信息。 |
 | 交付 | [converter](../../src/lego_rl/adapters/verl/converter.py) 转换[对齐后的轨迹](04-sampling-provenance-and-algorithms.md)，[tq_backend](../../src/lego_rl/adapters/verl/tq_backend.py) 写入原生队列。组无效时标记失败，基础设施错误不产生零分样本。 |
 

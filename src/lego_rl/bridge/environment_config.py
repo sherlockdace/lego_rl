@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Iterable, Mapping
 from functools import partial
 from typing import Any
 
@@ -51,9 +51,8 @@ def native_task_from_row(row: Mapping[str, Any], row_idx: int) -> TaskSpec:
     """Convert a native row using row_idx for anonymous tasks and retain extra fields in metadata."""
     base = {k: row[k] for k in _TASK_SPEC_CORE_KEYS if k in row}
     base.setdefault("task_id", f"row-{row_idx}")
-    prompt = base.get("prompt")
-    if isinstance(prompt, str):
-        base["prompt"] = [{"role": "user", "content": prompt}] if prompt else []
+    if "prompt" in base:
+        base["prompt"] = prompt_messages(base["prompt"])
     extra_meta = {k: v for k, v in row.items() if k not in _TASK_SPEC_CORE_KEYS}
     if extra_meta:
         merged_meta = dict(base.get("metadata") or {})
@@ -72,6 +71,20 @@ class TaskRowError(ValueError):
         """Attach the machine-readable code to the human-readable message."""
         super().__init__(message)
         self.code = code
+
+
+def prompt_messages(raw: Any) -> list[dict[str, Any]]:
+    """Normalize raw text or chat messages, raising TaskRowError for malformed entries."""
+    if isinstance(raw, str):
+        return [{"role": "user", "content": raw}] if raw else []
+    if isinstance(raw, Iterable) and not isinstance(raw, Mapping):
+        messages = list(raw)
+        if all(isinstance(message, Mapping) for message in messages):
+            return messages
+    raise TaskRowError(
+        "malformed_prompt_messages",
+        'Use a string for a single prompt or a list of messages like [{"role":"user","content":"2+2?"}].',
+    )
 
 
 def convert_task_row(

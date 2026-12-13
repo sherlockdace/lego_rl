@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from typing import Any
 
+from lego_rl.bridge.environment_config import prompt_messages
 from lego_rl.env.protocol import TaskSpec
 
 
@@ -32,11 +33,6 @@ def prompt_dict_to_task_spec(prompt: dict[str, Any]) -> TaskSpec:
     extra_info: dict[str, Any] = dict(raw_extra) if isinstance(raw_extra, Mapping) else {}
 
     raw_prompt = prompt.get("raw_prompt") or prompt.get("prompt") or []
-    if isinstance(raw_prompt, str):
-        messages = [{"role": "user", "content": raw_prompt}]
-    else:
-        messages = [dict(m) for m in raw_prompt]
-
     reward_model = prompt.get("reward_model")
     ground_truth: dict[str, Any] = {}
     if isinstance(reward_model, Mapping) and "ground_truth" in reward_model:
@@ -50,7 +46,7 @@ def prompt_dict_to_task_spec(prompt: dict[str, Any]) -> TaskSpec:
     return TaskSpec(
         task_id=str(extra_info.get("task_id") or uid),
         domain=domain,
-        prompt=messages,
+        prompt=prompt_messages(raw_prompt),
         ground_truth=ground_truth,
         sandbox_spec=dict(sandbox_spec) if isinstance(sandbox_spec, Mapping) else None,
         metadata={k: v for k, v in extra_info.items() if k not in {"task_id", "domain", "sandbox_spec"}},

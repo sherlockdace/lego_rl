@@ -58,6 +58,16 @@ async def test_check_data_null_uid_and_row_limit(tmp_path: Path, monkeypatch: py
     assert [error.code for error in report.errors] == ["invalid_max_rows"]
 
 
+@pytest.mark.parametrize("adapter", ["native", "verl"])
+async def test_prompt_message_shape(tmp_path: Path, adapter: str) -> None:
+    """Check that adapter diagnoses only the malformed chat row under tmp_path."""
+    path = tmp_path / "prompts.jsonl"
+    prompts = ["hi", ["hi"], [{"role": "user", "content": "hi"}]]
+    path.write_text("\n".join(json.dumps({"prompt": p}) for p in prompts), encoding="utf-8")
+    report = await check_datasets([path], adapter=adapter)
+    assert [(e.row, e.code) for e in report.errors] == [(1, "malformed_prompt_messages")]
+
+
 async def test_check_data_reports_adapter_contract_errors(tmp_path: Path) -> None:
     """Check queue and routing failures plus empty reset warnings for rows under tmp_path."""
     bad_jsonl = tmp_path / "bad.jsonl"
@@ -82,8 +92,12 @@ async def test_check_data_reports_adapter_contract_errors(tmp_path: Path) -> Non
             "data": {"return_raw_chat": False},
             "transfer_queue": {"enable": False},
             "algorithm": {"rollout_correction": {"score_centering": True}},
-            "actor_rollout_ref": {"rollout": {"name": "sglang", "topk_log_probs": 0}},
-            "lego_rl": {"environments": {"math": {"factory": "lego_rl.env:ToolEnvironment"}}},
+            "actor_rollout_ref": {"rollout": {"agent": {"num_workers": 0}}},
+            "lego_rl": {
+                "environments": {"math": {"factory": "lego_rl.env:ToolEnvironment"}},
+                "worker_factory": "lego_rl:missing_factory",
+                "provenance": {"ttl_s": float("inf")},
+            },
         },
     )
     assert bad_report.ok is False
@@ -93,7 +107,10 @@ async def test_check_data_reports_adapter_contract_errors(tmp_path: Path) -> Non
         "unregistered_domain",
         "verl_return_raw_chat_false",
         "verl_transfer_queue_disabled",
+        "invalid_verl_config",
     } == codes
+    for field in ("worker_factory", "ttl_s", "num_workers"):
+        assert any(field in issue.message for issue in bad_report.errors)
     assert any(issue.code == "missing_prompt" for issue in bad_report.warnings)
     assert await async_main(["check-data", str(bad_jsonl), "--adapter", "verl"]) == 1
 

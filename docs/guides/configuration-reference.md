@@ -177,12 +177,12 @@ lego_rl:
 
 ### 3.1 环境预检（`uv run lego-rl check-data`）
 
-原生数据可用 `task_id`、`domain`、`prompt`、`ground_truth`、`sandbox_spec` 和 `metadata`。字符串 prompt 转为单条用户消息，其余列并入 metadata。使用自定义转换器时由转换器决定字段映射。原生任务 ID 允许下划线。
+原生数据可用 `task_id`、`domain`、`prompt`、`ground_truth`、`sandbox_spec` 和 `metadata`。字符串 prompt 转为单条用户消息，其余列并入 metadata。单轮问题可直接写成 `"2+2?"`。消息列表应写成 `[{"role":"user","content":"2+2?"}]`。原生和 verl 内置转换器都会将 `["2+2?"]` 标记为 `malformed_prompt_messages`。使用自定义转换器时由转换器决定字段映射。原生任务 ID 允许下划线。
 
 当 Harness 自己构造消息、环境在 `reset()` 时生成题目，或远程服务按 ID 加载任务时，可以直接传 `{"task_id": "sum_1"}`。省略 `prompt` 等同于传 `[]`。多域任务仍需指定 `domain`。本地预检只在抽样的 `reset()` 返回空消息时提示 `missing_prompt`，不阻止运行。上游数据加载器的列要求由各自的运行框架决定。
 
 - `--adapter native` 强制按原生配置和任务预检，即使包含 `data_source`、`uid` 等同名业务字段。
-- `--adapter verl` 使用适配器的提示行格式和队列键检查。配置了自定义转换器时仍使用该转换器。
+- `--adapter verl` 检查提示行、队列键和 Worker 配置。预检会导入 `lego_rl.worker_factory` 并验证它能接受两个位置参数，不会启动 Worker。`actor_rollout_ref.rollout.agent.num_workers` 必须为正整数，`lego_rl.provenance.ttl_s` 必须为有限正数。配置了自定义转换器时仍使用该转换器。
 - 默认 `--adapter auto` 根据配置中的 `actor_rollout_ref`、`transfer_queue` 或 `data.return_raw_chat` 启用 verl 适配器，其余情况用原生格式。单独预检旧版提示行时请显式加 `--adapter verl`。原生评测中 `data_source` 只作为元数据保留，按域路由请使用 `domain` 或显式转换器。
 
 预检扫描 Parquet、JSONL 或 JSON，并抽样调用本地环境的 `reset()` 和 `close()`。远程环境和 Harness 跳过真实交互。即使关闭干跑也会导入配置工厂，请只加载可信配置。
