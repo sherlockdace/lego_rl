@@ -83,21 +83,21 @@ class EvalRunner:
             raise ValueError(f"max_concurrency must be positive, got {max_concurrency}")
 
         start = time.monotonic()
-        semaphore = asyncio.Semaphore(max_concurrency)
+        remaining = iter(enumerate(tasks))
+        results: dict[int, GroupRolloutResult] = {}
 
-        async def _run_one(task: TaskSpec) -> tuple[TaskSpec, GroupRolloutResult]:
-            """Run task with its resolved builder and return it alongside the group result."""
-            domain, builder = resolve_task_environment(
-                task, self._registry, self._default_env_name, self._default_builder
-            )
-            task_cfg = domain_configs.get(domain, config) if domain_configs else config
-            async with semaphore:
-                result = await self._coordinator.run_group(task, builder, task_cfg, partition="eval")
-            return task, result
+        async def _worker() -> None:
+            """Pull one group at a time, recording results in their original input slots."""
+            for index, task in remaining:
+                domain, builder = resolve_task_environment(
+                    task, self._registry, self._default_env_name, self._default_builder
+                )
+                task_cfg = domain_configs.get(domain, config) if domain_configs else config
+                results[index] = await self._coordinator.run_group(task, builder, task_cfg, partition="eval")
 
-        pending = [asyncio.create_task(_run_one(task)) for task in tasks]
+        pending = [asyncio.create_task(_worker()) for _ in range(min(max_concurrency, len(tasks)))]
         try:
-            pairs = await asyncio.gather(*pending)
+            await asyncio.gather(*pending)
         except BaseException:
             # Drain siblings before the caller releases the registry and its providers.
             for job in pending:
@@ -106,8 +106,12 @@ class EvalRunner:
             raise
         duration_s = time.monotonic() - start
 
-        domain_rewards = [(task.domain, score) for task, res in pairs for score in res.primary_scores]
-        group_results = [res for _, res in pairs]
+        group_results = [results[i] for i in range(len(tasks))]
+        domain_rewards = [
+            (task.domain, score)
+            for task, result in zip(tasks, group_results, strict=True)
+            for score in result.primary_scores
+        ]
         metrics = aggregate_metrics_by_domain(domain_rewards)
         scored = sum(score is not None for _, score in domain_rewards)
         avg_turns = sum(res.scored_turns for res in group_results) / scored if scored else 0.0

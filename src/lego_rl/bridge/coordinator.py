@@ -261,37 +261,28 @@ class GroupRolloutCoordinator:
             await asyncio.gather(*(env.close() for env in primary_envs), return_exceptions=True)
             raise
 
-        primary_tasks: list[asyncio.Task[_EpisodeOutcome]] = [
-            asyncio.create_task(
-                self._runner.run_with_retries(
-                    initial_env=env,
-                    retry_env_supplier=_retry_env,
-                    task=task,
-                    config=ep_cfg,
-                    group_id=gid,
-                    seed=i,
-                    role=TrajectoryRole.PRIMARY,
-                    trainable=True,
+        def _launch(
+            envs: list[Environment], role: TrajectoryRole, seed_offset: int
+        ) -> list[asyncio.Task[_EpisodeOutcome]]:
+            """Start one episode per item in envs with the given role and seed_offset."""
+            return [
+                asyncio.create_task(
+                    self._runner.run_with_retries(
+                        initial_env=env,
+                        retry_env_supplier=_retry_env,
+                        task=task,
+                        config=ep_cfg,
+                        group_id=gid,
+                        seed=seed_offset + i,
+                        role=role,
+                        trainable=role == TrajectoryRole.PRIMARY,
+                    )
                 )
-            )
-            for i, env in enumerate(primary_envs)
-        ]
+                for i, env in enumerate(envs)
+            ]
 
-        probe_tasks: list[asyncio.Task[_EpisodeOutcome]] = [
-            asyncio.create_task(
-                self._runner.run_with_retries(
-                    initial_env=env,
-                    retry_env_supplier=_retry_env,
-                    task=task,
-                    config=ep_cfg,
-                    group_id=gid,
-                    seed=10_000 + i,
-                    role=TrajectoryRole.BASELINE_PROBE,
-                    trainable=False,
-                )
-            )
-            for i, env in enumerate(probe_envs)
-        ]
+        primary_tasks = _launch(primary_envs, TrajectoryRole.PRIMARY, 0)
+        probe_tasks = _launch(probe_envs, TrajectoryRole.BASELINE_PROBE, 10_000)
 
         try:
             (

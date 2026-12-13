@@ -21,7 +21,6 @@ Borrows the lightweight gateway pattern from ``uni-agent`` while upholding
 from __future__ import annotations
 
 import asyncio
-import json
 import socket
 import time
 import uuid

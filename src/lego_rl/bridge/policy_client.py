@@ -13,7 +13,6 @@ from typing import Any, Literal, Protocol
 from pydantic import BaseModel, Field
 
 from lego_rl.bridge.token_builder import (
-    SimpleUTF8TokenBuilder,
     SimpleUTF8Tokenizer,
 )
 from lego_rl.env.protocol import Action, ToolCall, parse_tool_arguments

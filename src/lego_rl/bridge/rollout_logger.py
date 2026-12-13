@@ -3,7 +3,7 @@
 Writes human- and ``jq``-friendly JSONL records capturing multi-turn messages,
 tool outputs, ``RewardResult.components`` & ``diagnostics``, ``TrajectoryStatus``
 (including dropped ``INFRA_ERROR`` details), and TITO ``response_mask`` token
-statistics without introducing threads or blocking the rollout event loop.
+statistics. File operations use the asynchronous AnyIO file interface.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import random
 import time
 from typing import Any
 
+import anyio
 from pydantic import BaseModel, Field
 
 from lego_rl.bridge.packer import TrajectoryPacker
@@ -95,8 +96,7 @@ class RolloutJsonlLogger:
     """Coroutine-safe sampled JSONL dumper for ``GroupRolloutCoordinator``.
 
     In multi-worker Ray deployments, configuring ``output_dir`` writes per-worker
-    files ``<output_dir>/<partition>-pid<pid>.jsonl`` opened with ``O_APPEND`` so
-    processes never contend on locks or interleave JSON lines.
+    files ``<output_dir>/<partition>-pid<pid>.jsonl`` in append mode.
     """
 
     def __init__(
@@ -258,13 +258,20 @@ class RolloutJsonlLogger:
         step: int | None = None,
         max_response_tokens: int | None = None,
     ) -> int:
-        """Sample and append eligible trajectories from a finished rollout group."""
+        """Append sampled outcomes for task and group_id to partition's file and return the count.
+
+        Include is_valid_group, optional step and max_response_tokens in diagnostics.
+        A failed write leaves the record budget available for the next group.
+        """
         if not self._config.enabled or not outcomes:
             return 0
 
         lines: list[str] = []
         async with self._lock:
             for traj, summary, _ in outcomes:
+                limit = self._config.max_records
+                if limit is not None and self._records_written + len(lines) >= limit:
+                    break
                 keep, reason = self.should_log(traj)
                 if not keep:
                     continue
@@ -280,20 +287,16 @@ class RolloutJsonlLogger:
                     log_reason=reason,
                 )
                 lines.append(json.dumps(rec, ensure_ascii=False, default=_json_default))
-                self._records_written += 1
 
             if not lines:
                 return 0
 
             try:
-                target = self.resolve_target_path(partition)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                payload = ("\n".join(lines) + "\n").encode("utf-8")
-                fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-                try:
-                    os.write(fd, payload)
-                finally:
-                    os.close(fd)
+                target = anyio.Path(self.resolve_target_path(partition))
+                await target.parent.mkdir(parents=True, exist_ok=True)
+                async with await anyio.open_file(target, "ab") as stream:
+                    await stream.write(("\n".join(lines) + "\n").encode("utf-8"))
+                self._records_written += len(lines)
             except Exception:
                 logger.warning("Failed to append rollout debug JSONL records", exc_info=True)
                 return 0

@@ -12,7 +12,6 @@ environment verification**; on-cluster RL training should use ``VerlPolicyClient
 
 from __future__ import annotations
 
-import json
 import re
 import uuid
 from typing import Any, Literal

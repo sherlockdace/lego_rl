@@ -170,6 +170,10 @@ class _RayLegoRolloutWorkerImpl:
     async def generate_sequences(self, batch: Any) -> None:
         await self._worker.generate_sequences(batch)
 
+    async def wait_all(self) -> None:
+        """Drain rollout groups that have already been dispatched to this actor."""
+        await self._worker.wait_all()
+
     async def aclose(self) -> None:
         await self._worker.aclose()
 

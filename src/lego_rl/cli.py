@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+import anyio
 import yaml
 
 from lego_rl import __version__
@@ -410,8 +411,8 @@ async def check_datasets(
         return report
 
     for path in resolved_paths:
-        _scan_dataset_file(
-            path,
+        await asyncio.to_thread(
+            _scan_dataset_file, path,
             max_rows=max_rows,
             dry_run_reset=dry_run_reset,
             report=report,
@@ -544,6 +545,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 async def async_main(argv: Sequence[str] | None = None) -> int:
+    """Parse argv or process arguments, run the selected check and return its exit code."""
     parser = build_arg_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -559,7 +561,7 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
         dataset_files: list[str] = []
         inline_overrides: list[str] = list(args.overrides or [])
         for item in args.files:
-            if "=" in item and not Path(item).exists():
+            if "=" in item and not await anyio.Path(item).exists():
                 inline_overrides.append(item)
             else:
                 dataset_files.append(item)
@@ -567,7 +569,7 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
         cfg: dict[str, Any] = {}
         if args.config:
             try:
-                cfg = load_config_file(args.config)
+                cfg = await asyncio.to_thread(load_config_file, args.config)
             except Exception as exc:
                 err_report = DatasetCheckReport(
                     issues=[CheckIssue(level="error", code="config_load_error", message=str(exc), file=args.config)]

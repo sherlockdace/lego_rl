@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future
 from typing import Any
 
 from lego_rl._config import cfg_get, import_symbol
@@ -369,6 +370,7 @@ class LegoAgentLoopManager:
         reward_loop_worker_handles: Any = None,
         workers: list[Any] | None = None,
     ) -> None:
+        """Dispatch config batches to workers, retaining llm_client, teacher_client and reward_loop_worker_handles."""
         self.config = config
         self.llm_client = llm_client
         self.teacher_client = teacher_client
@@ -376,6 +378,7 @@ class LegoAgentLoopManager:
         self.workers: list[Any] = list(workers or [])
         self._next_worker = 0
         self._dispatch_tasks: set[asyncio.Task[Any]] = set()
+        self._remote_dispatches: set[Future[Any]] = set()
 
     @classmethod
     def create(
@@ -429,7 +432,7 @@ class LegoAgentLoopManager:
         return [items[i::num_workers] for i in range(num_workers) if items[i::num_workers]]
 
     def generate_sequences(self, prompts: Any) -> None:
-        """Non-blocking round-robin dispatch matching ``AgentLoopManagerTQ.generate_sequences``."""
+        """Submit prompts round-robin. Surface Ray dispatch errors on the next submission or wait_all."""
         if not self.workers:
             raise RuntimeError("LegoAgentLoopManager has no configured workers.")
 
@@ -445,11 +448,14 @@ class LegoAgentLoopManager:
             for i, chunk in enumerate(chunks)
         ]
 
-        # Production Ray mode: workers are Ray actor handles exposing `.remote(...)`.
+        # The upstream caller can be synchronous, without a running asyncio loop.
         if hasattr(pairs[0][0].generate_sequences, "remote"):
-            import ray  # type: ignore[import-not-found]
-
-            ray.get([worker.generate_sequences.remote(chunk) for worker, chunk in pairs])
+            for dispatch in tuple(self._remote_dispatches):
+                if dispatch.done():
+                    self._remote_dispatches.remove(dispatch)
+                    dispatch.result()
+            for worker, chunk in pairs:
+                self._remote_dispatches.add(worker.generate_sequences.remote(chunk).future())
             return
 
         # Local in-process mode: schedule onto the active asyncio loop without blocking.
@@ -459,20 +465,27 @@ class LegoAgentLoopManager:
             self._dispatch_tasks.add(task)
             task.add_done_callback(self._dispatch_tasks.discard)
 
+    async def _call_workers(self, method: str) -> None:
+        """Await a no-argument lifecycle method on each supporting local or Ray worker."""
+        calls = []
+        for worker in self.workers:
+            callback = getattr(worker, method, None)
+            if callback is not None:
+                calls.append(callback.remote() if hasattr(callback, "remote") else callback())
+        await asyncio.gather(*calls)
+
     async def wait_all(self) -> None:
-        """Await all in-flight dispatch and rollout tasks across local workers."""
+        """Await submitted dispatches before draining local or Ray workers."""
+        if self._remote_dispatches:
+            pending, self._remote_dispatches = self._remote_dispatches, set()
+            await asyncio.gather(*(asyncio.wrap_future(future) for future in pending))
         if self._dispatch_tasks:
             await asyncio.gather(*list(self._dispatch_tasks))
-        await asyncio.gather(
-            *[worker.wait_all() for worker in self.workers if hasattr(worker, "wait_all")]
-        )
+        await self._call_workers("wait_all")
 
     async def aclose(self) -> None:
-        """Await in-flight tasks and shut down all local or Ray workers."""
-        await self.wait_all()
-        if self.workers and hasattr(self.workers[0], "aclose") and hasattr(self.workers[0].aclose, "remote"):
-            await asyncio.gather(*(worker.aclose.remote() for worker in self.workers))
-            return
-        await asyncio.gather(
-            *[worker.aclose() for worker in self.workers if hasattr(worker, "aclose")]
-        )
+        """Close workers even when a previous dispatch reports an error."""
+        try:
+            await self.wait_all()
+        finally:
+            await self._call_workers("aclose")
