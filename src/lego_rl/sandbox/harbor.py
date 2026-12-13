@@ -1,9 +1,4 @@
-"""Thin Harbor ``SandboxProvider`` SPI adapter.
-
-Isolates Harbor container backends (Docker / Modal / Daytona / E2B) behind
-``SandboxProvider`` so switching from Harbor (Stage 1) to a WarmPool Broker or
-K8s pod backend (Stage 3) requires zero changes to environment or verifier code.
-"""
+"""Adapt a Harbor container backend to the shared sandbox lifecycle."""
 
 from __future__ import annotations
 
@@ -21,11 +16,15 @@ import time
 from typing import Any, Protocol
 import uuid
 
+import anyio
+
 from lego_rl.sandbox.spi import (
     ExecResult,
     SandboxHandle,
     SandboxProvider,
     SandboxSpec,
+    _SandboxLease,
+    _active_lease,
     truncate_output,
 )
 
@@ -55,9 +54,8 @@ HarborBackendFactory = Callable[[SandboxSpec], HarborEnvironmentBackend | Awaita
 
 
 @dataclass
-class _HarborInstance:
+class _HarborInstance(_SandboxLease):
     backend: HarborEnvironmentBackend
-    spec: SandboxSpec
     trial_dir: Path | None = None
 
 
@@ -94,12 +92,6 @@ class HarborSandboxProvider(SandboxProvider):
     def active_count(self) -> int:
         return len(self._instances)
 
-    def _get_instance(self, handle: SandboxHandle) -> _HarborInstance:
-        item = self._instances.get(handle.sandbox_id)
-        if item is None:
-            raise KeyError(f"Harbor sandbox '{handle.sandbox_id}' is not active.")
-        return item
-
     async def _cleanup_trial_dir(self, trial_dir: Path | None) -> None:
         if trial_dir is not None:
             await asyncio.to_thread(shutil.rmtree, trial_dir, True)
@@ -110,12 +102,27 @@ class HarborSandboxProvider(SandboxProvider):
         *,
         session_id: str,
     ) -> tuple[HarborEnvironmentBackend, Path | None]:
+        """Build a backend and optional trial directory for spec and session_id."""
         if self._backend_factory is not None:
             created = self._backend_factory(spec)
             if inspect.isawaitable(created):
                 return await created, None
             return created, None
 
+        creation = asyncio.create_task(asyncio.to_thread(self._build_harbor_backend, spec, session_id))
+        try:
+            return await asyncio.shield(creation)
+        except asyncio.CancelledError:
+            # No container has started yet. Reclaim the trial directory once the SDK returns.
+            with contextlib.suppress(Exception):
+                _, trial_dir = await creation
+                await self._cleanup_trial_dir(trial_dir)
+            raise
+
+    def _build_harbor_backend(
+        self, spec: SandboxSpec, session_id: str
+    ) -> tuple[HarborEnvironmentBackend, Path]:
+        """Prepare the SDK backend and trial directory for spec and session_id off the event loop."""
         if spec.network_mode != "none":
             raise ValueError("Harbor cannot enforce egress_proxy. Supply a backend_factory with a managed proxy.")
         try:
@@ -168,10 +175,11 @@ class HarborSandboxProvider(SandboxProvider):
             )
             return backend, trial_dir  # type: ignore[return-value]
         except BaseException:
-            await self._cleanup_trial_dir(trial_dir)
+            shutil.rmtree(trial_dir, ignore_errors=True)
             raise
 
     async def acquire(self, spec: SandboxSpec, timeout_s: float = 60.0) -> SandboxHandle:
+        """Return a lease for spec with setup budget timeout_s in seconds."""
         if timeout_s <= 0:
             raise ValueError(f"timeout_s must be positive, got {timeout_s}")
         session_id = uuid.uuid4().hex[:12]
@@ -190,13 +198,14 @@ class HarborSandboxProvider(SandboxProvider):
             raise
 
         sandbox_id = f"harbor-{self._backend_name}-{session_id}"
-        self._instances[sandbox_id] = _HarborInstance(backend=backend, spec=spec, trial_dir=trial_dir)
-        return SandboxHandle(
+        handle = SandboxHandle(
             sandbox_id=sandbox_id,
             provider=f"harbor:{self._backend_name}",
             lease_expires_at=self._clock() + spec.lease_ttl_s,
             workdir=spec.workdir,
         )
+        self._instances[sandbox_id] = _HarborInstance(handle, spec, backend, trial_dir)
+        return handle
 
     async def exec(
         self,
@@ -207,7 +216,8 @@ class HarborSandboxProvider(SandboxProvider):
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
-        inst = self._get_instance(handle)
+        """Run command with optional cwd and env on live handle, returning output within timeout_s seconds."""
+        inst = _active_lease(self._instances, handle, self._clock())
         backend, spec = inst.backend, inst.spec
         merged_env: dict[str, str] | None = None
         if spec.env_vars or env:
@@ -246,27 +256,22 @@ class HarborSandboxProvider(SandboxProvider):
         )
 
     async def upload_bytes(self, handle: SandboxHandle, remote_path: str, data: bytes) -> None:
-        inst = self._get_instance(handle)
+        """Write data to remote_path on a live handle, raising KeyError after expiry."""
+        inst = _active_lease(self._instances, handle, self._clock())
         parent = PurePosixPath(remote_path).parent.as_posix()
         if parent not in ("", ".", "/"):
             await inst.backend.exec(f"mkdir -p -- {shlex.quote(parent)}", timeout_sec=15)
-        with tempfile.NamedTemporaryFile(delete=False) as tmp:
-            tmp.write(data)
-            tmp_path = Path(tmp.name)
-        try:
-            await inst.backend.upload_file(tmp_path, remote_path)
-        finally:
-            tmp_path.unlink(missing_ok=True)
+        async with anyio.NamedTemporaryFile() as tmp:
+            await tmp.write(data)
+            await tmp.flush()
+            await inst.backend.upload_file(Path(tmp.name), remote_path)
 
     async def download_bytes(self, handle: SandboxHandle, remote_path: str) -> bytes:
-        inst = self._get_instance(handle)
-        with tempfile.NamedTemporaryFile(delete=False) as tmp:
-            tmp_path = Path(tmp.name)
-        try:
-            await inst.backend.download_file(remote_path, tmp_path)
-            return tmp_path.read_bytes()
-        finally:
-            tmp_path.unlink(missing_ok=True)
+        """Read remote_path as bytes on a live handle, raising KeyError after expiry."""
+        inst = _active_lease(self._instances, handle, self._clock())
+        async with anyio.NamedTemporaryFile() as tmp:
+            await inst.backend.download_file(remote_path, Path(tmp.name))
+            return await anyio.Path(tmp.name).read_bytes()
 
     async def release(self, handle: SandboxHandle, *, dirty: bool = True) -> None:
         inst = self._instances.pop(handle.sandbox_id, None)

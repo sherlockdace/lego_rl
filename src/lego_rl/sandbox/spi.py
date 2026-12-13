@@ -11,7 +11,6 @@ import os
 import re
 import shutil
 import signal
-import tempfile
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -20,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+import anyio
 from pydantic import BaseModel, Field
 
 
@@ -155,10 +155,30 @@ class SandboxProvider(ABC):
 
 
 @dataclass
-class _LocalSandboxEntry:
+class _SandboxLease:
+    """Provider-owned record of a sandbox and its original expiry."""
+
     handle: SandboxHandle
-    root_dir: Path
     spec: SandboxSpec
+
+    def __post_init__(self) -> None:
+        """Keep edits to the caller's handle from changing the recorded lease."""
+        self.handle = self.handle.model_copy()
+
+
+def _active_lease[T: _SandboxLease](leases: dict[str, T], handle: SandboxHandle, now: float) -> T:
+    """Look up handle in leases at Unix time now, raising KeyError if released or expired."""
+    lease = leases.get(handle.sandbox_id)
+    if lease is None:
+        raise KeyError(f"Sandbox '{handle.sandbox_id}' is not active.")
+    if lease.handle.lease_expires_at <= now:
+        raise KeyError(f"Sandbox '{handle.sandbox_id}' lease expired.")
+    return lease
+
+
+@dataclass
+class _LocalSandboxEntry(_SandboxLease):
+    root_dir: Path
 
 
 _SENSITIVE_HOST_ENV_RE = re.compile(
@@ -199,28 +219,28 @@ class LocalSubprocessSandboxProvider(SandboxProvider):
     def active_count(self) -> int:
         return len(self._entries)
 
-    def _get_entry(self, handle: SandboxHandle) -> _LocalSandboxEntry:
-        entry = self._entries.get(handle.sandbox_id)
-        if entry is None:
-            raise KeyError(f"Sandbox '{handle.sandbox_id}' is not active.")
-        return entry
-
     @staticmethod
-    def _resolve_safe_path(root: Path, remote_path: str) -> Path:
+    async def _resolve_safe_path(root: Path, remote_path: str) -> anyio.Path:
+        """Return remote_path resolved under root, rejecting paths outside the workspace."""
         rel = remote_path.lstrip("/")
-        resolved = (root / rel).resolve()
-        root_resolved = root.resolve()
+        root_resolved = await anyio.Path(root).resolve()
+        resolved = await (root_resolved / rel).resolve()
         if resolved != root_resolved and root_resolved not in resolved.parents:
             raise ValueError(f"Path '{remote_path}' escapes sandbox root.")
         return resolved
 
     async def acquire(self, spec: SandboxSpec, timeout_s: float = 60.0) -> SandboxHandle:
-        del timeout_s
-        if self._base_dir is not None:
-            self._base_dir.mkdir(parents=True, exist_ok=True)
-        root_dir = Path(
-            tempfile.mkdtemp(prefix="lego_sbx_", dir=str(self._base_dir) if self._base_dir else None)
-        )
+        """Return a lease for spec with setup budget timeout_s in seconds."""
+        async with asyncio.timeout(timeout_s):
+            if self._base_dir is not None:
+                await anyio.Path(self._base_dir).mkdir(parents=True, exist_ok=True)
+            creation = asyncio.create_task(anyio.mkdtemp(prefix="lego_sbx_", dir=self._base_dir))
+            try:
+                root_dir = Path(await asyncio.shield(creation))
+            except asyncio.CancelledError:
+                # Cancelling a waiter cannot stop an in-flight filesystem operation.
+                await asyncio.to_thread(shutil.rmtree, await creation, True)
+                raise
         sandbox_id = f"local-{uuid.uuid4().hex[:12]}"
         handle = SandboxHandle(
             sandbox_id=sandbox_id,
@@ -240,9 +260,10 @@ class LocalSubprocessSandboxProvider(SandboxProvider):
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
-        entry = self._get_entry(handle)
+        """Run command with optional cwd and env on live handle, returning output within timeout_s seconds."""
+        entry = _active_lease(self._entries, handle, self._clock())
         exec_cwd = (
-            self._resolve_safe_path(entry.root_dir, cwd) if cwd is not None else entry.root_dir
+            await self._resolve_safe_path(entry.root_dir, cwd) if cwd is not None else entry.root_dir
         )
         merged_env = scrub_sensitive_env(dict(os.environ)) if self._scrub_host_env else dict(os.environ)
         merged_env.update(entry.spec.env_vars)
@@ -311,15 +332,17 @@ class LocalSubprocessSandboxProvider(SandboxProvider):
         )
 
     async def upload_bytes(self, handle: SandboxHandle, remote_path: str, data: bytes) -> None:
-        entry = self._get_entry(handle)
-        target = self._resolve_safe_path(entry.root_dir, remote_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+        """Write data to remote_path on a live handle, raising KeyError after expiry."""
+        entry = _active_lease(self._entries, handle, self._clock())
+        target = await self._resolve_safe_path(entry.root_dir, remote_path)
+        await target.parent.mkdir(parents=True, exist_ok=True)
+        await target.write_bytes(data)
 
     async def download_bytes(self, handle: SandboxHandle, remote_path: str) -> bytes:
-        entry = self._get_entry(handle)
-        target = self._resolve_safe_path(entry.root_dir, remote_path)
-        return target.read_bytes()
+        """Read remote_path as bytes on a live handle, raising KeyError after expiry."""
+        entry = _active_lease(self._entries, handle, self._clock())
+        target = await self._resolve_safe_path(entry.root_dir, remote_path)
+        return await target.read_bytes()
 
     async def release(self, handle: SandboxHandle, *, dirty: bool = True) -> None:
         del dirty

@@ -1750,6 +1750,7 @@ name = "lego-rl"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "anyio" },
     { name = "fastapi" },
     { name = "httpx" },
     { name = "numpy" },
@@ -1778,6 +1779,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4.8" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "harbor", marker = "extra == 'harbor'" },
     { name = "httpx", specifier = ">=0.27.0" },

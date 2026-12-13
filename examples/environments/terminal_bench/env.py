@@ -13,6 +13,7 @@ Aligned with the official Harbor task specification (Terminal-Bench 2.0 / SWE-be
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import math
@@ -279,6 +280,7 @@ def make_post_rollout_test_verifier(
     """Post-Rollout Test Injection verifier for Terminal-Bench / Harbor tasks."""
 
     async def _verify(ctx: VerifyContext) -> RewardResult:
+        """Inject tests for ctx after rollout and return the verified reward or infrastructure error."""
         provider, handle = ctx.sandbox_provider, ctx.sandbox_handle
         if provider is None or handle is None:
             return RewardResult(
@@ -300,7 +302,7 @@ def make_post_rollout_test_verifier(
                 if v is not None
             }
             if not files_to_upload and (lazy_dir := ctx.task.ground_truth.get("tests_dir")):
-                raw_tree, _ = _collect_tests_tree(Path(lazy_dir), Path(lazy_dir))
+                raw_tree, _ = await asyncio.to_thread(_collect_tests_tree, Path(lazy_dir), Path(lazy_dir))
                 files_to_upload = {
                     _normalize_test_target_path(k, containerized=containerized): data
                     for k, data in raw_tree.items()

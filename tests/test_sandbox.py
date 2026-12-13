@@ -34,6 +34,7 @@ async def test_local_sandbox_bounded_output_timeout_kill_and_reaper(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Use tmp_path and monkeypatch to check real subprocess isolation, resource bounds and expiry."""
     monkeypatch.setenv("OPENAI_API_KEY", "sk-host-secret-do-not-leak")
     monkeypatch.setenv("HF_TOKEN", "hf-host-secret")
     monkeypatch.setenv("KUBECONFIG", "/root/.kube/prod-config")
@@ -84,8 +85,15 @@ async def test_local_sandbox_bounded_output_timeout_kill_and_reaper(
     tle = await provider.exec(handle, "sh -c 'sleep 30 & sleep 30'", timeout_s=0.3)
     assert tle.timed_out is True
 
-    # Expired sandbox reaped cleanly
-    clock[0] += 20.0
+    # An expired lease must stop working before the next sweep, even if the caller edits its copy.
+    clock[0] = handle.lease_expires_at
+    handle.lease_expires_at += 10
+    with pytest.raises(KeyError, match="expired"):
+        await provider.exec(handle, "touch late")
+    with pytest.raises(KeyError, match="expired"):
+        await provider.upload_bytes(handle, "late", b"late")
+    with pytest.raises(KeyError, match="expired"):
+        await provider.download_bytes(handle, "late")
     assert await provider.reap_expired() == 1
     assert provider.active_count == 0
 
@@ -274,6 +282,8 @@ async def test_k8s_large_download_and_failed_scheduling() -> None:
     assert k8s_backend.last_cmd.startswith("cd /testbed && pytest -q")
     assert await k8s.download_bytes(kh, "/workspace/blob.bin") == big_blob
     await k8s.release(kh)
+    with pytest.raises(KeyError):
+        await k8s.upload_bytes(kh, "/workspace/late", big_blob)
 
     deleted_pods.clear()
     with pytest.raises(TimeoutError):

@@ -6,8 +6,7 @@ Enforces production security defaults from ``docs/architecture/05-sandbox-manage
 - Explicit CPU, memory, and ephemeral-storage cgroup limits
 - Disabled ServiceAccount token auto-mount and dropped Linux capabilities
 
-Pairs cleanly with ``WarmPoolBroker(backend=K8sSandboxProvider(...))`` for
-2,000-20,000+ concurrent sandboxes.
+Can be used directly or behind a WarmPoolBroker.
 """
 
 from __future__ import annotations
@@ -28,6 +27,8 @@ from lego_rl.sandbox.spi import (
     SandboxHandle,
     SandboxProvider,
     SandboxSpec,
+    _SandboxLease,
+    _active_lease,
     truncate_output,
 )
 
@@ -72,26 +73,22 @@ class _KubernetesClientBackend:
         self._container_name = container_name
 
     async def create_pod(self, namespace: str, manifest: dict[str, Any], timeout_s: float) -> None:
+        """Create manifest in namespace and await Running for timeout_s seconds. The provider owns rollback."""
         pod_name = manifest["metadata"]["name"]
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, lambda: self._v1.create_namespaced_pod(namespace=namespace, body=manifest))
-        try:
-            deadline = time.monotonic() + timeout_s
-            while time.monotonic() < deadline:
-                pod = await loop.run_in_executor(
-                    None, lambda: self._v1.read_namespaced_pod(name=pod_name, namespace=namespace)
-                )
-                phase = getattr(getattr(pod, "status", None), "phase", None)
-                if phase == "Running":
-                    return
-                if phase in ("Failed", "Succeeded"):
-                    raise RuntimeError(f"Sandbox pod '{pod_name}' terminated during startup (phase={phase}).")
-                await asyncio.sleep(0.25)
-            raise TimeoutError(f"Sandbox pod '{pod_name}' did not reach Running within {timeout_s}s.")
-        except BaseException:
-            # Never leak Pending/Failed `sleep infinity` pods on startup timeout, error, or cancel.
-            await self.delete_pod(namespace, pod_name)
-            raise
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            pod = await loop.run_in_executor(
+                None, lambda: self._v1.read_namespaced_pod(name=pod_name, namespace=namespace)
+            )
+            phase = getattr(getattr(pod, "status", None), "phase", None)
+            if phase == "Running":
+                return
+            if phase in ("Failed", "Succeeded"):
+                raise RuntimeError(f"Sandbox pod '{pod_name}' terminated during startup (phase={phase}).")
+            await asyncio.sleep(0.25)
+        raise TimeoutError(f"Sandbox pod '{pod_name}' did not reach Running within {timeout_s}s.")
 
     async def exec_in_pod(
         self,
@@ -265,26 +262,24 @@ class K8sSandboxProvider(SandboxProvider):
             {"lego-rl.io/pool": "cpu-sandbox"} if node_selector is None else dict(node_selector)
         )
         self._backend = backend
+        self._backend_lock = asyncio.Lock()
         self._in_cluster = in_cluster
         self._clock = clock
-        self._specs: dict[str, SandboxSpec] = {}
+        self._leases: dict[str, _SandboxLease] = {}
 
-    def _get_backend(self) -> K8sPodBackend:
-        if self._backend is None:
-            self._backend = _KubernetesClientBackend(in_cluster=self._in_cluster)
-        return self._backend
+    async def _get_backend(self) -> K8sPodBackend:
+        """Return the shared backend, loading SDK credentials off the event loop on first use."""
+        async with self._backend_lock:
+            if self._backend is None:
+                self._backend = await asyncio.to_thread(_KubernetesClientBackend, in_cluster=self._in_cluster)
+            return self._backend
 
     @property
     def active_count(self) -> int:
-        return len(self._specs)
-
-    def _get_spec(self, handle: SandboxHandle) -> SandboxSpec:
-        spec = self._specs.get(handle.sandbox_id)
-        if spec is None:
-            raise KeyError(f"Kubernetes sandbox pod '{handle.sandbox_id}' is not active.")
-        return spec
+        return len(self._leases)
 
     async def acquire(self, spec: SandboxSpec, timeout_s: float = 60.0) -> SandboxHandle:
+        """Return a lease for spec with setup budget timeout_s in seconds."""
         pod_name = f"lego-sbx-{uuid.uuid4().hex[:12]}"
         manifest = build_hardened_pod_manifest(
             pod_name,
@@ -293,7 +288,7 @@ class K8sSandboxProvider(SandboxProvider):
             runtime_class_name=self._runtime_class_name,
             node_selector=self._node_selector,
         )
-        backend = self._get_backend()
+        backend = await self._get_backend()
         try:
             await backend.create_pod(self._namespace, manifest, timeout_s=timeout_s)
         except BaseException:
@@ -302,14 +297,15 @@ class K8sSandboxProvider(SandboxProvider):
             except Exception:
                 pass
             raise
-        self._specs[pod_name] = spec
-        return SandboxHandle(
+        handle = SandboxHandle(
             sandbox_id=pod_name,
             provider=f"k8s:{self._runtime_class_name}",
             endpoint=f"k8s://{self._namespace}/{pod_name}",
             lease_expires_at=self._clock() + spec.lease_ttl_s,
             workdir=spec.workdir,
         )
+        self._leases[pod_name] = _SandboxLease(handle, spec)
+        return handle
 
     async def exec(
         self,
@@ -320,7 +316,8 @@ class K8sSandboxProvider(SandboxProvider):
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
-        spec = self._get_spec(handle)
+        """Run command with optional cwd and env on live handle, returning output within timeout_s seconds."""
+        spec = _active_lease(self._leases, handle, self._clock()).spec
         effective_cwd = cwd if cwd is not None else spec.workdir
         prefix_parts: list[str] = []
         if effective_cwd:
@@ -331,7 +328,8 @@ class K8sSandboxProvider(SandboxProvider):
         full_cmd = " && ".join([*prefix_parts, command]) if prefix_parts else command
 
         start = time.monotonic()
-        stdout_raw, stderr_raw, rc, timed_out = await self._get_backend().exec_in_pod(
+        backend = await self._get_backend()
+        stdout_raw, stderr_raw, rc, timed_out = await backend.exec_in_pod(
             self._namespace,
             handle.sandbox_id,
             full_cmd,
@@ -350,9 +348,11 @@ class K8sSandboxProvider(SandboxProvider):
         )
 
     async def upload_bytes(self, handle: SandboxHandle, remote_path: str, data: bytes) -> None:
+        """Write data to remote_path on a live handle, raising KeyError after expiry."""
+        _active_lease(self._leases, handle, self._clock())
         b64 = base64.b64encode(data).decode("ascii")
         quoted_path = shlex.quote(remote_path)
-        backend = self._get_backend()
+        backend = await self._get_backend()
         exec_params = inspect.signature(backend.exec_in_pod).parameters
 
         # Prefer streaming over stdin (no Linux ARG_MAX ceiling for large test suites/patches).
@@ -421,11 +421,13 @@ class K8sSandboxProvider(SandboxProvider):
                 pass
 
     async def download_bytes(self, handle: SandboxHandle, remote_path: str) -> bytes:
-        self._get_spec(handle)
+        """Read remote_path as bytes on a live handle, raising KeyError after expiry."""
+        _active_lease(self._leases, handle, self._clock())
         quoted_path = shlex.quote(remote_path)
         # Invoke backend.exec_in_pod directly so spec.max_output_bytes command truncation
         # never corrupts files larger than 48 KB!
-        stdout_raw, stderr_raw, rc, timed_out = await self._get_backend().exec_in_pod(
+        backend = await self._get_backend()
+        stdout_raw, stderr_raw, rc, timed_out = await backend.exec_in_pod(
             self._namespace,
             handle.sandbox_id,
             f"base64 < {quoted_path}",
@@ -438,7 +440,9 @@ class K8sSandboxProvider(SandboxProvider):
         return base64.b64decode(b64_clean, validate=True)
 
     async def release(self, handle: SandboxHandle, *, dirty: bool = True) -> None:
+        """Delete the pod for handle once, regardless of dirty since pods are never reused here."""
         del dirty
-        existed = self._specs.pop(handle.sandbox_id, None)
+        existed = self._leases.pop(handle.sandbox_id, None)
         if existed is not None:
-            await self._get_backend().delete_pod(self._namespace, handle.sandbox_id)
+            backend = await self._get_backend()
+            await backend.delete_pod(self._namespace, handle.sandbox_id)

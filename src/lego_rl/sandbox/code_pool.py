@@ -24,14 +24,14 @@ from lego_rl.sandbox.spi import (
     SandboxHandle,
     SandboxProvider,
     SandboxSpec,
+    _SandboxLease,
+    _active_lease,
     truncate_output,
 )
 
 
 @dataclass
-class _VirtualSession:
-    handle: SandboxHandle
-    spec: SandboxSpec
+class _VirtualSession(_SandboxLease):
     files: dict[str, bytes] = field(default_factory=dict)
 
 
@@ -174,12 +174,6 @@ class StatelessCodePoolProvider(SandboxProvider):
             raise httpx.RemoteProtocolError("Code pool returned invalid JSON.") from exc
         return _parse_result(body, max_output_bytes, (time.monotonic() - start) * 1000.0)
 
-    def _get_session(self, handle: SandboxHandle) -> _VirtualSession:
-        session = self._sessions.get(handle.sandbox_id)
-        if session is None:
-            raise KeyError(f"Code-pool virtual sandbox '{handle.sandbox_id}' is not active.")
-        return session
-
     async def reap_expired(self) -> int:
         """Evict any virtual sessions whose lease TTL has elapsed."""
         now = self._clock()
@@ -211,7 +205,8 @@ class StatelessCodePoolProvider(SandboxProvider):
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
-        session = self._get_session(handle)
+        """Run command with optional cwd and env on live handle, returning output within timeout_s seconds."""
+        session = _active_lease(self._sessions, handle, self._clock())
         effective_cmd = command
         if self._default_language in ("bash", "sh"):
             prefix_parts: list[str] = []
@@ -232,10 +227,12 @@ class StatelessCodePoolProvider(SandboxProvider):
         )
 
     async def upload_bytes(self, handle: SandboxHandle, remote_path: str, data: bytes) -> None:
-        self._get_session(handle).files[remote_path] = bytes(data)
+        """Write data to remote_path on a live handle, raising KeyError after expiry."""
+        _active_lease(self._sessions, handle, self._clock()).files[remote_path] = bytes(data)
 
     async def download_bytes(self, handle: SandboxHandle, remote_path: str) -> bytes:
-        session = self._get_session(handle)
+        """Read remote_path as bytes on a live handle, raising KeyError after expiry."""
+        session = _active_lease(self._sessions, handle, self._clock())
         if remote_path not in session.files:
             raise FileNotFoundError(f"Staged file '{remote_path}' not found in stateless code pool session.")
         return session.files[remote_path]

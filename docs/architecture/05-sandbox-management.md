@@ -36,70 +36,15 @@
 
 [RuntimeClass](https://kubernetes.io/docs/concepts/containers/runtime-class/) 选择执行容器的运行时。[gVisor 的 Kubernetes 指南](https://gvisor.dev/docs/user_guide/quick_start/kubernetes/)展示如何将类名映射到已安装的运行时处理器。网络访问由集群另行控制，见下方部署要求。内置 Harbor 路径只请求禁网模式，要求 `egress_proxy` 时会报错。需要代理时请提供具备对应能力的自定义实现。
 
-## 4. `SandboxProvider` SPI 设计
+## 4. 后端接口与所有权
 
-无论底层是 Harbor、SandboxFusion 还是自建 K8s WarmPool，都实现以下极简异步契约（对应 [`src/lego_rl/sandbox/spi.py`](../../src/lego_rl/sandbox/spi.py)，零 `verl` / `torch` 依赖）：
+[SandboxProvider](../../src/lego_rl/sandbox/spi.py) 定义五个异步操作。调用方用 `await provider.acquire(spec)` 获取句柄，在同一租约中调用 `exec`、`upload_bytes`、`download_bytes`，并在 finally 中调用 `await provider.release(handle)`。`exec` 的 `timeout_s`、`cwd`、`env` 和 `release` 的 `dirty` 只能按关键字传入。无状态实现应声明 `supports_persistent_workspace = False`。快照是可选能力。
 
-```python
-class SandboxSpec(BaseModel):
-    image: str = "local"                # 预构建镜像名或环境模板 ID
-    environment_dir: str | None = None  # 可选构建上下文目录（如 Harbor 任务的 environment/Dockerfile）
-    workdir: str | None = None          # 可选容器默认工作目录
-    cpu_cores: float = 1.0
-    memory_mb: int = 2048
-    disk_mb: int = 4096
-    network_mode: Literal["none", "egress_proxy"] = "none"  # 默认断网！
-    lease_ttl_s: float = 600.0          # 强制租约时长（秒），到期自动回收
-    max_output_bytes: int = 65536       # 单次 exec stdout/stderr 字节截断上限（防刷屏 OOM）
-    env_vars: dict[str, str] = {}
-    labels: dict[str, str] = {}         # task_id, run_id, group_id（用于审计与排障）
-
-class SandboxHandle(BaseModel):
-    sandbox_id: str
-    provider: str
-    endpoint: str | None = None
-    lease_expires_at: float
-    workdir: str | None = None
-
-class SandboxProvider(ABC):
-    # 无状态后端须设为 False。交互式 bash、洁净室验证和 Broker 会检查此能力。
-    supports_persistent_workspace = True
-
-    @abstractmethod
-    async def acquire(self, spec: SandboxSpec, timeout_s: float = 60.0) -> SandboxHandle:
-        """从温池租借或按需创建沙箱（调用方无需关心是复用还是冷启动）。"""
-
-    @abstractmethod
-    async def exec(
-        self,
-        handle: SandboxHandle,
-        command: str,
-        *,
-        timeout_s: float = 30.0,
-        cwd: str | None = None,
-        env: dict[str, str] | None = None,
-    ) -> ExecResult:
-        """在沙箱内执行命令（注意 timeout_s/cwd/env 为 keyword-only 参数），返回有界 ExecResult。"""
-
-    @abstractmethod
-    async def upload_bytes(self, handle: SandboxHandle, remote_path: str, data: bytes) -> None: ...
-
-    @abstractmethod
-    async def download_bytes(self, handle: SandboxHandle, remote_path: str) -> bytes: ...
-
-    @abstractmethod
-    async def release(self, handle: SandboxHandle, *, dirty: bool = True) -> None:
-        """幂等释放沙箱（dirty 为 keyword-only 参数）。若 dirty=False 且底层支持重置，可归还温池；否则销毁。"""
-
-    async def snapshot(self, handle: SandboxHandle) -> str:
-        """可选能力：保存当前沙箱文件系统状态，返回 snapshot_id（供树搜索/分支采样使用）。"""
-        raise NotImplementedError
-```
-
----
+`SandboxSpec` 定义镜像、构建目录、工作目录、资源、网络、租期、输出限制、环境变量与标签。具体生效范围由后端决定。默认网络字段为 `none`，本地子进程没有网络隔离。配置字段见[配置参考](../guides/configuration-reference.md)。
 
 ## 5. 租约、隔离与故障
 
+- 本地、代码池虚拟会话、Harbor 和 K8s 在执行命令及文件操作前检查后端记录的截止时间，到期即拒绝新操作。修改调用方句柄不会续期。正在执行的命令另受命令超时限制。到期拒绝、物理销毁和中断正在执行的进程是不同操作。直接使用后端时仍需显式释放。本地与代码池可调用 `reap_expired()`，Broker 有自己的回收循环。
 - `lease_ttl_s` 必须为正且有限，每次命令限制输出。调用方在清理路径中幂等释放租约，失败或污染过的工作区按 `dirty=True` 销毁。仅在确认没有残留状态时才可显式归还干净租约。Broker 不负责擦除工作区。
 - Broker 校验镜像、构建目录、工作目录、标签、资源、输出上限、网络模式和环境变量。对外租约和续期以底层租约的到期时间为上限。使用预热实例时检查剩余的有效时长。
 - 达到 `max_active_sandboxes` 时服务会返回 HTTP 503。基础设施失败由调度器按策略重试，耗尽后按 `INFRA_ERROR` 排除。通过 `/metrics` 观察命中率、获取延迟、超时和回收数量。
