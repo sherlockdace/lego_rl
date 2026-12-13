@@ -132,8 +132,8 @@ lego_rl:
 | `retry_after_first_turn` | `bool` | `true` | 设为 `false` 时，仅重试能确认在首轮采样完成前发生的基础设施故障，例如环境分配或初始化失败。硬超时导致进度未知时也不重跑。此设置同时关闭组级判分重试。对带副作用的终端任务建议设为 `false`。 |
 | `max_staleness` | `int \| null` | `null`（关闭） | 异步训练陈旧度过滤上限：若轨迹采样时的 `policy_version` 落后当前步数超过该阈值，则自动过滤丢弃。 |
 | `max_prompt_tokens` | 正整数或 null | `null` | 单轮输入预算。默认 UTF-8 构建器按字节计算。 |
-| `prompt_truncation` | `left`、`right`、`error` | `left` | 超限时从左、右裁剪，或报告错误。 |
-| `max_response_tokens` | 正整数或 null | `null` | 限制回答长度。采样请求本身的限制由策略端决定。 |
+| `prompt_truncation` | `left`、`right`、`error` | `left` | 首轮 token 输入超限时从左、右裁剪，或报告错误。文本 API 需要完整消息，首轮超限会在发送前报错。后续轮次超限时停止采样。 |
+| `max_response_tokens` | 正整数或 null | `null` | 整条轨迹的生成和观察共用预算。每轮生成上限取剩余额度和单次采样上限的较小值。默认文本客户端本地按 UTF-8 字节计数，详见[采样与对齐](../architecture/04-sampling-provenance-and-algorithms.md)。 |
 | `sampling_params` | 映射 | `{}` | 传给策略客户端。可直接设置 `temperature`、`top_p`、`top_k`。是否支持取决于客户端。 |
 | `place_step_rewards`（仅 verl） | `bool` | `false` | 奖励位置策略：默认 `false` 将 `verify().reward + sum(step_rewards)` 汇总放在 `rm_scores[-1]`；设为 `true` 时按 `TurnSpan` 将每轮 `step_reward` 放在对应轮末位 token，终态残差放在最后一段子轨迹末位。 |
 

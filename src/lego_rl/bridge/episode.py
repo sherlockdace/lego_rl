@@ -267,6 +267,7 @@ class EpisodeRunner:
                 if self._context_compactor is not None:
                     prompt_token_ids, messages = self._context_compactor(prompt_token_ids, messages)
 
+                request_messages = messages
                 if config.max_prompt_tokens is not None and len(prompt_token_ids) > config.max_prompt_tokens:
                     if turn_index == 0:
                         try:
@@ -275,6 +276,7 @@ class EpisodeRunner:
                                 config.max_prompt_tokens,
                                 config.prompt_truncation,
                             )
+                            request_messages = None
                         except ValueError as exc:
                             return _infra(str(exc))
                     else:
@@ -289,7 +291,11 @@ class EpisodeRunner:
                     record_sampling_logprobs=config.record_sampling_logprobs,
                     record_stability_info=config.record_stability_info,
                     enable_tool_parser=bool(tools),
-                    messages=list(messages),
+                    messages=request_messages,
+                    remaining_response_tokens=(
+                        config.max_response_tokens - accumulated_response_tokens
+                        if config.max_response_tokens is not None else None
+                    ),
                     tools=openai_tools,
                 )
                 remaining = deadline - self._clock()

@@ -90,6 +90,19 @@ class _HarnessSession:
     truncated_by_budget: bool = False
     last_error: str | None = None
 
+    def remaining_tokens(self) -> int | None:
+        """Return the remaining response budget, or None if unlimited. Reject exhausted sessions."""
+        if self.max_response_tokens is None:
+            return None
+        remaining = self.max_response_tokens - self.accumulated_response_tokens
+        if remaining <= 0:
+            self.truncated_by_budget = True
+            raise HTTPException(
+                status_code=400,
+                detail=f"Harness session '{self.session_id}' reached max_response_tokens={self.max_response_tokens}.",
+            )
+        return remaining
+
 
 class LocalHarnessProxy:
     """In-process FastAPI proxy capturing TITO trajectories from external harnesses."""
@@ -455,6 +468,7 @@ class LocalHarnessProxy:
         return merged
 
     async def _handle_chat_completion(self, sid: str | None, req: ChatCompletionRequest) -> Any:
+        """Sample req for session sid, returning JSON or a stream and recording the turn."""
         sess = self._sessions.get(sid) if sid else None
         if not sid or sess is None:
             raise HTTPException(
@@ -473,15 +487,7 @@ class LocalHarnessProxy:
                     status_code=400,
                     detail=f"Harness session '{sid}' exceeded max_turns={sess.max_turns}.",
                 )
-            if (
-                sess.max_response_tokens is not None
-                and sess.accumulated_response_tokens >= sess.max_response_tokens
-            ):
-                sess.truncated_by_budget = True
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Harness session '{sid}' reached max_response_tokens={sess.max_response_tokens}.",
-                )
+            remaining = sess.remaining_tokens()
             sess.expires_at = self._clock() + sess.lease_ttl_s
             tools = parse_openai_tools(req.tools) or sess.tools
             sess.tools = tools
@@ -516,11 +522,13 @@ class LocalHarnessProxy:
                         }
                     )
                     sess.accumulated_response_tokens += len(update.obs_token_ids)
+                    remaining = sess.remaining_tokens()
                     prompt_ids = update.next_prompt_ids
                 else:
                     # External agent rewrote/compacted history -> prefix break triggers SubTrajectory split.
                     prompt_ids = self._token_builder.encode_messages(req.messages, tools=tools)
 
+            request_messages = req.messages
             if sess.max_prompt_tokens is not None and len(prompt_ids) > sess.max_prompt_tokens:
                 if not sess.turns:
                     try:
@@ -529,6 +537,7 @@ class LocalHarnessProxy:
                             sess.max_prompt_tokens,
                             sess.prompt_truncation,
                         )
+                        request_messages = None
                     except ValueError as exc:
                         sess.last_error = str(exc)
                         raise HTTPException(status_code=400, detail=sess.last_error) from exc
@@ -547,7 +556,8 @@ class LocalHarnessProxy:
                     SamplingRequest(
                         request_id=sid,
                         prompt_token_ids=prompt_ids,
-                        messages=list(req.messages),
+                        messages=request_messages,
+                        remaining_response_tokens=remaining,
                         sampling_params=sampling_params,
                         record_rollout_logprobs=sess.record_rollout_logprobs,
                         record_sampling_logprobs=sess.record_sampling_logprobs,

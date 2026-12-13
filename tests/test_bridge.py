@@ -32,6 +32,7 @@ from lego_rl.bridge import (
     LocalHarnessProxy,
     MockPolicyClient,
     MockTurnScript,
+    OpenAIPolicyClient,
     RolloutConfig,
     RolloutJsonlLogger,
     SandboxedAgentHarness,
@@ -370,6 +371,58 @@ async def test_oversampling_straggler_cancellation_probes_and_staleness() -> Non
 
     packed_trainable = TrajectoryPacker().pack_group(res.group)
     assert len(packed_trainable) == 2
+
+
+async def test_chat_budget_limits_wire_request_and_recorded_text() -> None:
+    """Reject an oversized message before HTTP and bound a noncompliant service's reply."""
+    limits = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        """Record the limit on request and return more UTF-8 bytes than allowed."""
+        limits.append(json.loads(request.content).get("max_tokens"))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "好好好"}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as http:
+        policy = OpenAIPolicyClient(model="test", api_key="mock", http_client=http)
+        coord = GroupRolloutCoordinator(policy, SimpleUTF8TokenBuilder())
+        builder = DefaultEnvGroupBuilder(_SimpleCalcEnv)
+        failed = await coord.run_group(
+            _sample_coding_task(), builder, RolloutConfig(group_size=1, max_prompt_tokens=16, infra_error_retries=0)
+        )
+        assert not limits and "max_prompt_tokens" in failed.infra_error_details[0]
+        result = await coord.run_group(
+            _sample_coding_task(), builder, RolloutConfig(group_size=1, max_response_tokens=8)
+        )
+        assert limits == [8]
+        (traj,) = result.group.trajectories
+        assert traj.meta.status == TrajectoryStatus.TRUNCATED_LENGTH
+        assert bytes(traj.turns[0].sampling.gen_token_ids).decode() == "好好"
+
+
+async def test_harness_budget_counts_observations_before_sampling() -> None:
+    """Charge appended observations before the next model request and stop at the limit."""
+    tokenizer = SimpleUTF8TokenBuilder()
+    limits = []
+
+    def reply(request, turn):
+        """Record the effective limit for request and return one byte for each turn."""
+        limits.append(request.sampling_params.get("max_tokens"))
+        return MockTurnScript(text="a")
+
+    proxy = LocalHarnessProxy(MockPolicyClient(reply), tokenizer)
+    obs = [{"role": "user", "content": "again"}]
+    budget = 2 + len(tokenizer.encode_observation(obs))
+    sid = proxy.open_session(task_id="t", group_id="g", max_response_tokens=budget)
+    path = f"/sessions/{sid}/v1/chat/completions"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy.app), base_url="http://h") as http:
+        messages = list(obs)
+        for _ in range(2):
+            response = await http.post(path, json={"messages": messages, "max_tokens": 3})
+            assert response.status_code == 200
+            messages.extend([response.json()["choices"][0]["message"], *obs])
+        assert (await http.post(path, json={"messages": messages})).status_code == 400
+        assert limits == [3, 1]
+    await proxy.abort_session(sid)
 
 
 async def test_sampling_deadline_preserves_completed_actions_without_replay() -> None:

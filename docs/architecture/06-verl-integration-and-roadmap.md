@@ -18,7 +18,7 @@
 | 资源初始化 | [factory](../../src/lego_rl/adapters/verl/factory.py) 组装本地或 Ray Worker。环境注册与按域路由复用独立评测逻辑。调用 `aclose()` 等待在途工作并关闭持有的资源。 |
 | 输入 | [dataset](../../src/lego_rl/adapters/verl/dataset.py) 处理队列 UID、原始消息与业务字段。队列键限制只适用于 UID，原生任务 ID 可以包含下划线。 |
 | 配置 | [rollout_config](../../src/lego_rl/adapters/verl/rollout_config.py) 区分训练和验证设置。验证的采样和组大小来自上游 `val_kwargs`。预检和默认启动路径共用 Worker 工厂、并发数和侧车租期的[配置校验](../guides/configuration-reference.md)。 |
-| 采样 | [VerlPolicyClient 与 VerlContinuousTokenBuilder](../../src/lego_rl/adapters/verl/llm_client.py) 对接生成服务，处理实际 token、工具调用、模型版本和可选采样信息。 |
+| 采样 | [VerlPolicyClient 与 VerlContinuousTokenBuilder](../../src/lego_rl/adapters/verl/llm_client.py) 按每轮[剩余预算](04-sampling-provenance-and-algorithms.md)请求生成，处理实际 token、工具调用、模型版本和可选采样信息。 |
 | 交付 | [converter](../../src/lego_rl/adapters/verl/converter.py) 转换[对齐后的轨迹](04-sampling-provenance-and-algorithms.md)，[tq_backend](../../src/lego_rl/adapters/verl/tq_backend.py) 写入原生队列。组无效时标记失败，基础设施错误不产生零分样本。 |
 
 本地和 Ray 派发都会立即返回。调用 `await manager.wait_all()` 等待派发和 Worker 内的评测全部结束。无效组沿用队列中的 `PROMPT_FAILURE` 标记。对于队列写入失败等后台任务未处理的异常，管理器和 Worker 各自保留首个未报告的异常，在后续提交、等待或关闭时向调用方抛出。关闭时即使发生异常也会执行资源清理。

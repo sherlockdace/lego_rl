@@ -64,7 +64,8 @@ class SamplingRequest(BaseModel):
     ``messages`` and ``tools`` are optional semantic context used ONLY by
     offline chat-API clients (such as ``OpenAIPolicyClient`` for DeepSeek/OpenAI
     API evaluation). TITO training clients (``VerlPolicyClient``) ignore them
-    and sample strictly from ``prompt_token_ids``.
+    and sample strictly from ``prompt_token_ids``. A token-only truncation
+    invalidates the original messages, so callers omit them in that case.
     """
 
     request_id: str
@@ -76,6 +77,19 @@ class SamplingRequest(BaseModel):
     enable_tool_parser: bool = True
     messages: list[dict[str, Any]] | None = None
     tools: list[dict[str, Any]] | None = None
+    remaining_response_tokens: int | None = Field(default=None, gt=0)
+
+    def resolved_sampling_params(self, defaults: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Merge client defaults with this request, capping generation at the remaining budget."""
+        params = {**(defaults or {}), **self.sampling_params}
+        if self.remaining_response_tokens is not None:
+            limit = self.remaining_response_tokens
+            for key in ("max_tokens", "max_new_tokens"):
+                value = params.pop(key, None)
+                if value is not None:
+                    limit = min(limit, int(value))
+            params["max_tokens"] = limit
+        return params
 
 
 class SamplingOutput(BaseModel):
@@ -97,7 +111,7 @@ class AbstractPolicyClient(ABC):
         *,
         turn_index: int,
     ) -> SamplingOutput:
-        """Generate one turn from ``prompt_token_ids`` and record provenance."""
+        """Return the sample for request at turn_index using request.resolved_sampling_params()."""
 
     def to_action(
         self,
@@ -105,12 +119,12 @@ class AbstractPolicyClient(ABC):
         *,
         tool_parser: ToolParser | None = None,
     ) -> Action:
-        """Convert a ``SamplingOutput`` to a pure semantic ``Action`` for ``Environment``."""
-        tool_calls = (
-            list(output.tool_calls)
-            if output.tool_calls
-            else (tool_parser.parse(output.text) if tool_parser is not None else [])
-        )
+        """Build an action from output, using tool_parser only for complete text without structured calls."""
+        tool_calls = []
+        if output.stop_reason != "length":
+            tool_calls = list(output.tool_calls)
+            if not tool_calls and tool_parser is not None:
+                tool_calls = tool_parser.parse(output.text)
         return Action(
             raw_text=output.text,
             tool_calls=tool_calls,
@@ -158,13 +172,16 @@ class MockPolicyClient(AbstractPolicyClient):
         *,
         turn_index: int,
     ) -> SamplingOutput:
+        """Return the scripted reply for request at turn_index with its effective sampling limits."""
         import asyncio
 
-        script = self._responder(request, turn_index)
+        params = request.resolved_sampling_params()
+        script = self._responder(request.model_copy(update={"sampling_params": params}), turn_index)
         if script.delay_s > 0:
             await asyncio.sleep(script.delay_s)
 
-        gen_ids = self._tokenizer.encode_text(script.text)
+        text, gen_ids, cropped = self._tokenizer.encode_completion(script.text, params.get("max_tokens"))
+        stop_reason = "length" if cropped else script.stop_reason
         n = len(gen_ids)
         sequence_id = f"{request.request_id}:t{turn_index}:{uuid.uuid4().hex[:8]}"
 
@@ -196,11 +213,11 @@ class MockPolicyClient(AbstractPolicyClient):
             sampling_logprobs=sampling_lps,
             scalar_extras=scalar_extras,
             provenance_ref=prov_ref,
-            finish_reason=script.stop_reason,
+            finish_reason=stop_reason,
         )
         return SamplingOutput(
             record=record,
-            text=script.text,
-            tool_calls=script.tool_calls,
-            stop_reason=script.stop_reason,
+            text=text,
+            tool_calls=[] if cropped else script.tool_calls,
+            stop_reason=stop_reason,
         )

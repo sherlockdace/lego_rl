@@ -99,8 +99,8 @@ class VerlPolicyClient(AbstractPolicyClient):
         *,
         turn_index: int,
     ) -> SamplingOutput:
-        params = dict(self._default_sampling_params)
-        params.update(request.sampling_params)
+        """Generate request at turn_index and return the original aligned token records."""
+        params = request.resolved_sampling_params(self._default_sampling_params)
         if request.record_rollout_logprobs:
             params.setdefault("logprobs", True)
         else:
@@ -126,6 +126,8 @@ class VerlPolicyClient(AbstractPolicyClient):
             )
 
         gen_ids = [int(t) for t in output.token_ids]
+        if request.remaining_response_tokens is not None and len(gen_ids) > request.remaining_response_tokens:
+            raise RuntimeError("Inference server exceeded the remaining response budget.")
         extra_fields: dict[str, Any] = dict(getattr(output, "extra_fields", None) or {})
         raw_step = extra_fields.get("global_steps")
         policy_version = int(raw_step) if raw_step is not None else self._default_policy_version

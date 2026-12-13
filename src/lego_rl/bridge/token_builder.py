@@ -150,6 +150,14 @@ class SimpleUTF8TokenBuilder:
     def encode_text(self, text: str) -> list[int]:
         return list(text.encode("utf-8"))
 
+    def encode_completion(self, text: str, limit: int | None) -> tuple[str, list[int], bool]:
+        """Return text, its byte IDs and a truncation flag, keeping whole characters within limit bytes."""
+        ids = self.encode_text(text)
+        if limit is None or len(ids) <= limit:
+            return text, ids, False
+        prefix = bytes(ids[:limit]).decode("utf-8", errors="ignore")
+        return prefix, self.encode_text(prefix), True
+
     def encode_messages(
         self,
         messages: list[dict[str, Any]],

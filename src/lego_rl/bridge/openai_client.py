@@ -124,10 +124,11 @@ class OpenAIPolicyClient(AbstractPolicyClient):
         *,
         turn_index: int,
     ) -> SamplingOutput:
+        """Send request as chat messages and return text and local byte counts for turn_index."""
         if request.messages is None:
             raise ValueError(
-                "OpenAIPolicyClient requires SamplingRequest.messages "
-                "(automatically populated by EpisodeRunner)."
+                "OpenAIPolicyClient requires intact messages. Token-only truncation cannot be sent "
+                "as chat messages. Shorten the prompt or increase max_prompt_tokens."
             )
 
         payload: dict[str, Any] = {
@@ -137,8 +138,7 @@ class OpenAIPolicyClient(AbstractPolicyClient):
         if request.tools:
             payload["tools"] = request.tools
 
-        params = dict(self._default_sampling_params)
-        params.update(request.sampling_params)
+        params = request.resolved_sampling_params(self._default_sampling_params)
         for key in (
             "temperature",
             "top_p",
@@ -178,7 +178,9 @@ class OpenAIPolicyClient(AbstractPolicyClient):
         )
 
         # Encode text with the local token builder for offline eval accounting.
-        gen_ids = self._tokenizer.encode_text(text)
+        text, gen_ids, cropped = self._tokenizer.encode_completion(text, request.remaining_response_tokens)
+        if cropped:
+            stop_reason, tool_calls = "length", []
         sequence_id = f"{request.request_id}:t{turn_index}:{uuid.uuid4().hex[:8]}"
         record = TurnSamplingRecord(
             sequence_id=sequence_id,

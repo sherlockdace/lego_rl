@@ -180,13 +180,14 @@ class _FakeLLMServerClient:
         sampling_params: dict[str, Any],
         **kwargs: Any,
     ) -> _FakeTokenOutput:
+        """Record request_id, prompt_ids and sampling_params, ignoring kwargs and emulating the engine limit."""
         self.calls.append(
             {"request_id": request_id, "prompt_ids": list(prompt_ids), "sampling_params": dict(sampling_params)}
         )
         if self.abort_next:
             self.abort_next = False
             return _FakeTokenOutput(token_ids=[], stop_reason="aborted")
-        token_ids = self._tokenizer.encode_text(self._reply)
+        token_ids = self._tokenizer.encode_text(self._reply)[:sampling_params.get("max_tokens")]
         n = len(token_ids)
         return _FakeTokenOutput(
             token_ids=token_ids,
@@ -470,6 +471,7 @@ async def test_lego_agent_loop_manager_multi_domain_partial_fallback_and_prompt_
     assert session_key("uid-flaky", 3) not in train_tags
 
     # Domain rollout override: single_turn ran max_turns=1 (reward == 1.0) & max_response_tokens=8
+    assert any(call["sampling_params"].get("max_tokens") == 8 for call in fake_llm.calls)
     single_f = train_fields[trajectory_key("uid-single", 0, 0)]
     assert pytest.approx(float(single_f["rm_scores"][-1])) == 1.0
     assert len(single_f["responses"]) <= 8
