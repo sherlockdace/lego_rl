@@ -14,25 +14,29 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
+import os
+import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-import json
-import os
 from pathlib import Path
-import sys
 from typing import Any
 
 import yaml
 
 from lego_rl import __version__
-from lego_rl.adapters.verl.factory import (
+from lego_rl.adapters.verl.manager import (
+    TaskConverter,
+    configured_task_converter,
+    prompt_dict_to_task_spec,
+)
+from lego_rl.adapters.verl.rollout_config import (
     build_domain_rollout_configs_from_verl_config,
-    build_env_registry_from_lego_config,
     build_rollout_configs_from_verl_config,
     build_rollout_debug_config_from_verl_config,
 )
-from lego_rl.adapters.verl.manager import prompt_dict_to_task_spec
+from lego_rl.bridge.environment_config import build_env_registry_from_lego_config
 from lego_rl.bridge.harness_runner import HarnessEnvironment
 from lego_rl.env.protocol import TaskSpec
 from lego_rl.env.registry import EnvRegistry
@@ -274,7 +278,8 @@ def _resolve_dataset_paths(
 def _validate_config_and_registry(
     cfg_dict: Mapping[str, Any],
     report: DatasetCheckReport,
-) -> EnvRegistry | None:
+) -> tuple[EnvRegistry, str | None] | None:
+    """Check cfg_dict into report and return the registry and preflight fallback if configured."""
     if not cfg_dict:
         return None
     _check_verl_config_flags(cfg_dict, report.issues)
@@ -290,9 +295,9 @@ def _validate_config_and_registry(
     if "lego_rl" not in cfg_dict or cfg_dict["lego_rl"] is None:
         return None
     try:
-        registry, _ = build_env_registry_from_lego_config(cfg_dict["lego_rl"])
+        registry, default = build_env_registry_from_lego_config(cfg_dict["lego_rl"])
         report.registered_domains = registry.list_group_builders()
-        return registry
+        return registry, default if cfg_dict["lego_rl"].get("environment") is not None else None
     except Exception as exc:
         report.issues.append(
             CheckIssue(level="error", code="invalid_env_config", message=f"Invalid lego_rl environment config: {exc}")
@@ -309,7 +314,13 @@ def _scan_dataset_file(
     domain_counter: Counter[str],
     empty_gt_counter: Counter[str],
     sample_tasks_by_domain: dict[str, list[TaskSpec]],
+    task_converter: TaskConverter | None,
 ) -> None:
+    """Scan path up to max_rows, adding validation findings to report.
+
+    Apply task_converter when supplied. Update domain_counter and empty_gt_counter,
+    retaining up to dry_run_reset tasks per domain in sample_tasks_by_domain.
+    """
     file_str = str(path)
     report.files_checked.append(file_str)
     try:
@@ -380,7 +391,10 @@ def _scan_dataset_file(
                 continue
 
         try:
-            task = _row_to_task_spec(row, idx)
+            if task_converter is None:
+                task = _row_to_task_spec(row, idx)
+            else:
+                task = task_converter({"uid": f"row-{idx}", **row})
         except Exception as exc:
             report.issues.append(
                 CheckIssue(
@@ -432,17 +446,18 @@ def _scan_dataset_file(
 
 async def _dry_run_registered_domains(
     registry: EnvRegistry,
-    registered_set: set[str],
+    default_name: str | None,
     sample_tasks_by_domain: Mapping[str, Sequence[TaskSpec]],
     report: DatasetCheckReport,
 ) -> None:
+    """Reset sample_tasks_by_domain using registry and default_name, recording results in report."""
     for dom, samples in sorted(sample_tasks_by_domain.items()):
-        if dom not in registered_set:
+        if default_name is None and dom not in report.registered_domains:
             continue
         for sample_idx, sample_task in enumerate(samples):
             envs = []
             try:
-                builder = registry.resolve_group_builder(sample_task)
+                builder = registry.resolve_group_builder(sample_task, default_name=default_name)
                 envs = await builder.make_envs(sample_task, group_size=1)
                 env = envs[0]
                 if isinstance(env, RemoteEnvClient):
@@ -476,11 +491,14 @@ async def check_datasets(
     dry_run_reset: int = 1,
     max_rows: int | None = None,
 ) -> DatasetCheckReport:
-    """Validate dataset files, ``lego_rl`` environment routing, and optional ``env.reset()`` dry-runs."""
+    """Return a validation report for dataset_paths or the paths in config.
+
+    Read up to max_rows per file (None means all) and reset dry_run_reset
+    samples per domain (zero disables resets). Close created environments and pools.
+    """
     report = DatasetCheckReport()
     cfg_dict: dict[str, Any] = dict(config) if config is not None else {}
     resolved_paths = _resolve_dataset_paths(dataset_paths, cfg_dict)
-    registry = _validate_config_and_registry(cfg_dict, report)
 
     if not resolved_paths:
         report.issues.append(
@@ -490,11 +508,16 @@ async def check_datasets(
                 message="No dataset files provided (pass file paths or configure `data.train_files` / `data.val_files`).",
             )
         )
-        return report
 
     domain_counter: Counter[str] = Counter()
     empty_gt_counter: Counter[str] = Counter()
     sample_tasks_by_domain: dict[str, list[TaskSpec]] = {}
+
+    try:
+        task_converter = configured_task_converter(cfg_dict.get("lego_rl"))
+    except Exception as exc:  # noqa: BLE001 - report plugin import errors in the CLI format
+        report.issues.append(CheckIssue("error", "invalid_task_converter", f"Invalid task_spec_converter: {exc}"))
+        return report
 
     for path in resolved_paths:
         _scan_dataset_file(
@@ -505,6 +528,7 @@ async def check_datasets(
             domain_counter=domain_counter,
             empty_gt_counter=empty_gt_counter,
             sample_tasks_by_domain=sample_tasks_by_domain,
+            task_converter=task_converter,
         )
 
     report.domain_counts = dict(domain_counter)
@@ -517,22 +541,35 @@ async def check_datasets(
             )
         )
 
-    if registry is not None:
-        registered_set = set(registry.list_group_builders())
-        for dom in sorted(domain_counter):
-            if dom not in registered_set:
-                report.issues.append(
-                    CheckIssue(
-                        level="error",
-                        code="unregistered_domain",
-                        message=(
-                            f"Dataset domain {dom!r} ({domain_counter[dom]} rows) is not registered in "
-                            f"`lego_rl` environments {sorted(registered_set)}."
-                        ),
+    resolved = _validate_config_and_registry(cfg_dict, report)
+    if resolved is not None:
+        registry, default_name = resolved
+        try:
+            for dom in sorted(domain_counter.keys() - set(report.registered_domains)):
+                if default_name is not None:
+                    report.issues.append(
+                        CheckIssue(
+                            level="warning",
+                            code="fallback_domain",
+                            message=f"Dataset domain {dom!r} will use environment {default_name!r}.",
+                        )
                     )
-                )
-        if dry_run_reset > 0:
-            await _dry_run_registered_domains(registry, registered_set, sample_tasks_by_domain, report)
+                else:
+                    report.issues.append(
+                        CheckIssue(
+                            level="error",
+                            code="unregistered_domain",
+                            message=f"Dataset domain {dom!r} ({domain_counter[dom]} rows) is not registered "
+                            f"in `lego_rl` environments {report.registered_domains}.",
+                        )
+                    )
+            if dry_run_reset > 0:
+                await _dry_run_registered_domains(registry, default_name, sample_tasks_by_domain, report)
+        finally:
+            try:
+                await registry.aclose()
+            except Exception as exc:  # noqa: BLE001 - report third-party cleanup errors
+                report.issues.append(CheckIssue("error", "registry_close_failed", str(exc)))
 
     return report
 

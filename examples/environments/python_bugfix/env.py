@@ -243,45 +243,57 @@ def create_clean_room_verifier(
     )
 
 
+def row_to_task_spec(row: dict[str, Any]) -> TaskSpec:
+    """Convert a raw bugfix row into a TaskSpec, keeping tests out of the workspace.
+
+    row supplies task_id, chat prompt, initial_files and plaintext hidden_tests.
+    Reject missing or overlapping file maps and encode tests for clean-room upload.
+    """
+    if not isinstance(row, dict):
+        raise TypeError("Expected a JSON object per bugfix row.")
+    initial_files = row.get("initial_files")
+    hidden_tests = row.get("hidden_tests")
+    if not isinstance(initial_files, dict) or not isinstance(hidden_tests, dict):
+        raise TypeError("Row must define dict fields 'initial_files' and 'hidden_tests'")
+
+    overlap = set(initial_files).intersection(hidden_tests)
+    if overlap:
+        raise ValueError(f"Row overlaps initial_files and hidden_tests: {sorted(overlap)}")
+
+    encoded_hidden_tests = {
+        str(rel_path): base64.b64encode(str(content).encode("utf-8")).decode("ascii")
+        for rel_path, content in hidden_tests.items()
+    }
+
+    return TaskSpec(
+        task_id=str(row["task_id"]),
+        domain=str(row.get("domain", DOMAIN)),
+        prompt=list(row.get("raw_prompt") or row["prompt"]),
+        ground_truth={
+            "hidden_tests": encoded_hidden_tests,
+            "test_command": str(row.get("test_command", _DEFAULT_TEST_COMMAND)),
+        },
+        metadata={
+            "initial_files": dict(initial_files),
+            "setup_command": str(row.get("setup_command", GIT_INIT_SETUP_COMMAND)),
+        },
+        sandbox_spec=dict(row.get("sandbox_spec", {})),
+    )
+
+
 def load_tasks(dataset_path: Path | str | None = None) -> list[TaskSpec]:
-    """Load bug-fix tasks from a JSONL file into ``TaskSpec`` objects."""
+    """Read bugfix tasks from JSONL dataset_path or the example file when omitted.
+
+    Return TaskSpec objects in file order and identify invalid rows by line number.
+    """
     path = Path(dataset_path) if dataset_path is not None else DEFAULT_DATASET_PATH
     tasks: list[TaskSpec] = []
-    for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        line = raw_line.strip()
-        if not line:
-            continue
-        row: dict[str, Any] = json.loads(line)
-        initial_files = row.get("initial_files")
-        hidden_tests = row.get("hidden_tests")
-        if not isinstance(initial_files, dict) or not isinstance(hidden_tests, dict):
-            raise ValueError(f"{path}:{line_no} must define dict fields 'initial_files' and 'hidden_tests'")
-
-        overlap = set(initial_files).intersection(hidden_tests)
-        if overlap:
-            raise ValueError(f"{path}:{line_no} overlaps initial_files and hidden_tests: {sorted(overlap)}")
-
-        encoded_hidden_tests = {
-            str(rel_path): base64.b64encode(str(content).encode("utf-8")).decode("ascii")
-            for rel_path, content in hidden_tests.items()
-        }
-
-        tasks.append(
-            TaskSpec(
-                task_id=str(row["task_id"]),
-                domain=str(row.get("domain", DOMAIN)),
-                prompt=list(row["prompt"]),
-                ground_truth={
-                    "hidden_tests": encoded_hidden_tests,
-                    "test_command": str(row.get("test_command", _DEFAULT_TEST_COMMAND)),
-                },
-                metadata={
-                    "initial_files": dict(initial_files),
-                    "setup_command": str(row.get("setup_command", GIT_INIT_SETUP_COMMAND)),
-                },
-                sandbox_spec=dict(row.get("sandbox_spec", {})),
-            )
-        )
+    for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if line.strip():
+            try:
+                tasks.append(row_to_task_spec(json.loads(line)))
+            except (ValueError, KeyError, TypeError) as exc:
+                raise ValueError(f"{path}:{line_no}: {exc}") from exc
     return tasks
 
 

@@ -1,6 +1,6 @@
 # 配置参数完整手册与核心运行时概念
 
-本文档把 `lego-rl` 的**所有配置参数**、默认值、适用场景以及最容易混淆的**远程环境 / 并发 / 沙箱 / Harness 概念**一次性讲透。所有参数均严格对应源码 [`src/lego_rl/adapters/verl/factory.py`](../../src/lego_rl/adapters/verl/factory.py) 与 [`src/lego_rl/adapters/verl/manager.py`](../../src/lego_rl/adapters/verl/manager.py)。
+环境和沙箱由 [environment_config.py](../../src/lego_rl/bridge/environment_config.py) 装配，[rollout_config.py](../../src/lego_rl/adapters/verl/rollout_config.py) 将训练与验证配置转换成 `RolloutConfig`，[factory.py](../../src/lego_rl/adapters/verl/factory.py) 负责创建 Worker。预检与训练复用前两部分。
 
 ---
 
@@ -51,6 +51,7 @@ flowchart LR
 
 | 参数 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
+| `lego_rl.task_spec_converter` | `str \| null` | `null` | 可选的同步转换函数路径。预检和 Worker 均以一个行字典调用它，返回 `TaskSpec` 后再路由。适用于自定义数据字段。 |
 | `lego_rl.worker_factory` | `str` | `lego_rl.adapters.verl.factory.create_verl_workers` | 创建 Ray/本地 `LegoRolloutWorker` 的工厂函数全限定路径，通常无需修改。 |
 | `lego_rl.tool_parser` | `str \| null` | 未设置时回退到 `actor_rollout_ref.rollout.multi_turn.format` | 复用 `verl` 内置的 ToolParser 名称（如 `hermes`、`qwen3_coder`、`deepseek`）。**多域自适应门控**：当某个具体环境在 `reset()` 时返回空工具列表 `tools=[]`（或 `LocalHarnessProxy` 收到 `tool_choice="none"`）时，`EpisodeRunner` 与 `VerlPolicyClient` 会**自动在本轮跳过 `stop_token_ids` 注入与工具解析**，因此有工具环境（如 SWE / 工具数学）与无工具环境（如纯数学 CoT / DeepCoder）可零冲突共用同一个 Worker；若整场训练完全不用 tool calling，亦可直接设为 `null`。 |
 
@@ -58,10 +59,30 @@ flowchart LR
 
 ### 2.2 环境配置：`lego_rl.environment` 与 `lego_rl.environments`
 
-- **单环境训练**：配单数 `lego_rl.environment`（4 种通用接入模式均可指定可选的 `domain: "<name>"`，默认 `"default"`），所有样本默认进入该环境。
-- **多任务混合训练**：配复数 `lego_rl.environments.<domain_name>`，训练时按数据集中每条样本的 `domain` / `data_source` 自动路由到对应环境。**每个 `<domain_name>` 下均支持独立的 `sandbox:`、`verify_sandbox:` 以及 `rollout:` 子配置**（除 `max_turns`、各阶段超时、`infra_error_retries`、`retry_after_first_turn`、`max_staleness`、`max_prompt_tokens`/`max_response_tokens`、`group_size`/`min_group_size`/`oversample_size`/`baseline_probe_count` 外，训练阶段还支持按域独立覆盖 `temperature`、`top_p`、`top_k` 与 `sampling_params`，验证阶段则自动保持 `val_kwargs`），互不干扰！
-  - *配置校验约定*：`lego_rl` 下必须显式配置 `environment` 或 `environments`（未配置时会直接抛 `ValueError`，不再静默回退到隐藏默认环境）；若仅配置复数 `lego_rl.environments`，其第一个域名会作为默认回退域。
-  - *类型自动推断*：当省略 `type` 时，若提供了 `factory` 默认推断为 `custom`，提供 `endpoint` 推断为 `remote_http`，提供 `harness` 推断为 `harness`。
+最小的单环境配置只需一个可导入的工厂。下面的配置可直接保存为 `bugfix.yaml`，在仓库根目录用示例数据预检。
+
+```yaml
+lego_rl:
+  task_spec_converter: examples.environments.python_bugfix.env:row_to_task_spec  # 将示例 JSONL 顶层隐藏测试转入 ground_truth
+  environment:
+    factory: examples.environments.python_bugfix.env:create_env  # 每条轨迹调用一次，返回独立环境
+    domain: python_bugfix  # 与数据集的 domain 或 data_source 对应，省略时为 default
+    rollout:
+      max_turns: 5  # 每条轨迹最多交互的轮数，必须为正整数
+  sandbox:
+    provider: local  # 只用于可信的本地测试，不提供操作系统级隔离
+```
+
+```bash
+uv run lego-rl check-data examples/environments/python_bugfix/data/example.jsonl --config bugfix.yaml
+```
+
+- **数据转换**对整个配置生效。标准 `verl` 数据可省略 `task_spec_converter`。示例中的转换器只适用于该原始 JSONL 格式。混合多种格式时，可先统一为标准数据，或让同一个转换函数按行分派。预检仍要求 `prompt` 或 `raw_prompt`，缺少 `uid` 时会临时生成。训练时转换函数只能访问上游实际传入的列，建议把业务字段放入 `extra_info` 和 `reward_model`，在接入前确认列名。
+- **扩展到多个环境**时，把 `environment` 下的内容移入 `environments.python_bugfix`，移除内部 `domain`，再增加同级域。无需改注册表或 Worker。工厂所在的 Python 包须在预检机和每个 Worker 上可导入。
+- **路由**按样本的 `domain`、`extra_info.domain`、`data_source`、`"default"` 依次取值。匹配不到时，显式 `environment` 作为回退，预检报告 `fallback_domain` 警告。只配 `environments` 时，预检把未知域视作错误，防止拼写错误进入训练。为兼容旧配置，跳过预检时 Worker 仍回退到首个域。回退后使用目标环境的参数，保留原始任务域和数据来源。
+- **配置约束**要求至少一个环境。单数与复数可以同时使用，域名不可重复。`factory`、`endpoint`、`harness` 三选一，对应默认类型 `custom`、`remote_http`、`harness`。`custom_group` 需显式指定。远程地址须为完整 HTTP(S) URL。工厂须同步返回实例，自定义参数放在 `kwargs` 内。预检会按签名检查缺失和多余的关键字，接收 `**kwargs` 的工厂自行校验其内容。
+- **参数优先级**从低到高为上游 `verl` 参数、`lego_rl.rollout`、`environment.rollout` 或 `environments.<域>.rollout`。同一层内 `sampling_params` 中的同名键优先于 `temperature`、`top_p`、`top_k`。训练的组大小、探针和采样设置不覆盖验证集的 `val_kwargs`。轮数、超时和重试设置对训练与验证都生效。`place_step_rewards` 仅在全局配置。
+- **覆盖校验**会检查所有已声明环境，包括本次数据未覆盖的域。未知 `rollout` 键会报错。若全局设置 `min_group_size: 3`，某个域需要 `group_size: 1`，请在该域同时设置 `min_group_size: 1` 或 `null`。如需关闭继承的超采，设置 `oversample_size: null`。
 
 #### `type` 支持的 4 种通用接入模式（核心零硬编码特定任务）
 
@@ -112,6 +133,7 @@ lego_rl:
 | `provider` | 底层实现 | 适用场景 | 专属子参数（类型 / 默认值 / 含义） |
 | :--- | :--- | :--- | :--- |
 | `local`（默认） | `LocalSubprocessSandboxProvider`（宿主机临时目录 + 子进程） | 开发机/单卡快速跑通联调（**无 OS 级安全隔离，不建议上多卡正式集群**） | • `base_dir` (`str \| null`, 默认系统临时目录)：沙箱临时工作目录根路径<br>• `scrub_host_env` (`bool`, 默认 `true`)：自动过滤宿主机 `*_API_KEY`、`*_TOKEN`、`*_SECRET`、`KUBECONFIG`、`SSH_AUTH_SOCK` 等敏感环境变量防调试泄密 |
+| `custom` | 自定义 `SandboxProvider` 子类或同步工厂 | 私有执行平台，可用于 `sandbox` 和 `verify_sandbox` | `factory` 为必填 Python 路径，`kwargs` 为可选关键字参数映射。见[接入示例](custom-integration-guide.md#42-通过配置接入自定义-sandboxprovider)。 |
 | `code_pool` | `StatelessCodePoolProvider`（兼容 SandboxFusion `/run_code`） | **算法竞赛 / 函数判题高并发首选**（如 DeepCoder、MBPP；注意每次 `/run_code` 无状态，远端磁盘修改不会跨多次 `exec()` 保留） | • `endpoint` (`str`, **必填**)：代码池 HTTP 地址，如 `http://127.0.0.1:8080`<br>• `run_endpoint` (`str`, 默认 `"/run_code"`)：执行接口路径<br>• `default_language` (`str`, 默认 `"bash"`)：默认执行语言（`"bash"`/`"sh"` 时自动注入 `cwd` 与 `env`）<br>• `timeout_s` (`float`, 默认 `30.0`)：HTTP 客户端基础超时（实际请求自动取 `max(timeout_s, exec_timeout + 10s)` 防止误报 `INFRA_ERROR`） |
 | `harbor` | `HarborSandboxProvider`（Harbor SDK `>=0.26`） | 中小规模容器隔离、Terminal-Bench 2.0 / Harbor `environment/Dockerfile` 构建上下文兼容 | • `backend` (`str`, 默认 `"docker"`)：Harbor 后端类型，如 `docker`、`modal`、`daytona`、`e2b`、`kata`<br>• `max_concurrent_acquires` (`int \| null`, 默认 `null`)：并发冷启动/构建限流信号量（防瞬时容器创建打爆 Docker / 云 API）<br>• `trials_dir` (`str \| null`, 默认系统临时目录)：Harbor 临时 `TrialPaths` 挂载根目录（`release()` 时自动清理）<br>• `backend_kwargs` (`dict`, 默认 `{}`)：透传给 Harbor `EnvironmentFactory.create_environment` 的附加参数（如 `extra_docker_compose`） |
 | `warm_pool` | `WarmPoolSandboxProvider`（连接 `WarmPoolBroker`） | **大规模多轮容器训练**（提前按镜像预热容器，秒级分配 + 背压 + 租约回收） | • `endpoint` (`str`, **必填**)：`WarmPoolBroker` HTTP 地址<br>• `timeout_s` (`float`, 默认 `60.0`)：基础 HTTP 超时（长耗时 `exec`/`acquire` 自动按 `max(timeout_s, req_timeout + 10s)` 延展） |
@@ -176,9 +198,9 @@ lego_rl:
 
 ## 3. 数据集 Parquet 列契约与训练前静态预检
 
-### 3.1 训练前 1 秒静态预检（`uv run lego-rl check-data`）
+### 3.1 训练前预检（`uv run lego-rl check-data`）
 
-在拉起昂贵的 Ray + SGLang/vLLM 集群前，建议先跑一次内置预检 CLI——它会毫秒级扫描数据集（`.parquet` / `.jsonl` / `.json`）与配置：校验 `uid` 是否违规含 `_`、`data_source` 是否全部在 `lego_rl.environments` 注册、`verl` V1 必配开关（`return_raw_chat` / `transfer_queue` / Score Centering 约束）是否正确，并对每个域抽样执行一次真实 `env.reset()` + `env.close()` 干跑体检：
+在拉起昂贵的 Ray + SGLang/vLLM 集群前，建议先跑一次内置预检 CLI——它会扫描数据集（`.parquet` / `.jsonl` / `.json`）与配置：校验 `uid` 是否违规含 `_`、`data_source` 是否全部在 `lego_rl.environments` 注册、`verl` V1 必配开关（`return_raw_chat` / `transfer_queue` / Score Centering 约束）是否正确，并抽样执行本地环境的 `reset()` 与 `close()`。远程环境与 Harness 跳过实际交互。即使关闭干跑，预检仍会导入工厂并构造所需的 Provider 与组级构建器，请只加载可信配置。
 
 ```bash
 uv run lego-rl check-data data/train.parquet data/val.parquet \

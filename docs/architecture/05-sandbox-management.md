@@ -169,6 +169,8 @@ flowchart TB
 
 ## 6. 各沙箱后端实操部署速查
 
+自定义后端可通过 `provider: custom` 和同步 `factory` 注入，无需在框架中登记平台名。配置工厂按 Worker、按域构造 Provider，环境负责逐条释放租约。注册表关闭时依次调用所持有的组级构建器和 Provider 的可选异步 `aclose()`。调用方显式传入的实例仍由调用方管理。
+
 > 完整 Hydra 参数表见 [`docs/guides/configuration-reference.md`](../guides/configuration-reference.md#23-沙箱配置lego_rlsandbox)。
 
 ### 6.1 Tier-1 无状态代码池（SandboxFusion）

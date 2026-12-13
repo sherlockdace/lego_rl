@@ -13,8 +13,8 @@ Verifies exact ``verl 0.11.0.dev`` integration contracts without requiring
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import json
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -23,12 +23,12 @@ import numpy as np
 import pytest
 
 from lego_rl.adapters.verl import (
-    InMemoryTransferQueueBackend,
-    LegoAgentLoopManager,
-    LegoRolloutWorker,
     PROMPT_FAILURE,
     PROMPT_FINISHED,
     SESSION_FINISHED,
+    InMemoryTransferQueueBackend,
+    LegoAgentLoopManager,
+    LegoRolloutWorker,
     VerlContinuousTokenBuilder,
     VerlPolicyClient,
     VerlTrajectoryConverter,
@@ -51,8 +51,8 @@ from lego_rl.env import (
     Action,
     DefaultEnvGroupBuilder,
     EnvGroupBuilder,
-    EnvRegistry,
     Environment,
+    EnvRegistry,
     Observation,
     RewardResult,
     StepResult,
@@ -753,3 +753,180 @@ def test_cli_sync_entrypoint(tmp_path: Path) -> None:
         ]
     )
     assert code == 0
+
+
+async def test_single_environment_rollout_applies_to_fallback_and_preflight(tmp_path: Path) -> None:
+    """Use tmp_path for an aliased dataset and verify preflight, train and validation routing."""
+    from lego_rl.cli import check_datasets
+
+    config = {
+        "lego_rl": {
+            "environment": {
+                "domain": "math",
+                "factory": f"{__name__}:_SimpleMathEnv",
+                "rollout": {"group_size": 2, "temperature": 0.3, "max_turns": 1},
+            }
+        }
+    }
+    row = {"uid": "q1", "data_source": "quiz", "prompt": "6+6", "ground_truth": {"answer": 12}}
+    path = tmp_path / "quiz.jsonl"
+    path.write_text(json.dumps(row), encoding="utf-8")
+    report = await check_datasets([path], config=config)
+    assert report.ok and report.dry_run_domains["quiz"] == ["calculate"]
+    tokenizer = SimpleUTF8TokenBuilder()
+    client = _FakeLLMServerClient(tokenizer)
+    backend = InMemoryTransferQueueBackend()
+    (worker,) = create_verl_workers(config, client, use_ray=False, tokenizer=tokenizer, tq_backend=backend)
+    await worker.generate_sequences([row])
+    await worker.wait_all()
+    await worker.generate_sequences([{**row, "validate": True}])
+    await worker.aclose()
+    assert [call["sampling_params"]["temperature"] for call in client.calls] == [0.3, 0.3, 0.0]
+    assert backend.tags["train"]["q1"]["status"] == PROMPT_FINISHED
+
+
+@pytest.mark.parametrize(
+    ("settings", "key"),
+    [
+        ({"rollout": {"group_size": 2, "min_group_size": 3}}, "min_group_size"),
+        ({"rollout": {"step_timeout_s": -1}}, "step_timeout_s"),
+        ({"rollout": {"verify_timeout_s": float("inf")}}, "verify_timeout_s"),
+        ({"rollout": {"max_turns": 0}}, "max_turns"),
+        ({"rollout": {"max_truns": 2}}, "max_truns"),
+        ({"kwargs": {"bonnus": 1}}, "bonnus"),
+        ({"sandbox": {"provider": "code_pool"}}, "endpoint"),
+        ({"sandbox": {"provider": "custom", "factory": "builtins:dict"}}, "SandboxProvider"),
+        ({"type": "remote_http", "factory": None}, "endpoint"),
+        ({"endpoint": "http://example.test"}, "factory"),
+    ],
+)
+async def test_preflight_detects_unused_domain_errors(tmp_path: Path, settings: dict, key: str) -> None:
+    """Check that settings on an unsampled domain report key even with resets disabled in tmp_path."""
+    from lego_rl.cli import check_datasets
+
+    path = tmp_path / "data.jsonl"
+    path.write_text('{"prompt":"test","data_source":"ok"}', encoding="utf-8")
+    env = {"factory": f"{__name__}:make_injected_env"}
+    config = {"lego_rl": {"environments": {"ok": env, "broken": {**env, **settings}}}}
+    report = await check_datasets([path], config=config, dry_run_reset=0)
+    assert any("broken" in issue.message and key in issue.message for issue in report.errors), report.errors
+
+
+async def test_configured_provider_sharing_and_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use monkeypatch to track provider injection, sharing and cleanup across worker and CLI."""
+    from unittest.mock import AsyncMock, Mock
+
+    from lego_rl.cli import check_datasets
+    from lego_rl.sandbox import LocalSubprocessSandboxProvider
+
+    provider = LocalSubprocessSandboxProvider()
+    provider.aclose = AsyncMock()
+    factory = Mock(return_value=provider)
+    monkeypatch.setattr(f"{__name__}.make_provider", factory, raising=False)
+    lego = {
+        "environment": {"factory": f"{__name__}:make_injected_env"},
+        "sandbox": {"provider": "custom", "factory": f"{__name__}:make_provider", "kwargs": {"pool": "dev"}},
+    }
+    registry, domain = build_env_registry_from_lego_config(lego)
+    envs = await registry.create_group_builder(domain).make_envs(TaskSpec(task_id="x", prompt=[]), 2)
+    assert envs[0] is not envs[1]
+    assert all(env.sandbox_provider is env.verify_provider is provider for env in envs)
+    factory.assert_called_once_with(pool="dev")
+    await registry.aclose()
+    await registry.aclose()
+    provider.aclose.assert_awaited_once()
+
+    tokenizer = SimpleUTF8TokenBuilder()
+    (worker,) = create_verl_workers(
+        {"lego_rl": lego},
+        _FakeLLMServerClient(tokenizer),
+        use_ray=False,
+        tokenizer=tokenizer,
+        tq_backend=InMemoryTransferQueueBackend(),
+    )
+    await worker.aclose()
+    assert provider.aclose.await_count == 2
+
+    report = await check_datasets(config={"lego_rl": lego})
+    assert [issue.code for issue in report.errors] == ["no_dataset_files"]
+    assert provider.aclose.await_count == 3
+
+
+def test_rollout_precedence_and_domain_isolation() -> None:
+    """Validate merged overrides, inherited bounds and untouched validation sampling."""
+    config = {
+        "actor_rollout_ref": {"rollout": {"n": 4, "val_kwargs": {"n": 2, "temperature": 0.1}}},
+        "lego_rl": {
+            "rollout": {"min_group_size": 3, "temperature": 0.2, "sampling_params": {"seed": 42}},
+            "environments": {
+                "a": {
+                    "rollout": {
+                        "group_size": 1,
+                        "min_group_size": None,
+                        "max_turns": 3,
+                        "retry_after_first_turn": "false",
+                        "temperature": 0.5,
+                        "sampling_params": {"temperature": 0.7},
+                    }
+                },
+                "b": {"rollout": {"max_turns": 2}},
+            },
+        },
+    }
+    base = build_rollout_configs_from_verl_config(config)
+    train, val = build_domain_rollout_configs_from_verl_config(config, *base)
+    assert train["a"].effective_min_group_size == 1
+    assert train["a"].sampling_params["temperature"] == 0.7
+    assert train["a"].sampling_params["seed"] == 42
+    assert not train["a"].retry_after_first_turn and not val["a"].retry_after_first_turn
+    assert train["b"].sampling_params["temperature"] == base[0].sampling_params["temperature"] == 0.2
+    assert val["a"].group_size == 2 and val["a"].max_turns == 3
+    assert val["a"].sampling_params["temperature"] == 0.1 and "seed" not in val["a"].sampling_params
+    del config["lego_rl"]["environments"]["a"]["rollout"]["min_group_size"]
+    with pytest.raises(ValueError, match="min_group_size"):
+        build_domain_rollout_configs_from_verl_config(config, *base)
+
+
+async def test_custom_task_conversion_in_preflight_and_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pytestconfig: pytest.Config,
+) -> None:
+    """Use monkeypatch and pytestconfig to load the example and check rows in tmp_path across both paths."""
+    monkeypatch.syspath_prepend(pytestconfig.rootpath)
+    from lego_rl.cli import check_datasets
+
+    config = {
+        "lego_rl": {
+            "task_spec_converter": "examples.environments.python_bugfix.env:row_to_task_spec",
+            "environment": {"domain": "python_bugfix", "factory": f"{__name__}:make_injected_env"},
+        }
+    }
+    row = {
+        "task_id": "bug-1",
+        "uid": "uid-1",
+        "prompt": [{"role": "user", "content": "fix"}],
+        "initial_files": {"a.py": ""},
+        "hidden_tests": {"a.py": "private"},
+    }
+    path = tmp_path / "raw.jsonl"
+    path.write_text(json.dumps(row), encoding="utf-8")
+    invalid = await check_datasets([path], config=config)
+    assert any(i.code == "task_spec_conversion_error" and i.row == 0 for i in invalid.errors), invalid.errors
+    backend = InMemoryTransferQueueBackend()
+    tokenizer = SimpleUTF8TokenBuilder()
+    client = _FakeLLMServerClient(tokenizer)
+    (worker,) = create_verl_workers(config, client, use_ray=False, tokenizer=tokenizer, tq_backend=backend)
+    await worker.generate_sequences([row])
+    await worker.wait_all()
+    assert backend.tags["train"]["uid-1"]["status"] == PROMPT_FAILURE and not client.calls
+
+    row["hidden_tests"] = {"test.py": "private"}
+    row["uid"] = "uid-2"
+    path.write_text(json.dumps(row), encoding="utf-8")
+    valid = await check_datasets([path], config=config)
+    assert valid.ok and not valid.warnings and valid.domain_counts == {"python_bugfix": 1}
+    await worker.generate_sequences([row])
+    await worker.aclose()
+    assert backend.tags["train"]["uid-2"]["status"] == PROMPT_FINISHED
+    assert len(client.calls) == 1

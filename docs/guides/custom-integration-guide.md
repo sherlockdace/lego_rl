@@ -458,46 +458,67 @@ class MyCloudSandboxProvider(SandboxProvider):
         ...
 ```
 
-### 4.2 将自定义 `SandboxProvider` 接入训练的两种方式
+### 4.2 通过配置接入自定义 SandboxProvider
 
-1. **方式 1（最轻量）— 在自定义工厂函数内直接传入**：
-   ```python
-   from lego_rl.sandbox import SandboxEnvironment
-   from my_infra.custom_sandbox import MyCloudSandboxProvider
+**直接注入**适合已经实现 `SandboxProvider` 的项目。下面的工厂路径可直接运行，示范如何通过同一接口加载本地后端。切换私有平台时，换成自己的同步工厂并填写它需要的非敏感参数即可。密钥由工厂从部署环境读取。
 
-   _PROVIDER = MyCloudSandboxProvider(api_base="http://my-sandbox-api", api_token="...")
+```yaml
+lego_rl:
+  task_spec_converter: examples.environments.python_bugfix.env:row_to_task_spec  # 解析示例原始 JSONL 行
+  environment:
+    domain: python_bugfix  # 与示例数据集的任务域一致
+    factory: examples.environments.python_bugfix.env:create_env  # 声明 sandbox_provider 参数的同步工厂
+  sandbox:
+    provider: custom  # 加载下方指定的 SandboxProvider 子类或返回其实例的函数
+    factory: lego_rl.sandbox:LocalSubprocessSandboxProvider  # 仅用于可信本地调试
+    kwargs:
+      scrub_host_env: true  # 过滤宿主机敏感变量，不能替代进程隔离
+```
 
-   def create_coding_env():
-       return SandboxEnvironment(_PROVIDER, verifier=my_verifier)
-   ```
-   Hydra 配置只需 `+lego_rl.environment.type=custom +lego_rl.environment.factory=my_pkg:create_coding_env`。
+同一 Worker 的同一域共享注入的 Provider，逐条创建独立的环境和沙箱租约。需要不同的验证后端时，单独配置 `verify_sandbox`。未配置时，`verify_provider` 复用 `sandbox_provider`。环境在 `close()` 归还自己的租约，Provider 如需释放共享连接池可实现异步 `aclose()`。默认 Worker 和预检负责关闭它们。
 
-2. **方式 2（推荐用于大规模集群）— 用 `WarmPoolBroker` 包装成共享温池服务**：
-   只要 8 行代码把你的 `MyCloudSandboxProvider` 套上 `WarmPoolBroker`，立刻获得**按镜像预热温池、HTTP 503 背压、孤儿租约自动回收（Lease Reaper）和 Prometheus `/metrics`**，并且所有接收 `sandbox_provider` 注入的环境与 `harness` 都能通过 `+lego_rl.sandbox.provider=warm_pool` 直接复用：
+离线评测可以复用相同的 `lego_rl` 节点。下面假设调用者已准备好配置字典 `config`、协调器 `coordinator`、任务列表 `tasks` 和评测参数 `rollout_config`，代码运行在异步函数内。
 
-   ```python
-   # serve_warm_pool.py
-   import uvicorn
-   from lego_rl.sandbox import WarmPoolBroker
-   from my_infra.custom_sandbox import MyCloudSandboxProvider
+```python
+from lego_rl.bridge import EvalRunner
+from lego_rl.bridge.environment_config import build_env_registry_from_lego_config
 
-   backend = MyCloudSandboxProvider(api_base="http://my-sandbox-api", api_token="...")
-   broker = WarmPoolBroker(
-       backend,
-       max_active_sandboxes=512,
-       warm_pool_targets={"python:3.12-slim": 32},
-       reaper_interval_s=5.0,
-   )
+registry, default = build_env_registry_from_lego_config(config["lego_rl"])
+try:
+    runner = EvalRunner(coordinator, env_registry=registry, default_env_name=default)
+    report = await runner.evaluate(tasks, rollout_config)
+finally:
+    await registry.aclose()
+```
 
-   if __name__ == "__main__":
-       uvicorn.run(broker.app, host="0.0.0.0", port=8090)
-   ```
-   训练侧直接配置：
-   ```bash
-   +lego_rl.sandbox.provider=warm_pool \
-   +lego_rl.sandbox.endpoint=http://warm-pool-broker:8090 \
-   +lego_rl.sandbox.timeout_s=60.0
-   ```
+### 4.3 用 `WarmPoolBroker` 包装成共享温池服务
+
+把你的 `MyCloudSandboxProvider` 套上 `WarmPoolBroker`，立刻获得**按镜像预热温池、HTTP 503 背压、孤儿租约自动回收（Lease Reaper）和 Prometheus `/metrics`**，并且所有接收 `sandbox_provider` 注入的环境与 `harness` 都能通过 `+lego_rl.sandbox.provider=warm_pool` 直接复用：
+
+```python
+# serve_warm_pool.py
+import os
+import uvicorn
+from lego_rl.sandbox import WarmPoolBroker
+from my_infra.custom_sandbox import MyCloudSandboxProvider
+
+backend = MyCloudSandboxProvider(api_base="http://my-sandbox-api", api_token=os.environ["SANDBOX_API_TOKEN"])
+broker = WarmPoolBroker(
+    backend,
+    max_active_sandboxes=512,
+    warm_pool_targets={"python:3.12-slim": 32},
+    reaper_interval_s=5.0,
+)
+
+if __name__ == "__main__":
+    uvicorn.run(broker.app, host="0.0.0.0", port=8090)
+```
+训练侧直接配置：
+```bash
++lego_rl.sandbox.provider=warm_pool \
++lego_rl.sandbox.endpoint=http://warm-pool-broker:8090 \
++lego_rl.sandbox.timeout_s=60.0
+```
 
 > **进阶：用 Go / Rust 实现高性能 WarmPool Broker**：只需实现 [`src/lego_rl/sandbox/warm_pool.py`](../../src/lego_rl/sandbox/warm_pool.py) 中定义的 8 个 REST 接口（`POST /v1/sandboxes/acquire`、`POST /v1/sandboxes/{id}/exec`、`PUT /v1/sandboxes/{id}/files`、`GET /v1/sandboxes/{id}/files?remote_path=...`、`DELETE /v1/sandboxes/{id}?dirty=true`、`POST /v1/prefetch`、`GET /v1/health`、`GET /metrics`），`WarmPoolSandboxProvider` 即可无缝切换，训练侧零改动。
 >

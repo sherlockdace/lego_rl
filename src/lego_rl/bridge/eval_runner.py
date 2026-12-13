@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 
 from lego_rl.bridge.coordinator import GroupRolloutCoordinator, GroupRolloutResult, RolloutConfig
 from lego_rl.env.protocol import EnvGroupBuilder, RewardResult, TaskSpec, VerifyStatus
-from lego_rl.env.registry import EnvRegistry
+from lego_rl.env.registry import EnvRegistry, resolve_task_environment
 from lego_rl.env.verifier import aggregate_metrics_by_domain
 
 
@@ -49,12 +49,6 @@ class EvalRunner:
         self._default_builder = default_group_builder
         self._default_env_name = default_env_name
 
-    def _resolve_builder(self, task: TaskSpec) -> EnvGroupBuilder:
-        if self._registry is not None:
-            return self._registry.resolve_group_builder(task, default_name=self._default_env_name)
-        assert self._default_builder is not None
-        return self._default_builder
-
     async def evaluate(
         self,
         tasks: Sequence[TaskSpec],
@@ -63,7 +57,11 @@ class EvalRunner:
         domain_configs: Mapping[str, RolloutConfig] | None = None,
         max_concurrency: int = 16,
     ) -> EvalReport:
-        """Execute all ``tasks`` concurrently and compute global + per-domain metrics."""
+        """Return an EvalReport for tasks with up to max_concurrency simultaneous groups.
+
+        Use config unless domain_configs overrides it for the resolved environment.
+        Metrics retain the input task domain. Nonpositive concurrency raises ValueError.
+        """
         if max_concurrency <= 0:
             raise ValueError(f"max_concurrency must be positive, got {max_concurrency}")
 
@@ -71,8 +69,11 @@ class EvalRunner:
         semaphore = asyncio.Semaphore(max_concurrency)
 
         async def _run_one(task: TaskSpec) -> tuple[TaskSpec, GroupRolloutResult]:
-            builder = self._resolve_builder(task)
-            task_cfg = domain_configs.get(task.domain, config) if domain_configs else config
+            """Run task with its resolved builder and return it alongside the group result."""
+            domain, builder = resolve_task_environment(
+                task, self._registry, self._default_env_name, self._default_builder
+            )
+            task_cfg = domain_configs.get(domain, config) if domain_configs else config
             async with semaphore:
                 result = await self._coordinator.run_group(task, builder, task_cfg, partition="eval")
             return task, result

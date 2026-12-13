@@ -8,10 +8,12 @@ Fallback, ``INFRA_ERROR`` exclusion, multi-domain routing, and ``tq_schema`` out
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from lego_rl._config import cfg_get, import_symbol
 from lego_rl.adapters.verl.converter import (
     PROMPT_FAILURE,
     PROMPT_FINISHED,
@@ -34,8 +36,18 @@ from lego_rl.bridge.policy_client import AbstractPolicyClient, ToolParser
 from lego_rl.bridge.rollout_logger import RolloutJsonlLogger
 from lego_rl.bridge.token_builder import ConversationTokenBuilder, TokenizerProtocol
 from lego_rl.env.protocol import EnvGroupBuilder, TaskSpec
-from lego_rl.env.registry import EnvRegistry
+from lego_rl.env.registry import EnvRegistry, resolve_task_environment
 from lego_rl.provenance.store import ProvenanceStore
+
+__all__ = [
+    "InMemoryTransferQueueBackend",
+    "LegoAgentLoopManager",
+    "LegoRolloutWorker",
+    "TransferQueueBackend",
+    "VerlTransferQueueBackend",
+    "configured_task_converter",
+    "prompt_dict_to_task_spec",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +135,33 @@ def prompt_dict_to_task_spec(prompt: dict[str, Any]) -> TaskSpec:
     )
 
 
+TaskConverter = Callable[[dict[str, Any]], TaskSpec]
+
+
+def configured_task_converter(lego_cfg: Any) -> TaskConverter | None:
+    """Return the optional synchronous row converter named by lego_cfg.task_spec_converter.
+
+    Invalid imports and incompatible signatures fail at startup. The returned
+    callable validates its result before routing a task to an environment.
+    """
+    path = cfg_get(lego_cfg, "task_spec_converter")
+    if path is None:
+        return None
+    convert = import_symbol(path)
+    if inspect.iscoroutinefunction(convert):
+        raise TypeError("task_spec_converter must be synchronous.")
+    inspect.signature(convert).bind({})
+
+    def checked(row: dict[str, Any]) -> TaskSpec:
+        """Convert row to a TaskSpec or raise TypeError for a broken converter contract."""
+        task = convert(row)
+        if not isinstance(task, TaskSpec):
+            raise TypeError(f"task_spec_converter {path!r} must return TaskSpec.")
+        return task
+
+    return checked
+
+
 class LegoRolloutWorker:
     """Async rollout worker driving ``GroupRolloutCoordinator`` and writing to TransferQueue."""
 
@@ -137,6 +176,7 @@ class LegoRolloutWorker:
         domain_rollout_configs: Mapping[str, RolloutConfig] | None = None,
         domain_val_rollout_configs: Mapping[str, RolloutConfig] | None = None,
         env_registry: EnvRegistry | None = None,
+        owns_env_registry: bool = False,
         default_group_builder: EnvGroupBuilder | None = None,
         default_env_name: str | None = None,
         provenance_store: ProvenanceStore | None = None,
@@ -145,8 +185,17 @@ class LegoRolloutWorker:
         converter: VerlTrajectoryConverter | None = None,
         rollout_logger: RolloutJsonlLogger | None = None,
         include_non_trainable: bool = False,
-        task_spec_converter: Callable[[dict[str, Any]], TaskSpec] = prompt_dict_to_task_spec,
+        task_spec_converter: TaskConverter = prompt_dict_to_task_spec,
     ) -> None:
+        """Create a worker using policy_client and tokenizer to publish groups to tq_backend.
+
+        rollout_config and val_rollout_config set defaults, overridden by
+        domain_rollout_configs and domain_val_rollout_configs. Resolve tasks from
+        task_spec_converter through env_registry with optional default_env_name,
+        or supply default_group_builder. Set owns_env_registry to close it on shutdown.
+        provenance_store, tool_parser and rollout_logger configure the coordinator.
+        packer and converter customize output, and include_non_trainable includes probes.
+        """
         if env_registry is None and default_group_builder is None:
             raise ValueError("Provide either env_registry or default_group_builder.")
         self._tq = tq_backend
@@ -155,6 +204,7 @@ class LegoRolloutWorker:
         self._domain_rollout_configs = dict(domain_rollout_configs or {})
         self._domain_val_rollout_configs = dict(domain_val_rollout_configs or {})
         self._registry = env_registry
+        self._owns_env_registry = owns_env_registry
         self._default_builder = default_group_builder
         self._default_env_name = default_env_name
         self._coordinator = GroupRolloutCoordinator(
@@ -169,12 +219,6 @@ class LegoRolloutWorker:
         self._include_non_trainable = include_non_trainable
         self._task_spec_converter = task_spec_converter
         self.background_tasks: set[asyncio.Task[Any]] = set()
-
-    def _resolve_builder(self, task: TaskSpec) -> EnvGroupBuilder:
-        if self._registry is not None:
-            return self._registry.resolve_group_builder(task, default_name=self._default_env_name)
-        assert self._default_builder is not None
-        return self._default_builder
 
     async def generate_sequences(self, batch: Any) -> None:
         """Spawn non-blocking background group rollouts for every prompt in ``batch``."""
@@ -191,11 +235,16 @@ class LegoRolloutWorker:
             await asyncio.gather(*list(self.background_tasks))
 
     async def aclose(self) -> None:
-        """Await pending rollouts and release worker-owned coordinator resources."""
-        await self.wait_all()
-        await self._coordinator.aclose()
+        """Drain rollouts, close the coordinator and release owned environment resources."""
+        try:
+            await self.wait_all()
+            await self._coordinator.aclose()
+        finally:
+            if self._owns_env_registry and self._registry is not None:
+                await self._registry.aclose()
 
     async def _run_prompt_group(self, prompt: dict[str, Any], *, partition_id: str) -> None:
+        """Roll out prompt and publish its group or failure status to partition_id."""
         uid = str(prompt["uid"])
         if "_" in uid:
             await self._tq.async_kv_put(
@@ -216,16 +265,20 @@ class LegoRolloutWorker:
 
         try:
             task = self._task_spec_converter(prompt)
-            builder = self._resolve_builder(task)
+            domain, builder = resolve_task_environment(
+                task, self._registry, self._default_env_name, self._default_builder
+            )
             if partition_id == "val":
                 cfg = self._domain_val_rollout_configs.get(
-                    task.domain,
+                    domain,
                     self._val_rollout_config if self._val_rollout_config is not None else self._rollout_config,
                 )
             else:
-                cfg = self._domain_rollout_configs.get(task.domain, self._rollout_config)
+                cfg = self._domain_rollout_configs.get(domain, self._rollout_config)
             if "__rollout_n__" in prompt:
                 n = int(prompt["__rollout_n__"])
+                if n <= 0:
+                    raise ValueError("__rollout_n__ must be positive.")
                 cfg = cfg.model_copy(
                     update={
                         "group_size": n,
@@ -415,15 +468,15 @@ class LegoAgentLoopManager:
 
     @staticmethod
     def _build_workers_from_config(config: Any, llm_client: Any) -> list[Any]:
-        """Optional Hydra-config bootstrap hook for ``verl`` V1 ``agent_loop_manager_class``."""
-        from lego_rl.adapters.verl.factory import _cfg_get, _import_symbol, create_verl_workers
+        """Build and return workers for config and llm_client, or an empty list without lego_rl."""
+        from lego_rl.adapters.verl.factory import create_verl_workers
 
-        lego_cfg = _cfg_get(config, "lego_rl")
+        lego_cfg = cfg_get(config, "lego_rl")
         if lego_cfg is None:
             return []
-        factory_fqn = _cfg_get(lego_cfg, "worker_factory")
+        factory_fqn = cfg_get(lego_cfg, "worker_factory")
         if factory_fqn:
-            factory = _import_symbol(str(factory_fqn))
+            factory = import_symbol(str(factory_fqn))
             return list(factory(config, llm_client))
         return create_verl_workers(config, llm_client)
 

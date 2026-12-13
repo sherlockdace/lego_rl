@@ -30,6 +30,10 @@
 | **`Continuous Token Builder` & `TransferQueue` TensorDict 契约** (`verl.utils.tokenizer.continuous_token_wiring` / `tq_schema`) | `VerlContinuousTokenBuilder` & `VerlTrajectoryConverter` (`lego_rl.adapters.verl`) | 封装 `verl` 原生 `ContinuousTokenBuilder`（`build_initial_tokens` / `merge_assistant_tokens` / `merge_context_tokens`，含模型特定边界 token 裁剪对齐）实现 `ConversationTokenBuilder` 协议；将对齐后的 `PackedSubTrajectory` 直接打包为符合 `verl` V1 `TransferQueue` 契约的变长 `TensorDict`（`prompts`, `responses`, `response_mask`, `loss_mask`, `input_ids`, `position_ids`, `rollout_log_probs`, `routed_experts`, `rollout_topk_*`, `rm_scores`, 以及含 `turn_provenance_refs` 的 `extra_fields`）与 `tq_schema` tags（`min_global_steps` / `max_global_steps`）。 |
 | **Worker 装配与 `verl` 工具解析复用** (`verl.experimental.agent_loop.tool_parser` / Hydra) | `factory.py` (`lego_rl.adapters.verl.factory`) | 默认 Hydra Worker 装配器，负责拉起 Ray/本地 `LegoRolloutWorker`、复用 `verl` 内置多家族 `ToolParser`，并直接把 `rollout_log_probs` 及 `verl` 原生多轮采样字段对齐写入 `TransferQueue`；**所有 RL 算法（Rollout IS/RS、Score Centering、PPO/GRPO/StableReinforce Loss 与 Advantage）100% 留给上游 `verl`，`lego-rl` 不实现 `loss_hooks`**。 |
 
+可选的 `lego_rl.task_spec_converter` 指向一个接收行字典并返回 `TaskSpec` 的同步函数，预检与 Worker 在环境路由前调用。默认保留标准行映射。转换器应只做轻量字段映射，将判分数据放入 `ground_truth`。
+
+环境装配由 `bridge.environment_config` 负责，`adapters.verl.rollout_config` 负责合并和校验全局、单环境和多域参数。原 `adapters.verl.factory` 的公开导入路径保持可用。Worker 与离线评测使用同一个已解析域名选择构建器和分域参数，原始 `TaskSpec.domain` 保持不变。默认工厂创建的 Worker 关闭时会释放注册表资源。手动传入注册表时默认由调用方关闭，可通过 `owns_env_registry=True` 转移给 Worker。
+
 > **关键依赖兼容性提示（实测发现）**：上游 `verl 0.11.0.dev` 在 `verl/pyproject.toml` 中声明了 `requires-python = ">=3.10,<3.13"`（受 PyTorch / vLLM / SGLang 原生 wheel 栈约束）。`Remote Env Server` 等独立服务可以使用任意 Python 版本（如 3.13+），但 `lego-rl` 包本身需要能装进 `verl` 的 `.venv`（供 `adapters/verl` 被 import），因此 `lego-rl` 已在 `pyproject.toml` 中声明 `requires-python = ">=3.12"`（`.python-version = 3.12`，同时兼容 3.12 与 3.13+）。
 
 ---

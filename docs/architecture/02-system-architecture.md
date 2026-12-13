@@ -148,6 +148,7 @@ src/lego_rl/
 │   ├── store.py          # 可选侧车 ProvenanceStore 与 MemoryProvenanceStore（UTC TTL + step GC）
 │   └── schema.py         # PluginTensorRegistry（声明响应对齐与 padding 规则）
 ├── bridge/               # [编排桥接层] 独立于具体 trainer，依赖 env + sandbox + provenance
+│   ├── environment_config.py # 训练、预检和离线评测共用的环境装配与沙箱注入
 │   ├── episode.py        # EpisodeRunner（单条轨迹异步多轮执行、超时与首轮前无偏重试、Provenance 防泄漏）
 │   ├── coordinator.py    # GroupRolloutCoordinator（组级协程并发调度、早停、故障与陈旧度治理）
 │   ├── rollout_logger.py # RolloutDebugConfig & RolloutJsonlLogger（非阻塞 O_APPEND 轨迹抽样与错误落盘）
@@ -165,6 +166,7 @@ src/lego_rl/
         ├── tq_backend.py # TransferQueueBackend、VerlTransferQueueBackend 与 InMemoryTransferQueueBackend
         ├── llm_client.py # VerlPolicyClient（对接 LLMServerClient）与无状态 VerlContinuousTokenBuilder
         ├── converter.py  # VerlTrajectoryConverter（PackedSubTrajectory -> tq_schema 变长 TensorDict）
+        ├── rollout_config.py # 全局和分域参数合并、训练与验证配置校验
         └── factory.py    # 默认 Hydra Worker 装配器（Ray / Local CPU 双模式）
 ```
 
