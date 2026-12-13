@@ -8,7 +8,6 @@ Fallback, ``INFRA_ERROR`` exclusion, multi-domain routing, and ``tq_schema`` out
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -25,17 +24,19 @@ from lego_rl.adapters.verl.converter import (
     session_tag,
     trajectory_key,
 )
+from lego_rl.adapters.verl.dataset import prompt_dict_to_task_spec
 from lego_rl.adapters.verl.tq_backend import (
     InMemoryTransferQueueBackend,
     TransferQueueBackend,
     VerlTransferQueueBackend,
 )
 from lego_rl.bridge.coordinator import GroupRolloutCoordinator, RolloutConfig
+from lego_rl.bridge.environment_config import TaskConverter, configured_task_converter
 from lego_rl.bridge.packer import TrajectoryPacker
 from lego_rl.bridge.policy_client import AbstractPolicyClient, ToolParser
 from lego_rl.bridge.rollout_logger import RolloutJsonlLogger
 from lego_rl.bridge.token_builder import ConversationTokenBuilder, TokenizerProtocol
-from lego_rl.env.protocol import EnvGroupBuilder, TaskSpec
+from lego_rl.env.protocol import EnvGroupBuilder
 from lego_rl.env.registry import EnvRegistry, resolve_task_environment
 from lego_rl.provenance.store import ProvenanceStore
 
@@ -96,70 +97,6 @@ def _extract_prompt_items(batch: Any) -> tuple[list[dict[str, Any]], bool]:
                 row[k] = _unwrap_value(v[i])
         items.append(row)
     return items, validate
-
-
-def prompt_dict_to_task_spec(prompt: dict[str, Any]) -> TaskSpec:
-    """Convert a ``verl`` dataset prompt dict into a ``lego_rl.env.TaskSpec``."""
-    uid = str(prompt["uid"])
-    raw_extra = prompt.get("extra_info")
-    extra_info: dict[str, Any] = dict(raw_extra) if isinstance(raw_extra, Mapping) else {}
-
-    raw_prompt = prompt.get("raw_prompt") or prompt.get("prompt") or []
-    if isinstance(raw_prompt, str):
-        messages = [{"role": "user", "content": raw_prompt}]
-    else:
-        messages = [dict(m) for m in raw_prompt]
-
-    reward_model = prompt.get("reward_model")
-    ground_truth: dict[str, Any] = {}
-    if isinstance(reward_model, Mapping) and "ground_truth" in reward_model:
-        gt = reward_model["ground_truth"]
-        ground_truth = dict(gt) if isinstance(gt, Mapping) else {"answer": gt}
-    elif isinstance(prompt.get("ground_truth"), Mapping):
-        ground_truth = dict(prompt["ground_truth"])
-
-    domain = str(
-        prompt.get("domain")
-        or extra_info.get("domain")
-        or prompt.get("data_source")
-        or "default"
-    )
-    sandbox_spec = prompt.get("sandbox_spec") or extra_info.get("sandbox_spec")
-    return TaskSpec(
-        task_id=str(extra_info.get("task_id") or uid),
-        domain=domain,
-        prompt=messages,
-        ground_truth=ground_truth,
-        sandbox_spec=dict(sandbox_spec) if isinstance(sandbox_spec, Mapping) else None,
-        metadata={k: v for k, v in extra_info.items() if k not in {"task_id", "domain", "sandbox_spec"}},
-    )
-
-
-TaskConverter = Callable[[dict[str, Any]], TaskSpec]
-
-
-def configured_task_converter(lego_cfg: Any) -> TaskConverter | None:
-    """Return the optional synchronous row converter named by lego_cfg.task_spec_converter.
-
-    Invalid imports and incompatible signatures fail at startup. The returned
-    callable validates its result before routing a task to an environment.
-    """
-    path = cfg_get(lego_cfg, "task_spec_converter")
-    if path is None:
-        return None
-    convert = import_symbol(path)
-    if inspect.iscoroutinefunction(convert):
-        raise TypeError("task_spec_converter must be synchronous.")
-    inspect.signature(convert).bind({})
-
-    def checked(row: dict[str, Any]) -> TaskSpec:
-        """Convert row to a TaskSpec or raise TypeError for a broken converter contract."""
-        task = convert(row)
-        if not isinstance(task, TaskSpec):
-            raise TypeError(f"task_spec_converter {path!r} must return TaskSpec.")
-        return task
-
-    return checked
 
 
 class LegoRolloutWorker:

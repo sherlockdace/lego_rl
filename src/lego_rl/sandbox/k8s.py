@@ -195,7 +195,10 @@ def build_hardened_pod_manifest(
     for k, v in spec.labels.items():
         safe_key = _sanitize_k8s_label_token(str(k))
         safe_val = _sanitize_k8s_label_token(str(v))
-        labels[f"lego-rl.io/{safe_key}"] = safe_val
+        key = f"lego-rl.io/{safe_key}"
+        if key in labels:
+            raise ValueError(f"Reserved or duplicate Kubernetes label {key!r}.")
+        labels[key] = safe_val
 
     cpu_str = f"{spec.cpu_cores:g}"
     mem_str = f"{spec.memory_mb}Mi"

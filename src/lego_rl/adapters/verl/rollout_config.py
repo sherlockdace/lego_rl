@@ -6,33 +6,10 @@ from typing import Any
 
 from lego_rl._config import cfg_get, config_dict
 from lego_rl.bridge.coordinator import RolloutConfig
-from lego_rl.bridge.environment_config import environment_entries
+from lego_rl.bridge.rollout_config import domain_rollout_configs, rollout_options
 from lego_rl.bridge.rollout_logger import RolloutDebugConfig
 
-_TRAIN_ONLY = {"group_size", "min_group_size", "oversample_size", "baseline_probe_count"}
-_SAMPLING = {"temperature": float, "top_p": float, "top_k": int}
 _PROVENANCE = {"record_rollout_logprobs", "record_sampling_logprobs", "record_stability_info"}
-_SHARED = RolloutConfig.model_fields.keys() - _TRAIN_ONLY - _PROVENANCE - {"sampling_params"}
-
-
-def _overrides(node: Any, path: str, *, global_config: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Split node into shared and training-only overrides, naming path in errors.
-
-    global_config allows the converter's global place_step_rewards setting.
-    """
-    raw = config_dict(node, path)
-    if global_config:
-        raw.pop("place_step_rewards", None)  # Consumed by VerlTrajectoryConverter.
-    unknown = raw.keys() - _SHARED - _TRAIN_ONLY - _SAMPLING.keys() - {"sampling_params"}
-    if unknown:
-        raise ValueError(f"{path}: unknown rollout settings {sorted(unknown)}")
-    shared = {k: v for k, v in raw.items() if k in _SHARED}
-    train = {k: v for k, v in raw.items() if k in _TRAIN_ONLY}
-    sampling = {k: cast(raw[k]) for k, cast in _SAMPLING.items() if k in raw}
-    if raw.get("sampling_params") is not None:
-        sampling.update(config_dict(raw["sampling_params"], f"{path}.sampling_params"))
-    train["sampling_params"] = sampling
-    return shared, train
 
 
 def _sampling_params(node: Any, *, validate: bool) -> dict[str, Any]:
@@ -59,7 +36,9 @@ def build_rollout_configs_from_verl_config(config: Any) -> tuple[RolloutConfig, 
     val = cfg_get(rollout, "val_kwargs")
     lego = cfg_get(config, "lego_rl")
     prov = cfg_get(lego, "provenance")
-    shared, train = _overrides(cfg_get(lego, "rollout", {}), "lego_rl.rollout", global_config=True)
+    raw = config_dict(cfg_get(lego, "rollout", {}), "lego_rl.rollout")
+    raw.pop("place_step_rewards", None)  # Consumed by VerlTrajectoryConverter.
+    shared, train = rollout_options(raw, "lego_rl.rollout")
     truncation = cfg_get(data, "truncation", "left")
     common = {
         "infra_retry_backoff_s": 0.5,
@@ -98,22 +77,31 @@ def build_domain_rollout_configs_from_verl_config(
     Merge onto base_train_cfg and base_val_cfg without mutating them. Raise
     ValueError with the domain name when the combined settings are inconsistent.
     """
-    trains, vals = {}, {}
-    for domain, env in environment_entries(cfg_get(config, "lego_rl")).items():
-        node = cfg_get(env, "rollout")
-        if node is None:
-            continue
-        try:
-            shared, train = _overrides(node, f"{domain}.rollout")
-            train["sampling_params"] = {**base_train_cfg.sampling_params, **train["sampling_params"]}
-            trains[domain] = RolloutConfig(**{**dict(base_train_cfg), **shared, **train})
-            vals[domain] = RolloutConfig(**{**dict(base_val_cfg), **shared})
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid rollout config for domain {domain!r}: {exc}") from exc
-    return trains, vals
+    lego = cfg_get(config, "lego_rl")
+    return (
+        domain_rollout_configs(lego, base_train_cfg),
+        domain_rollout_configs(lego, base_val_cfg, preserve_sampling=True),
+    )
 
 
 def build_rollout_debug_config_from_verl_config(config: Any) -> RolloutDebugConfig:
     """Return validated logging settings from config.lego_rl.debug or disabled defaults."""
     debug = cfg_get(cfg_get(config, "lego_rl"), "debug", {})
     return RolloutDebugConfig(**config_dict(debug, "lego_rl.debug"))
+
+
+def validate_adapter_config(config: Any) -> list[tuple[str, str]]:
+    """Return data-plane issues as code/message pairs for a full verl config.
+
+    Invalid rollout or logging options raise ValueError. Algorithm configuration
+    remains opaque to the adapter.
+    """
+    issues = []
+    if cfg_get(cfg_get(config, "data"), "return_raw_chat") is False:
+        issues.append(("verl_return_raw_chat_false", "LegoAgentLoopManager requires data.return_raw_chat=True."))
+    if cfg_get(cfg_get(config, "transfer_queue"), "enable") is False:
+        issues.append(("verl_transfer_queue_disabled", "LegoAgentLoopManager requires transfer_queue.enable=True."))
+    train, val = build_rollout_configs_from_verl_config(config)
+    build_domain_rollout_configs_from_verl_config(config, train, val)
+    build_rollout_debug_config_from_verl_config(config)
+    return issues

@@ -1,4 +1,4 @@
-"""Command-line interface and pre-training dataset/config validator for ``lego-rl``.
+"""Command-line interface and environment dataset/config validator for ``lego-rl``.
 
 Usage examples:
     # 1. Validate Parquet or JSONL dataset files standalone:
@@ -21,23 +21,20 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 
 from lego_rl import __version__
-from lego_rl.adapters.verl.manager import (
+from lego_rl.bridge.environment_config import (
     TaskConverter,
+    build_env_registry_from_lego_config,
     configured_task_converter,
-    prompt_dict_to_task_spec,
+    native_task_from_row,
 )
-from lego_rl.adapters.verl.rollout_config import (
-    build_domain_rollout_configs_from_verl_config,
-    build_rollout_configs_from_verl_config,
-    build_rollout_debug_config_from_verl_config,
-)
-from lego_rl.bridge.environment_config import build_env_registry_from_lego_config
 from lego_rl.bridge.harness_runner import HarnessEnvironment
+from lego_rl.bridge.rollout_config import build_eval_rollout_configs
+from lego_rl.bridge.rollout_logger import RolloutDebugConfig
 from lego_rl.env.protocol import TaskSpec
 from lego_rl.env.registry import EnvRegistry
 from lego_rl.env.server import RemoteEnvClient
@@ -197,66 +194,11 @@ def load_dataset_rows(path: str | Path, *, max_rows: int | None = None) -> list[
     raise ValueError(f"Unsupported dataset file extension {suffix!r} for {p} (use .parquet, .jsonl, or .json).")
 
 
-_TASK_SPEC_CORE_KEYS = frozenset({"task_id", "domain", "prompt", "ground_truth", "sandbox_spec", "metadata"})
-
-
-def _row_to_task_spec(row: Mapping[str, Any], row_idx: int) -> TaskSpec:
-    """Convert either a ``verl`` Parquet row or a ``TaskSpec`` JSONL row into ``TaskSpec``."""
-    has_verl_shape = any(k in row for k in ("raw_prompt", "data_source", "reward_model", "extra_info", "uid"))
-    if not has_verl_shape and "task_id" in row and "prompt" in row:
-        base = {k: row[k] for k in _TASK_SPEC_CORE_KEYS if k in row}
-        extra_meta = {k: v for k, v in row.items() if k not in _TASK_SPEC_CORE_KEYS}
-        if extra_meta:
-            merged_meta = dict(base.get("metadata") or {})
-            merged_meta.update(extra_meta)
-            base["metadata"] = merged_meta
-        return TaskSpec.model_validate(base)
-    prompt_dict = dict(row)
-    prompt_dict.setdefault("uid", f"row-{row_idx}")
-    return prompt_dict_to_task_spec(prompt_dict)
-
-
-def _check_verl_config_flags(config: Mapping[str, Any], issues: list[CheckIssue]) -> None:
-    data_cfg = config.get("data")
-    if isinstance(data_cfg, Mapping) and data_cfg.get("return_raw_chat") is False:
-        issues.append(
-            CheckIssue(
-                level="error",
-                code="verl_return_raw_chat_false",
-                message="`data.return_raw_chat` is False; `LegoAgentLoopManager` requires `data.return_raw_chat=True`.",
-            )
-        )
-
-    tq_cfg = config.get("transfer_queue")
-    if isinstance(tq_cfg, Mapping) and tq_cfg.get("enable") is False:
-        issues.append(
-            CheckIssue(
-                level="error",
-                code="verl_transfer_queue_disabled",
-                message="`transfer_queue.enable` is False; `verl` V1 `LegoAgentLoopManager` requires `transfer_queue.enable=True`.",
-            )
-        )
-
-    algo_rc = (config.get("algorithm") or {}).get("rollout_correction") if isinstance(config.get("algorithm"), Mapping) else None
-    actor_ref = config.get("actor_rollout_ref") if isinstance(config.get("actor_rollout_ref"), Mapping) else {}
-    rollout = actor_ref.get("rollout") if isinstance(actor_ref, Mapping) else {}
-    if isinstance(algo_rc, Mapping) and algo_rc.get("score_centering") is True and isinstance(rollout, Mapping):
-        if str(rollout.get("name", "vllm")) != "vllm":
-            issues.append(
-                CheckIssue(
-                    level="error",
-                    code="score_centering_requires_vllm",
-                    message="Score Centering (`score_centering=True`) currently requires `actor_rollout_ref.rollout.name=vllm`.",
-                )
-            )
-        if int(rollout.get("topk_log_probs") or 0) <= 0:
-            issues.append(
-                CheckIssue(
-                    level="error",
-                    code="score_centering_missing_topk",
-                    message="Score Centering (`score_centering=True`) requires `actor_rollout_ref.rollout.topk_log_probs > 0`.",
-                )
-            )
+def _is_verl_row(row: Mapping[str, Any]) -> bool:
+    """Identify legacy prompt rows by their data-plane fields, allowing native task metadata."""
+    return any(k in row for k in ("raw_prompt", "data_source", "reward_model", "extra_info")) or (
+        "uid" in row and "task_id" not in row
+    )
 
 
 def _resolve_dataset_paths(
@@ -275,18 +217,35 @@ def _resolve_dataset_paths(
     return resolved
 
 
+def _uses_verl(config: Mapping[str, Any]) -> bool:
+    """Return whether config requests the optional adapter's data-plane checks."""
+    data = config.get("data")
+    return "actor_rollout_ref" in config or "transfer_queue" in config or (
+        isinstance(data, Mapping) and "return_raw_chat" in data
+    )
+
+
 def _validate_config_and_registry(
     cfg_dict: Mapping[str, Any],
     report: DatasetCheckReport,
+    uses_verl: bool,
 ) -> tuple[EnvRegistry, str | None] | None:
-    """Check cfg_dict into report and return the registry and preflight fallback if configured."""
+    """Check cfg_dict and optional adapter flags when uses_verl, recording issues in report.
+
+    Return the registry and fallback when environments are configured.
+    """
     if not cfg_dict:
         return None
-    _check_verl_config_flags(cfg_dict, report.issues)
+    lego = cfg_dict.get("lego_rl")
     try:
-        train_cfg, val_cfg = build_rollout_configs_from_verl_config(cfg_dict)
-        build_domain_rollout_configs_from_verl_config(cfg_dict, train_cfg, val_cfg)
-        build_rollout_debug_config_from_verl_config(cfg_dict)
+        if uses_verl:
+            from lego_rl.adapters.verl.rollout_config import validate_adapter_config
+
+            for code, message in validate_adapter_config(cfg_dict):
+                report.issues.append(CheckIssue("error", code, message))
+        elif lego is not None:
+            build_eval_rollout_configs(lego)
+            RolloutDebugConfig.model_validate(lego.get("debug") or {})
     except Exception as exc:
         report.issues.append(
             CheckIssue(level="error", code="invalid_rollout_config", message=f"Invalid rollout config: {exc}")
@@ -297,7 +256,7 @@ def _validate_config_and_registry(
     try:
         registry, default = build_env_registry_from_lego_config(cfg_dict["lego_rl"])
         report.registered_domains = registry.list_group_builders()
-        return registry, default if cfg_dict["lego_rl"].get("environment") is not None else None
+        return registry, default
     except Exception as exc:
         report.issues.append(
             CheckIssue(level="error", code="invalid_env_config", message=f"Invalid lego_rl environment config: {exc}")
@@ -315,9 +274,12 @@ def _scan_dataset_file(
     empty_gt_counter: Counter[str],
     sample_tasks_by_domain: dict[str, list[TaskSpec]],
     task_converter: TaskConverter | None,
+    uses_verl: bool,
+    detect_legacy_rows: bool,
 ) -> None:
     """Scan path up to max_rows, adding validation findings to report.
 
+    Check queue UIDs when uses_verl or detect_legacy_rows identifies adapter input.
     Apply task_converter when supplied. Update domain_counter and empty_gt_counter,
     retaining up to dry_run_reset tasks per domain in sample_tasks_by_domain.
     """
@@ -338,63 +300,54 @@ def _scan_dataset_file(
     seen_uids: set[str] = set()
     for idx, row in enumerate(rows):
         report.total_rows += 1
-        if "uid" in row and row["uid"] is not None:
-            uid_s = str(row["uid"])
-            if "_" in uid_s:
-                report.issues.append(
-                    CheckIssue(
-                        level="error",
-                        code="uid_contains_underscore",
-                        message=f"Row uid={uid_s!r} contains '_', which violates verl V1 tq_schema.uid_of().",
-                        file=file_str,
-                        row=idx,
-                    )
-                )
-            if uid_s in seen_uids:
-                report.issues.append(
-                    CheckIssue(
-                        level="error",
-                        code="duplicate_uid",
-                        message=f"Duplicate uid={uid_s!r} within dataset file.",
-                        file=file_str,
-                        row=idx,
-                    )
-                )
-            seen_uids.add(uid_s)
-
-        raw_prompt = row.get("raw_prompt") if row.get("raw_prompt") is not None else row.get("prompt")
-        if raw_prompt is None or (isinstance(raw_prompt, (str, Sequence)) and len(raw_prompt) == 0):
-            report.issues.append(
-                CheckIssue(
-                    level="error",
-                    code="missing_prompt",
-                    message="Row is missing non-empty `prompt` / `raw_prompt`.",
-                    file=file_str,
-                    row=idx,
-                )
+        legacy = uses_verl or (detect_legacy_rows and task_converter is None and _is_verl_row(row))
+        if legacy:
+            from lego_rl.adapters.verl.dataset import (
+                prompt_dict_to_task_spec,
+                validate_row_uid,
             )
-            continue
 
-        if not isinstance(raw_prompt, str):
-            if not isinstance(raw_prompt, Sequence) or not all(
-                isinstance(m, Mapping) and m.get("role") for m in raw_prompt
-            ):
+            for code, message in validate_row_uid(row, seen_uids):
+                report.issues.append(CheckIssue("error", code, message, file=file_str, row=idx))
+
+        if task_converter is None:
+            raw_prompt = row.get("raw_prompt") if legacy and row.get("raw_prompt") is not None else row.get("prompt")
+            if raw_prompt is None or (isinstance(raw_prompt, (str, Sequence)) and len(raw_prompt) == 0):
                 report.issues.append(
                     CheckIssue(
                         level="error",
-                        code="malformed_prompt_messages",
-                        message="`prompt` must be a non-empty list of `{role, content}` message dicts (or a string).",
+                        code="missing_prompt",
+                        message="Row is missing non-empty `prompt` / `raw_prompt`.",
                         file=file_str,
                         row=idx,
                     )
                 )
                 continue
 
+            if not isinstance(raw_prompt, str):
+                if not isinstance(raw_prompt, Sequence) or not all(
+                    isinstance(m, Mapping) and m.get("role") for m in raw_prompt
+                ):
+                    report.issues.append(
+                        CheckIssue(
+                            level="error",
+                            code="malformed_prompt_messages",
+                            message="`prompt` must be a non-empty list of `{role, content}` message dicts (or a string).",
+                            file=file_str,
+                            row=idx,
+                        )
+                    )
+                    continue
+
         try:
-            if task_converter is None:
-                task = _row_to_task_spec(row, idx)
+            if legacy:
+                task = (task_converter or prompt_dict_to_task_spec)({"uid": f"row-{idx}", **row})
+            elif task_converter:
+                task = task_converter(dict(row))
             else:
-                task = task_converter({"uid": f"row-{idx}", **row})
+                task = native_task_from_row(row, idx)
+            if not task.prompt or not all(m.get("role") for m in task.prompt):
+                raise ValueError("Converted task needs a non-empty chat prompt with roles.")
         except Exception as exc:
             report.issues.append(
                 CheckIssue(
@@ -406,20 +359,6 @@ def _scan_dataset_file(
                 )
             )
             continue
-
-        if "uid" not in row and "_" in task.task_id:
-            report.issues.append(
-                CheckIssue(
-                    level="warning",
-                    code="task_id_contains_underscore",
-                    message=(
-                        f"task_id={task.task_id!r} contains '_' (safe inside extra_info.task_id, "
-                        "but never copy it directly into prompt `uid`)."
-                    ),
-                    file=file_str,
-                    row=idx,
-                )
-            )
 
         if task.sandbox_spec is not None:
             try:
@@ -490,14 +429,19 @@ async def check_datasets(
     config: Mapping[str, Any] | None = None,
     dry_run_reset: int = 1,
     max_rows: int | None = None,
+    adapter: Literal["auto", "native", "verl"] = "auto",
 ) -> DatasetCheckReport:
     """Return a validation report for dataset_paths or the paths in config.
 
+    Set adapter to native to disable legacy schema inference or verl to require queue checks.
     Read up to max_rows per file (None means all) and reset dry_run_reset
     samples per domain (zero disables resets). Close created environments and pools.
     """
     report = DatasetCheckReport()
     cfg_dict: dict[str, Any] = dict(config) if config is not None else {}
+    if adapter not in ("auto", "native", "verl"):
+        raise ValueError(f"Unknown adapter {adapter!r}.")
+    uses_verl = adapter == "verl" or (adapter == "auto" and _uses_verl(cfg_dict))
     resolved_paths = _resolve_dataset_paths(dataset_paths, cfg_dict)
 
     if not resolved_paths:
@@ -529,6 +473,8 @@ async def check_datasets(
             empty_gt_counter=empty_gt_counter,
             sample_tasks_by_domain=sample_tasks_by_domain,
             task_converter=task_converter,
+            uses_verl=uses_verl,
+            detect_legacy_rows=adapter == "auto",
         )
 
     report.domain_counts = dict(domain_counter)
@@ -541,7 +487,7 @@ async def check_datasets(
             )
         )
 
-    resolved = _validate_config_and_registry(cfg_dict, report)
+    resolved = _validate_config_and_registry(cfg_dict, report, uses_verl)
     if resolved is not None:
         registry, default_name = resolved
         try:
@@ -598,14 +544,14 @@ def _format_human_report(report: DatasetCheckReport) -> str:
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="lego-rl",
-        description="lego-rl CLI utilities (version diagnostics & pre-training dataset/config validation).",
+        description="lego-rl CLI utilities (version diagnostics & environment dataset/config validation).",
     )
     parser.add_argument("--version", action="store_true", help="Print lego-rl version and exit.")
     subparsers = parser.add_subparsers(dest="command")
 
     check_p = subparsers.add_parser(
         "check-data",
-        help="Validate Parquet/JSONL datasets, lego_rl domain routing, and dry-run env.reset() before GPU training.",
+        help="Validate Parquet/JSONL datasets, lego_rl domain routing, and dry-run env.reset().",
     )
     check_p.add_argument(
         "files",
@@ -616,7 +562,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "-c",
         "--config",
         default=None,
-        help="Optional YAML/JSON verl + lego_rl config file to validate against.",
+        help="Optional YAML/JSON environment or verl config file to validate against.",
     )
     check_p.add_argument(
         "-s",
@@ -625,6 +571,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="Hydra-style KEY=VALUE override (repeatable, e.g. --set +lego_rl.environments.math.factory=pkg.mod:fn).",
+    )
+    check_p.add_argument(
+        "--adapter",
+        choices=("auto", "native", "verl"),
+        default="auto",
+        help="Select native TaskSpec or verl input checks. Auto also recognizes legacy prompt rows.",
     )
     check_p.add_argument(
         "--dry-run-reset",
@@ -693,6 +645,7 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
             config=cfg if cfg else None,
             dry_run_reset=max(0, int(args.dry_run_reset)),
             max_rows=args.max_rows,
+            adapter=args.adapter,
         )
         if args.json:
             print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))

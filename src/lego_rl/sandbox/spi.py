@@ -29,11 +29,11 @@ class SandboxSpec(BaseModel):
     image: str = "local"
     environment_dir: str | None = None
     workdir: str | None = None
-    cpu_cores: float = Field(default=1.0, gt=0)
+    cpu_cores: float = Field(default=1.0, gt=0, allow_inf_nan=False)
     memory_mb: int = Field(default=2048, gt=0)
     disk_mb: int = Field(default=4096, gt=0)
     network_mode: Literal["none", "egress_proxy"] = "none"
-    lease_ttl_s: float = Field(default=600.0, gt=0)
+    lease_ttl_s: float = Field(default=600.0, gt=0, allow_inf_nan=False)
     max_output_bytes: int = Field(default=65536, gt=0)
     env_vars: dict[str, str] = Field(default_factory=dict)
     labels: dict[str, str] = Field(default_factory=dict)
@@ -112,6 +112,14 @@ def kill_process_tree(proc: asyncio.subprocess.Process) -> None:
 
 class SandboxProvider(ABC):
     """Minimal 5-primitive asynchronous SPI hiding sandbox runtime differences."""
+
+    # A stateful workspace preserves file changes across exec calls within a lease.
+    supports_persistent_workspace = True
+
+    def require_persistent_workspace(self, consumer: str) -> None:
+        """Raise if consumer requires files to survive between commands on this provider."""
+        if not self.supports_persistent_workspace:
+            raise ValueError(f"{consumer} requires a persistent workspace, got {type(self).__name__}.")
 
     @abstractmethod
     async def acquire(self, spec: SandboxSpec, timeout_s: float = 60.0) -> SandboxHandle:

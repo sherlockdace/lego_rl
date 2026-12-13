@@ -25,7 +25,6 @@ from lego_rl.adapters.verl.llm_client import (
 )
 from lego_rl.adapters.verl.manager import (
     LegoRolloutWorker,
-    configured_task_converter,
     prompt_dict_to_task_spec,
 )
 from lego_rl.adapters.verl.rollout_config import (
@@ -37,7 +36,10 @@ from lego_rl.adapters.verl.tq_backend import (
     TransferQueueBackend,
     VerlTransferQueueBackend,
 )
-from lego_rl.bridge.environment_config import build_env_registry_from_lego_config
+from lego_rl.bridge.environment_config import (
+    build_env_registry_from_lego_config,
+    configured_task_converter,
+)
 from lego_rl.bridge.packer import TrajectoryPacker
 from lego_rl.bridge.policy_client import HermesToolParser
 from lego_rl.bridge.rollout_logger import RolloutJsonlLogger

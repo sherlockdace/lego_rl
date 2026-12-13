@@ -1,27 +1,70 @@
-"""Assemble configured environments for training, offline evaluation and preflight."""
+"""Build environments and convert native tasks for evaluation, preflight and optional adapters."""
 
 from __future__ import annotations
 
 import inspect
-import math
+from collections.abc import Callable, Mapping
 from functools import partial
 from typing import Any
-from urllib.parse import urlsplit
 
 from pydantic import TypeAdapter
 
-from lego_rl._config import cfg_get, config_dict, import_symbol
+from lego_rl._config import (
+    cfg_get,
+    config_dict,
+    http_endpoint,
+    import_symbol,
+    positive_seconds,
+)
 from lego_rl.bridge.harness_runner import HarnessEnvironment
-from lego_rl.env.protocol import DefaultEnvGroupBuilder, EnvGroupBuilder
+from lego_rl.env.protocol import DefaultEnvGroupBuilder, EnvGroupBuilder, TaskSpec
 from lego_rl.env.registry import EnvRegistry
 from lego_rl.env.server import RemoteEnvGroupBuilder
-from lego_rl.sandbox.code_pool import StatelessCodePoolProvider
-from lego_rl.sandbox.harbor import HarborSandboxProvider
-from lego_rl.sandbox.k8s import K8sSandboxProvider
-from lego_rl.sandbox.spi import LocalSubprocessSandboxProvider, SandboxProvider
-from lego_rl.sandbox.warm_pool import WarmPoolSandboxProvider
+from lego_rl.sandbox.config import build_sandbox_provider, validate_sandbox_config
 
 _BOOL = TypeAdapter(bool)
+_TASK_SPEC_CORE_KEYS = frozenset(TaskSpec.model_fields)
+
+
+def native_task_from_row(row: Mapping[str, Any], row_idx: int) -> TaskSpec:
+    """Convert a native row using row_idx for anonymous tasks and retain extra fields in metadata."""
+    base = {k: row[k] for k in _TASK_SPEC_CORE_KEYS if k in row}
+    base.setdefault("task_id", f"row-{row_idx}")
+    if isinstance(base.get("prompt"), str):
+        base["prompt"] = [{"role": "user", "content": base["prompt"]}]
+    extra_meta = {k: v for k, v in row.items() if k not in _TASK_SPEC_CORE_KEYS}
+    if extra_meta:
+        merged_meta = dict(base.get("metadata") or {})
+        merged_meta.update(extra_meta)
+        base["metadata"] = merged_meta
+    return TaskSpec.model_validate(base)
+
+
+TaskConverter = Callable[[dict[str, Any]], TaskSpec]
+
+
+def configured_task_converter(lego_cfg: Any) -> TaskConverter | None:
+    """Return the optional synchronous row converter named by lego_cfg.task_spec_converter.
+
+    Invalid imports and incompatible signatures fail at startup. The returned
+    callable validates its result before routing a task to an environment.
+    """
+    path = cfg_get(lego_cfg, "task_spec_converter")
+    if path is None:
+        return None
+    convert = import_symbol(path)
+    if inspect.iscoroutinefunction(convert):
+        raise TypeError("task_spec_converter must be synchronous.")
+    inspect.signature(convert).bind({})
+
+    def checked(row: dict[str, Any]) -> TaskSpec:
+        """Convert row to a TaskSpec or raise TypeError for a broken converter contract."""
+        task = convert(row)
+        if not isinstance(task, TaskSpec):
+            raise TypeError(f"task_spec_converter {path!r} must return TaskSpec.")
+        return task
+
+    return checked
 
 
 def environment_entries(lego_cfg: Any) -> dict[str, Any]:
@@ -42,80 +85,6 @@ def environment_entries(lego_cfg: Any) -> dict[str, Any]:
     if any(not name.strip() for name in entries):
         raise ValueError("Environment domain names cannot be empty.")
     return entries
-
-
-def _endpoint(cfg: Any) -> str:
-    """Return the HTTP(S) endpoint from cfg, rejecting absent or relative URLs."""
-    value = cfg_get(cfg, "endpoint")
-    url = urlsplit(value) if isinstance(value, str) else None
-    if not url or url.scheme not in {"http", "https"} or not url.hostname:
-        raise ValueError("endpoint must be an absolute HTTP(S) URL.")
-    return value
-
-
-def _seconds(cfg: Any, key: str, default: float) -> float:
-    """Read key from cfg in seconds, using default and rejecting nonpositive or infinite values."""
-    seconds = float(cfg_get(cfg, key, default))
-    if not math.isfinite(seconds) or seconds <= 0:
-        raise ValueError(f"{key} must be finite and positive.")
-    return seconds
-
-
-def _build_sandbox_provider(sandbox_cfg: Any) -> SandboxProvider:
-    """Construct the provider declared by sandbox_cfg or raise on invalid settings."""
-    sandbox_cfg = config_dict(sandbox_cfg, "sandbox")
-    provider_type = cfg_get(sandbox_cfg, "provider", "local")
-    if provider_type == "custom":
-        target = import_symbol(cfg_get(sandbox_cfg, "factory"))
-        if inspect.iscoroutinefunction(target):
-            raise ValueError("sandbox.factory must be synchronous.")
-        provider = target(**config_dict(cfg_get(sandbox_cfg, "kwargs", {}), "sandbox.kwargs"))
-        if not isinstance(provider, SandboxProvider):
-            raise TypeError("sandbox.factory must return a SandboxProvider.")
-        return provider
-    if "factory" in sandbox_cfg:
-        raise ValueError("sandbox.factory requires provider: custom.")
-    if provider_type == "local":
-        return LocalSubprocessSandboxProvider(
-            base_dir=cfg_get(sandbox_cfg, "base_dir", None),
-            scrub_host_env=_BOOL.validate_python(cfg_get(sandbox_cfg, "scrub_host_env", True)),
-        )
-    if provider_type == "harbor":
-        raw_max_acq = cfg_get(sandbox_cfg, "max_concurrent_acquires", None)
-        raw_bkw = cfg_get(sandbox_cfg, "backend_kwargs", None)
-        backend_kwargs = config_dict(raw_bkw, "backend_kwargs") if raw_bkw is not None else None
-        return HarborSandboxProvider(
-            backend_name=str(cfg_get(sandbox_cfg, "backend", "docker")),
-            max_concurrent_acquires=int(raw_max_acq) if raw_max_acq is not None else None,
-            trials_dir=cfg_get(sandbox_cfg, "trials_dir", None),
-            backend_kwargs=backend_kwargs,
-        )
-    if provider_type == "code_pool":
-        return StatelessCodePoolProvider(
-            base_url=_endpoint(sandbox_cfg),
-            run_endpoint=str(cfg_get(sandbox_cfg, "run_endpoint", "/run_code")),
-            default_language=str(cfg_get(sandbox_cfg, "default_language", "bash")),
-            timeout_s=_seconds(sandbox_cfg, "timeout_s", 30.0),
-        )
-    if provider_type == "warm_pool":
-        return WarmPoolSandboxProvider(
-            base_url=_endpoint(sandbox_cfg),
-            timeout_s=_seconds(sandbox_cfg, "timeout_s", 60.0),
-        )
-    if provider_type == "k8s":
-        raw_selector = cfg_get(sandbox_cfg, "node_selector", None)
-        node_selector = (
-            {str(k): str(v) for k, v in config_dict(raw_selector, "node_selector").items()}
-            if raw_selector is not None
-            else None
-        )
-        return K8sSandboxProvider(
-            namespace=str(cfg_get(sandbox_cfg, "namespace", "lego-rl-sandboxes")),
-            runtime_class_name=str(cfg_get(sandbox_cfg, "runtime_class_name", "gvisor")),
-            node_selector=node_selector,
-            in_cluster=_BOOL.validate_python(cfg_get(sandbox_cfg, "in_cluster", False)),
-        )
-    raise ValueError(f"Unsupported sandbox provider type: {provider_type!r}")
 
 
 def _environment_mode(env: Any) -> str:
@@ -158,7 +127,7 @@ def _factory_call(env: Any, lego_cfg: Any, registry: EnvRegistry, key: str) -> p
                 continue
             settings = sandbox
         if settings is not None:
-            provider = _build_sandbox_provider(settings)
+            provider = build_sandbox_provider(settings)
             if hasattr(provider, "aclose"):
                 registry.register_cleanup(provider.aclose)
             kwargs[name] = provider
@@ -174,9 +143,9 @@ def _build_group_builder(env: Any, lego_cfg: Any, registry: EnvRegistry) -> EnvG
     mode = _environment_mode(env)
     if mode == "remote_http":
         return RemoteEnvGroupBuilder(
-            base_url=_endpoint(env),
-            lease_ttl_s=_seconds(env, "lease_ttl_s", 600.0),
-            timeout_s=_seconds(env, "timeout_s", 60.0),
+            base_url=http_endpoint(env),
+            lease_ttl_s=positive_seconds(env, "lease_ttl_s", 600.0),
+            timeout_s=positive_seconds(env, "timeout_s", 60.0),
             use_task_id_only=_BOOL.validate_python(cfg_get(env, "use_task_id_only", False)),
         )
     if mode == "harness":
@@ -199,8 +168,10 @@ def _build_group_builder(env: Any, lego_cfg: Any, registry: EnvRegistry) -> EnvG
     return builder
 
 
-def build_env_registry_from_lego_config(lego_cfg: Any) -> tuple[EnvRegistry, str]:
-    """Return the registry and default domain for a lego_cfg mapping or Hydra node.
+def build_env_registry_from_lego_config(lego_cfg: Any) -> tuple[EnvRegistry, str | None]:
+    """Return the registry and explicit fallback domain for a lego_cfg mapping or Hydra node.
+
+    A plural-only environment map requires an exact domain match.
 
     Raises ValueError for invalid environment definitions. Call registry.aclose()
     after the last rollout to close configured builders and injected providers.
@@ -211,6 +182,14 @@ def build_env_registry_from_lego_config(lego_cfg: Any) -> tuple[EnvRegistry, str
             "config.lego_rl must configure at least one environment under "
             "`lego_rl.environment` or `lego_rl.environments`."
         )
+    for location, node in [("lego_rl", lego_cfg), *entries.items()]:
+        for section in ("sandbox", "verify_sandbox"):
+            settings = cfg_get(node, section)
+            if settings is not None:
+                try:
+                    validate_sandbox_config(settings)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid {location}.{section}: {exc}") from exc
     registry = EnvRegistry()
     for domain, env in entries.items():
         try:
@@ -220,4 +199,4 @@ def build_env_registry_from_lego_config(lego_cfg: Any) -> tuple[EnvRegistry, str
         if hasattr(builder, "aclose"):
             registry.register_cleanup(builder.aclose)
         registry.register_group_builder(domain, lambda b=builder: b)
-    return registry, next(iter(entries))
+    return registry, next(iter(entries)) if cfg_get(lego_cfg, "environment") is not None else None

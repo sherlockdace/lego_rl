@@ -116,6 +116,8 @@ class HarborSandboxProvider(SandboxProvider):
                 return await created, None
             return created, None
 
+        if spec.network_mode != "none":
+            raise ValueError("Harbor cannot enforce egress_proxy. Supply a backend_factory with a managed proxy.")
         try:
             from harbor.environments.factory import EnvironmentFactory  # type: ignore[import-not-found]
             from harbor.models.environment_type import EnvironmentType  # type: ignore[import-not-found]
@@ -158,9 +160,7 @@ class HarborSandboxProvider(SandboxProvider):
                     cpus=spec.cpu_cores,
                     memory_mb=spec.memory_mb,
                     storage_mb=spec.disk_mb,
-                    network_mode=(
-                        NetworkMode.NO_NETWORK if spec.network_mode == "none" else NetworkMode.PUBLIC
-                    ),
+                    network_mode=NetworkMode.NO_NETWORK,
                     workdir=spec.workdir,
                     env=dict(spec.env_vars),
                 ),

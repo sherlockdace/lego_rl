@@ -10,7 +10,7 @@ from lego_rl.bridge.episode import (
     EpisodeRunConfig,
     EpisodeRunner,
 )
-from lego_rl.bridge.eval_runner import EvalReport, EvalRunner
+from lego_rl.bridge.eval_runner import EvalReport, EvalRunner, evaluate_from_config
 from lego_rl.bridge.harness_proxy import LocalHarnessProxy
 from lego_rl.bridge.harness_runner import (
     AgentHarness,
@@ -85,4 +85,5 @@ __all__ = [
     "TurnSpan",
     "TurnTokenUpdate",
     "ensure_token_builder",
+    "evaluate_from_config",
 ]

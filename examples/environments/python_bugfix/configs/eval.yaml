@@ -1,0 +1,14 @@
+# Standalone preflight and evaluation of the bundled, trusted examples.
+lego_rl:
+  # Convert initial files and hidden tests to the environment's TaskSpec.
+  task_spec_converter: examples.environments.python_bugfix.env:row_to_task_spec
+  environment:
+    domain: python_bugfix
+    factory: examples.environments.python_bugfix.env:create_env
+  sandbox:
+    # Local subprocesses have host access. Use isolated workers for untrusted code.
+    provider: local
+  rollout:
+    # Try one repair per task, with up to ten interactions.
+    group_size: 1
+    max_turns: 10

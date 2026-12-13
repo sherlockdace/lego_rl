@@ -1,4 +1,4 @@
-"""lego-rl: Composable environment, verifier, and sandbox bridge for verl."""
+"""lego-rl: Composable agent environments, verifiers, sandboxes, and evaluation."""
 
 from __future__ import annotations
 

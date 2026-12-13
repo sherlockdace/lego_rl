@@ -133,6 +133,7 @@ class WarmPoolBroker:
             raise ValueError(f"max_active_sandboxes must be positive, got {max_active_sandboxes}")
         if prewarm_concurrency <= 0:
             raise ValueError(f"prewarm_concurrency must be positive, got {prewarm_concurrency}")
+        backend.require_persistent_workspace("WarmPoolBroker")
         self._backend = backend
         self._max_active = max_active_sandboxes
         self._warm_targets: dict[str, int] = dict(warm_pool_targets or {})
@@ -203,6 +204,9 @@ class WarmPoolBroker:
     def _is_warm_spec_compatible(warm_spec: SandboxSpec, req_spec: SandboxSpec) -> bool:
         return (
             warm_spec.image == req_spec.image
+            and warm_spec.environment_dir == req_spec.environment_dir
+            and warm_spec.workdir == req_spec.workdir
+            and warm_spec.labels == req_spec.labels
             and warm_spec.cpu_cores >= req_spec.cpu_cores
             and warm_spec.memory_mb >= req_spec.memory_mb
             and warm_spec.disk_mb >= req_spec.disk_mb
@@ -323,7 +327,7 @@ class WarmPoolBroker:
                     self.metrics.reaper_killed_orphans += 1
                 await self._release_entry_unlocked(entry, dirty=True)
                 raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' already released or expired.")
-            entry.expires_at = self._clock() + entry.spec.lease_ttl_s
+            entry.expires_at = min(entry.backend_handle.lease_expires_at, self._clock() + entry.spec.lease_ttl_s)
             yield entry
 
     def _build_app(self) -> FastAPI:
@@ -387,7 +391,7 @@ class WarmPoolBroker:
                 self.metrics.total_acquire_latency_ms += elapsed_ms
 
                 broker_id = f"wp-{uuid.uuid4().hex[:12]}"
-                expires_at = self._clock() + req.spec.lease_ttl_s
+                expires_at = min(backend_handle.lease_expires_at, self._clock() + req.spec.lease_ttl_s)
                 self._active[broker_id] = _LeasedSandbox(
                     broker_id=broker_id,
                     backend_handle=backend_handle,

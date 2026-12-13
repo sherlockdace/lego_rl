@@ -23,6 +23,8 @@ from lego_rl.sandbox import (
     StatelessCodePoolProvider,
     WarmPoolBroker,
     WarmPoolSandboxProvider,
+    build_hardened_pod_manifest,
+    build_sandbox_provider,
     parse_git_patch,
 )
 
@@ -89,8 +91,8 @@ async def test_local_sandbox_bounded_output_timeout_kill_and_reaper(
 
 
 @pytest.mark.asyncio
-async def test_harbor_code_pool_warm_pool_and_k8s_providers(tmp_path: Path) -> None:
-    # 1. HarborSandboxProvider enforces acquire timeout and stops backend on startup failure
+async def test_harbor_timeout_stops_backend() -> None:
+    """A failed startup must release the backend."""
     stopped = []
 
     class _SlowHarborBackend:
@@ -115,8 +117,10 @@ async def test_harbor_code_pool_warm_pool_and_k8s_providers(tmp_path: Path) -> N
         await harbor.acquire(SandboxSpec(), timeout_s=0.1)
     assert stopped == [True]
 
-    # 1b. HarborSandboxProvider throttles concurrent cold starts via max_concurrent_acquires
-    #     and wires environment_dir / TrialPaths cleanly into Harbor's EnvironmentFactory.
+
+@pytest.mark.asyncio
+async def test_harbor_limits_concurrent_starts() -> None:
+    """Throttle cold starts and preserve the working directory."""
     in_flight = 0
     peak_in_flight = 0
 
@@ -155,7 +159,10 @@ async def test_harbor_code_pool_warm_pool_and_k8s_providers(tmp_path: Path) -> N
     await throttled.aclose()
     assert throttled.active_count == 0
 
-    # 2. StatelessCodePoolProvider handles None return_code on timeout & compile errors
+
+@pytest.mark.asyncio
+async def test_code_pool_distinguishes_timeout_and_compile_error() -> None:
+    """Check responses with missing return codes."""
     def _pool_handler(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content.decode("utf-8"))
         if "tle" in body["code"]:
@@ -178,7 +185,10 @@ async def test_harbor_code_pool_warm_pool_and_k8s_providers(tmp_path: Path) -> N
         ce = await pool.run_code("bad")
         assert ce.exit_code == 1 and "compile err" in ce.stderr
 
-    # 3. WarmPoolBroker + WarmPoolSandboxProvider lifecycle & metrics
+
+@pytest.mark.asyncio
+async def test_warm_pool_client_lifecycle(tmp_path: Path) -> None:
+    """Exercise broker file transfers and metrics with local leases under tmp_path."""
     backing = LocalSubprocessSandboxProvider(base_dir=tmp_path / "wp")
     broker = WarmPoolBroker(backing, max_active_sandboxes=4)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=broker.app), base_url="http://wp.local") as http:
@@ -192,25 +202,33 @@ async def test_harbor_code_pool_warm_pool_and_k8s_providers(tmp_path: Path) -> N
         metrics_resp = await http.get("/metrics")
         assert "lego_sandbox_acquire_total 1" in metrics_resp.text
 
-        # Regression: WarmPoolBroker reaps & releases backend sandbox when TTL expires behind entry.lock
-        wp_clock = [500.0]
-        race_broker = WarmPoolBroker(backing, max_active_sandboxes=2, clock=lambda: wp_clock[0])
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=race_broker.app), base_url="http://wp2.local") as http2:
-            wp2 = WarmPoolSandboxProvider("http://wp2.local", http_client=http2)
-            rh = await wp2.acquire(SandboxSpec(lease_ttl_s=5.0))
-            rentry = race_broker._active[rh.sandbox_id]
-            async with rentry.lock:
-                waiter = asyncio.create_task(http2.post(f"/v1/sandboxes/{rh.sandbox_id}/exec", json={"command": "true"}))
-                await asyncio.sleep(0.01)
-                wp_clock[0] += 10.0
-            r_exp = await asyncio.wait_for(waiter, timeout=2.0)
-            assert r_exp.status_code == 404
-            assert rh.sandbox_id not in race_broker._active
-            assert rentry.released is True
-        await race_broker.shutdown()
     await broker.shutdown()
 
-    # 4. K8sSandboxProvider: node_selector={}, >48KB untruncated download_bytes, and pod leak cleanup
+
+@pytest.mark.asyncio
+async def test_warm_pool_expiry_while_waiting_for_lock(tmp_path: Path) -> None:
+    """Advance the broker clock under contention and check the lease under tmp_path is released."""
+    backing = LocalSubprocessSandboxProvider(base_dir=tmp_path / "wp")
+    wp_clock = [500.0]
+    race_broker = WarmPoolBroker(backing, max_active_sandboxes=2, clock=lambda: wp_clock[0])
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=race_broker.app), base_url="http://wp2.local") as http2:
+        wp2 = WarmPoolSandboxProvider("http://wp2.local", http_client=http2)
+        rh = await wp2.acquire(SandboxSpec(lease_ttl_s=5.0))
+        rentry = race_broker._active[rh.sandbox_id]
+        async with rentry.lock:
+            waiter = asyncio.create_task(http2.post(f"/v1/sandboxes/{rh.sandbox_id}/exec", json={"command": "true"}))
+            await asyncio.sleep(0.01)
+            wp_clock[0] += 10.0
+        r_exp = await asyncio.wait_for(waiter, timeout=2.0)
+        assert r_exp.status_code == 404
+        assert rh.sandbox_id not in race_broker._active
+        assert rentry.released is True
+    await race_broker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_k8s_large_download_and_failed_scheduling() -> None:
+    """Check download integrity and release a pod on startup failure."""
     big_blob = b"K8S-DATA-" * 8192
     deleted_pods: list[str] = []
 
@@ -225,12 +243,6 @@ async def test_harbor_code_pool_warm_pool_and_k8s_providers(tmp_path: Path) -> N
             self.manifest = manifest
             if self.fail_wait:
                 raise TimeoutError("pod schedule timeout")
-
-        async def wait_until_running(self, namespace: str, pod_name: str, timeout_s: float) -> str:
-            del namespace, pod_name, timeout_s
-            if self.fail_wait:
-                raise TimeoutError("pod schedule timeout")
-            return "10.0.0.9"
 
         async def exec_in_pod(
             self,
@@ -443,3 +455,61 @@ async def test_harbor_provider_default_sdk_wiring_and_trial_dir_cleanup(
 
     await provider.release(handle)
     assert not created_trial_dir.exists()
+
+
+@pytest.mark.parametrize("settings,field", [
+    ({"proivder": "k8s"}, "proivder"),
+    ({"provider": "gvisor"}, "runtime_class_name"),
+    ({"provider": "harbor", "runtime_class_name": "gvisor"}, "runtime_class_name"),
+    ({"provider": "k8s", "runtime_class_name": ""}, "runtime_class_name"),
+    ({"provider": "warm_pool", "backend": "docker"}, "backend"),
+])
+def test_invalid_sandbox_choices(settings: dict, field: str) -> None:
+    """Reject mixed settings and identify the invalid field before constructing clients."""
+    with pytest.raises(ValueError, match=field):
+        build_sandbox_provider(settings)
+
+
+async def test_stateless_pool_rejects_workspace_consumers() -> None:
+    """Reject workflows that would silently lose files between commands."""
+    async with httpx.AsyncClient() as client:
+        pool = StatelessCodePoolProvider("http://pool.test", http_client=client)
+        with pytest.raises(ValueError, match="persistent workspace"):
+            SandboxEnvironment(pool, verifier=lambda ctx: RewardResult(reward=1.0))
+        with pytest.raises(ValueError, match="persistent workspace"):
+            CleanRoomVerifier(pool, scorer=lambda outcome: RewardResult(reward=1.0), verify_command="true")
+        with pytest.raises(ValueError, match="persistent workspace"):
+            WarmPoolBroker(pool)
+
+
+async def test_provider_isolation_contracts() -> None:
+    """Reject unbounded leases, reserved pod labels and unaudited public egress."""
+    with pytest.raises(ValueError, match="lease_ttl_s"):
+        SandboxSpec(lease_ttl_s=float("inf"))
+    for key in ("network-mode", "sandbox-id", "network mode"):
+        with pytest.raises(ValueError, match="label"):
+            build_hardened_pod_manifest("sample", SandboxSpec(labels={key: "spoof"}))
+    with pytest.raises(ValueError, match="egress_proxy"):
+        await HarborSandboxProvider().acquire(SandboxSpec(network_mode="egress_proxy"))
+
+
+async def test_warm_pool_matches_workspace_and_caps_lease(tmp_path: Path) -> None:
+    """Use a short-lived standby under tmp_path only for a matching workspace."""
+    broker = WarmPoolBroker(LocalSubprocessSandboxProvider(base_dir=tmp_path))
+    try:
+        spec = SandboxSpec(lease_ttl_s=30)
+        assert await broker.prewarm_image("local", base_spec=spec) == 1
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=broker.app), base_url="http://wp.local") as http:
+            client = WarmPoolSandboxProvider("http://wp.local", http_client=http)
+            different = await client.acquire(SandboxSpec(labels={"team": "another"}))
+            await client.release(different, dirty=True)
+            assert broker.metrics.warm_pool_misses == 1
+            handle = await client.acquire(SandboxSpec(lease_ttl_s=600))
+            assert broker.metrics.warm_pool_hits == 1
+            entry = broker._active[handle.sandbox_id]
+            assert handle.lease_expires_at == entry.backend_handle.lease_expires_at
+            await client.exec(handle, "true")
+            assert entry.expires_at <= entry.backend_handle.lease_expires_at
+            await client.release(handle, dirty=True)
+    finally:
+        await broker.shutdown()

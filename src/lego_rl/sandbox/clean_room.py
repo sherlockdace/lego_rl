@@ -202,6 +202,7 @@ class CleanRoomVerifier(Verifier):
         if verify_command is None and run_verify is None:
             raise ValueError("CleanRoomVerifier requires either `verify_command` or `run_verify`.")
         quoted_artifact = shlex.quote(artifact_path)
+        verify_provider.require_persistent_workspace("CleanRoomVerifier")
         self._verify_provider = verify_provider
         self._scorer = scorer
         self._extract_command = extract_command

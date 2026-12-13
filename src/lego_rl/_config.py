@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import importlib
+import math
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
 _MISSING = object()
 
@@ -50,3 +52,20 @@ def config_dict(node: Any, path: str) -> dict[str, Any]:
     if hasattr(node, "__dict__") and not isinstance(node, type):
         return vars(node).copy()
     raise ValueError(f"{path} must be a mapping.")
+
+
+def http_endpoint(cfg: Any) -> str:
+    """Return the HTTP(S) endpoint from cfg, rejecting absent or relative URLs."""
+    value = cfg_get(cfg, "endpoint")
+    url = urlsplit(value) if isinstance(value, str) else None
+    if not url or url.scheme not in {"http", "https"} or not url.hostname:
+        raise ValueError("endpoint must be an absolute HTTP(S) URL.")
+    return value
+
+
+def positive_seconds(cfg: Any, key: str, default: float) -> float:
+    """Read key from cfg in seconds, using default and rejecting nonpositive or infinite values."""
+    seconds = float(cfg_get(cfg, key, default))
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"{key} must be finite and positive.")
+    return seconds

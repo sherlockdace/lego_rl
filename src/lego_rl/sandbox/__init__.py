@@ -13,6 +13,7 @@ from lego_rl.sandbox.clean_room import (
     unquote_git_path,
 )
 from lego_rl.sandbox.code_pool import StatelessCodePoolProvider
+from lego_rl.sandbox.config import build_sandbox_provider
 from lego_rl.sandbox.harbor import (
     HarborBackendFactory,
     HarborEnvironmentBackend,
@@ -73,6 +74,7 @@ __all__ = [
     "WarmPoolMetrics",
     "WarmPoolSandboxProvider",
     "build_hardened_pod_manifest",
+    "build_sandbox_provider",
     "execute_bash_tool_calls",
     "format_exec_observation",
     "is_safe_relative_posix_path",

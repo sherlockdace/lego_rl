@@ -38,6 +38,8 @@ class _VirtualSession:
 class StatelessCodePoolProvider(SandboxProvider):
     """Async HTTP client for SandboxFusion / stateless code-execution pools."""
 
+    supports_persistent_workspace = False
+
     def __init__(
         self,
         base_url: str,

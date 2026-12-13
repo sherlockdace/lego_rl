@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from importlib.util import resolve_name
 from pathlib import Path
 
 import pytest
@@ -56,14 +57,18 @@ FORBIDDEN_BY_PACKAGE: dict[str, set[str]] = {
 
 
 def _extract_imports(file_path: Path) -> set[str]:
+    """Collect absolute names in file_path, resolving relative and package-level imports."""
+    package = ".".join(file_path.parent.relative_to(SRC_ROOT.parent).parts)
     tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
     imports: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imports.add(alias.name)
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            imports.add(node.module)
+        elif isinstance(node, ast.ImportFrom):
+            module = resolve_name("." * node.level + (node.module or ""), package)
+            imports.add(module)
+            imports.update(f"{module}.{alias.name}" for alias in node.names)
     return imports
 
 

@@ -23,7 +23,6 @@ from lego_rl.env.protocol import (
     Observation,
     RewardResult,
     StepResult,
-    StepStatus,
     TaskSpec,
     ToolSchema,
     TrajectorySummary,
@@ -142,6 +141,8 @@ class SandboxEnvironment(Environment):
         include_bash_tool: bool = True,
         extra_tools: Sequence[ToolDefinition | Callable[..., Any]] = (),
     ) -> None:
+        if include_bash_tool:
+            sandbox_provider.require_persistent_workspace("SandboxEnvironment bash")
         self._provider = sandbox_provider
         self._prepare_sandbox = prepare_sandbox
         self._exec_timeout_s = exec_timeout_s

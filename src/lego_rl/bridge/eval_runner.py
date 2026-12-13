@@ -1,18 +1,34 @@
-"""Standalone offline evaluation runner reusing ``GroupRolloutCoordinator``.
-
-Enables pre-cluster dry runs and multi-domain benchmark evaluation on pure CPU
-(or against any remote policy client) before scaling to GPU training clusters.
-"""
+"""Evaluate tasks with a caller-provided policy and no training runtime."""
 
 from __future__ import annotations
 
 import asyncio
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import AsyncExitStack
+from typing import Any
 
 from pydantic import BaseModel, Field
 
-from lego_rl.bridge.coordinator import GroupRolloutCoordinator, GroupRolloutResult, RolloutConfig
+from lego_rl._config import cfg_get, config_dict
+from lego_rl.bridge.coordinator import (
+    GroupRolloutCoordinator,
+    GroupRolloutResult,
+    RolloutConfig,
+)
+from lego_rl.bridge.environment_config import (
+    build_env_registry_from_lego_config,
+    configured_task_converter,
+    native_task_from_row,
+)
+from lego_rl.bridge.policy_client import AbstractPolicyClient
+from lego_rl.bridge.rollout_config import build_eval_rollout_configs
+from lego_rl.bridge.rollout_logger import RolloutDebugConfig, RolloutJsonlLogger
+from lego_rl.bridge.token_builder import (
+    ConversationTokenBuilder,
+    SimpleUTF8TokenBuilder,
+    TokenizerProtocol,
+)
 from lego_rl.env.protocol import EnvGroupBuilder, RewardResult, TaskSpec, VerifyStatus
 from lego_rl.env.registry import EnvRegistry, resolve_task_environment
 from lego_rl.env.verifier import aggregate_metrics_by_domain
@@ -78,7 +94,15 @@ class EvalRunner:
                 result = await self._coordinator.run_group(task, builder, task_cfg, partition="eval")
             return task, result
 
-        pairs = await asyncio.gather(*[_run_one(task) for task in tasks])
+        pending = [asyncio.create_task(_run_one(task)) for task in tasks]
+        try:
+            pairs = await asyncio.gather(*pending)
+        except BaseException:
+            # Drain siblings before the caller releases the registry and its providers.
+            for job in pending:
+                job.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            raise
         duration_s = time.monotonic() - start
 
         domain_rewards: list[tuple[str, RewardResult]] = []
@@ -129,3 +153,42 @@ class EvalRunner:
             metrics=metrics,
             group_results=group_results,
         )
+
+
+async def evaluate_from_config(
+    lego_cfg: Any,
+    rows: Sequence[TaskSpec | Mapping[str, Any]],
+    policy_client: AbstractPolicyClient,
+    *,
+    tokenizer: ConversationTokenBuilder | TokenizerProtocol | None = None,
+    max_concurrency: int = 16,
+) -> EvalReport:
+    """Run standalone evaluation from the lego_rl node and return per-task results.
+
+    Convert raw rows with the configured converter or native schema. TaskSpec inputs
+    bypass conversion. The caller owns policy_client. For exact token budgets supply
+    its tokenizer, otherwise text evaluation uses UTF-8 bytes. Limit concurrent
+    groups with max_concurrency.
+    """
+    convert = configured_task_converter(lego_cfg)
+    tasks = []
+    for index, row in enumerate(rows):
+        if isinstance(row, TaskSpec):
+            tasks.append(row)
+        elif convert:
+            tasks.append(convert(dict(row)))
+        else:
+            tasks.append(native_task_from_row(row, index))
+    base, domains = build_eval_rollout_configs(lego_cfg)
+    debug = RolloutDebugConfig(**config_dict(cfg_get(lego_cfg, "debug", {}), "lego_rl.debug"))
+    async with AsyncExitStack() as cleanup:
+        registry, default = build_env_registry_from_lego_config(lego_cfg)
+        cleanup.push_async_callback(registry.aclose)
+        coordinator = GroupRolloutCoordinator(
+            policy_client,
+            tokenizer if tokenizer is not None else SimpleUTF8TokenBuilder(),
+            rollout_logger=RolloutJsonlLogger(debug) if debug.enabled else None,
+        )
+        cleanup.push_async_callback(coordinator.aclose)
+        runner = EvalRunner(coordinator, env_registry=registry, default_env_name=default)
+        return await runner.evaluate(tasks, base, domain_configs=domains, max_concurrency=max_concurrency)

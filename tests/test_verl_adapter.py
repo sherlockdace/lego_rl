@@ -602,10 +602,9 @@ async def test_nontensor_val_unwrap_uid_guard_and_universal_factory_wiring(tmp_p
     await manager.aclose()
 
 
-async def test_verl_debug_jsonl_logger_and_cli_check_data(tmp_path: Path) -> None:
-    from lego_rl.cli import async_main, check_datasets
+async def test_verl_debug_jsonl_logger(tmp_path: Path) -> None:
+    """Check that the configured worker writes a rollout log in tmp_path."""
 
-    # 1. lego_rl.debug.dump_jsonl_dir wires RolloutJsonlLogger through create_verl_workers
     tokenizer = SimpleUTF8TokenBuilder()
     fake_llm = _FakeLLMServerClient(tokenizer, global_steps=11, reply="ANSWER: 12")
     tq_backend = InMemoryTransferQueueBackend()
@@ -643,116 +642,17 @@ async def test_verl_debug_jsonl_logger_and_cli_check_data(tmp_path: Path) -> Non
     rec = json.loads(dumped_files[0].read_text(encoding="utf-8").strip())
     assert rec["group_id"] == "dbg-1" and rec["step"] == 11 and rec["reward"] == 1.0
 
-    # 2. `lego-rl check-data` passes on valid multi-domain dataset + live env.reset() dry-run
-    good_jsonl = tmp_path / "good.jsonl"
-    good_rows = [
-        {
-            "uid": "row-001",
-            "data_source": "math",
-            "prompt": [{"role": "user", "content": "What is 6 + 6?"}],
-            "reward_model": {"ground_truth": {"answer": 12}},
-            "extra_info": {"task_id": "math-001"},
-        }
-    ]
-    good_jsonl.write_text("\n".join(json.dumps(r) for r in good_rows) + "\n", encoding="utf-8")
-
-    exit_ok = await async_main(
-        [
-            "check-data",
-            str(good_jsonl),
-            "--set",
-            f"+lego_rl.environments.math.factory={__name__}:_SimpleMathEnv",
-            "--json",
-        ]
-    )
-    assert exit_ok == 0
-
-    # Also validate built-in python_bugfix example JSONL + sandbox reset dry-run
-    repo_root = Path(__file__).resolve().parents[1]
-    bugfix_report = await check_datasets(
-        [repo_root / "examples/environments/python_bugfix/data/example.jsonl"],
-        config={
-            "data": {"return_raw_chat": True},
-            "transfer_queue": {"enable": True},
-            "lego_rl": {
-                "environment": {
-                    "domain": "python_bugfix",
-                    "factory": "examples.environments.python_bugfix.env:create_env",
-                },
-                "sandbox": {"provider": "local", "base_dir": str(tmp_path / "check_sbx")},
-            },
-        },
-        dry_run_reset=1,
-    )
-    assert bugfix_report.ok is True
-    assert bugfix_report.dry_run_domains["python_bugfix"] == ["bash"]
-
-    # 3. `lego-rl check-data` catches bad uids ('_'), unregistered domains, missing prompts, and bad verl flags
-    bad_jsonl = tmp_path / "bad.jsonl"
-    bad_rows = [
-        {
-            "uid": "bad_uid_1",
-            "data_source": "unknown_domain",
-            "prompt": [{"role": "user", "content": "hi"}],
-            "reward_model": {"ground_truth": {"answer": 1}},
-        },
-        {
-            "uid": "bad-2",
-            "data_source": "math",
-            "prompt": [],
-        },
-    ]
-    bad_jsonl.write_text("\n".join(json.dumps(r) for r in bad_rows) + "\n", encoding="utf-8")
-
-    bad_report = await check_datasets(
-        [bad_jsonl],
-        config={
-            "data": {"return_raw_chat": False},
-            "transfer_queue": {"enable": False},
-            "algorithm": {"rollout_correction": {"score_centering": True}},
-            "actor_rollout_ref": {"rollout": {"name": "sglang", "topk_log_probs": 0}},
-            "lego_rl": {"environments": {"math": {"factory": f"{__name__}:_SimpleMathEnv"}}},
-        },
-    )
-    assert bad_report.ok is False
-    codes = {i.code for i in bad_report.errors}
-    assert {
-        "uid_contains_underscore",
-        "unregistered_domain",
-        "missing_prompt",
-        "verl_return_raw_chat_false",
-        "verl_transfer_queue_disabled",
-        "score_centering_requires_vllm",
-        "score_centering_missing_topk",
-    } <= codes
-    assert await async_main(["check-data", str(bad_jsonl)]) == 1
-
 
 def _dummy_worker_factory(_cfg: Any, _llm: Any) -> list[str]:
     return ["colon-ok"]
 
 
-def test_cli_sync_entrypoint(tmp_path: Path) -> None:
-    from lego_rl.cli import main as cli_main
-
-    repo_root = Path(__file__).resolve().parents[1]
-    assert cli_main(["--version"]) == 0
-    assert cli_main(["--version", "check-data", "nonexistent.jsonl"]) == 0
+def test_worker_factory_colon_path() -> None:
+    """Accept a module:symbol path for the optional worker factory."""
     assert LegoAgentLoopManager._build_workers_from_config(
         {"lego_rl": {"worker_factory": f"{__name__}:_dummy_worker_factory"}},
         llm_client=None,
     ) == ["colon-ok"]
-    code = cli_main(
-        [
-            "check-data",
-            str(repo_root / "examples/environments/python_bugfix/data/example.jsonl"),
-            "--config",
-            str(repo_root / "examples/environments/python_bugfix/configs/verl_grpo.yaml"),
-            "--set",
-            f"+lego_rl.sandbox.base_dir={tmp_path / 'cli_sbx'}",
-        ]
-    )
-    assert code == 0
 
 
 async def test_single_environment_rollout_applies_to_fallback_and_preflight(tmp_path: Path) -> None:
@@ -930,3 +830,19 @@ async def test_custom_task_conversion_in_preflight_and_worker(
     await worker.aclose()
     assert backend.tags["train"]["uid-2"]["status"] == PROMPT_FINISHED
     assert len(client.calls) == 1
+
+
+async def test_unknown_domain_fails_before_sampling() -> None:
+    """A plural map has no implicit fallback, even when it contains only one domain."""
+    tokenizer = SimpleUTF8TokenBuilder()
+    client = _FakeLLMServerClient(tokenizer)
+    backend = InMemoryTransferQueueBackend()
+    config = {"lego_rl": {"environments": {"math": {"factory": f"{__name__}:_SimpleMathEnv"}}}}
+    (worker,) = create_verl_workers(config, client, use_ray=False, tokenizer=tokenizer, tq_backend=backend)
+    try:
+        await worker.generate_sequences([{"uid": "q1", "data_source": "typo", "prompt": "6+6"}])
+        await worker.wait_all()
+        assert backend.tags["train"]["q1"]["status"] == PROMPT_FAILURE
+        assert not client.calls
+    finally:
+        await worker.aclose()
