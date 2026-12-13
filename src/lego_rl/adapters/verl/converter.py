@@ -111,9 +111,18 @@ class VerlTrajectoryConverter:
         self._place_step_rewards = place_step_rewards
 
     def _build_rm_scores(self, sub: PackedSubTrajectory) -> np.ndarray | None:
+        """Return token rewards for sub, or None if it has no score or generated tokens."""
         resp_len = len(sub.response_ids)
         if resp_len == 0 or sub.reward is None:
             return None
+
+        # A tool observation may end the episode. GAE skips those masked positions.
+        last_action = resp_len - 1
+        if not sub.response_mask[last_action]:
+            generated = np.flatnonzero(sub.response_mask)
+            if not generated.size:
+                return None
+            last_action = int(generated[-1])
 
         rm_scores = np.zeros(resp_len, dtype=np.float32)
         if self._place_step_rewards and sub.turn_spans:
@@ -122,9 +131,9 @@ class VerlTrajectoryConverter:
                     rm_scores[span.end_idx - 1] += np.float32(span.step_reward)
             if sub.is_final_sub_trajectory:
                 terminal_residual = float(sub.reward) - float(sub.total_episode_step_reward)
-                rm_scores[-1] += np.float32(terminal_residual)
+                rm_scores[last_action] += np.float32(terminal_residual)
         else:
-            rm_scores[-1] = np.float32(sub.reward)
+            rm_scores[last_action] = np.float32(sub.reward)
         return rm_scores
 
     def to_tq_entry(

@@ -23,6 +23,8 @@
 
 训练和验证分区都需要真实策略采样。Worker 在写入第一条会话前，按该分区的 `min_group_size` 检查打包后仍含可训练 token 的主轨迹数。一条主轨迹即使切成多段也只计一次。探针和仅有评分的结果不计入。数量不足时只写入 `PROMPT_FAILURE`，可在独立评测中查看有效评分。
 
+工具返回后可能因轮数或长度限制直接结束。此时 `rm_scores` 中的终止奖励落在最后一个模型生成的 token 上，尾部观察仍保留在上下文中，掩码和奖励均为零。这样 GAE 跳过观察位置时仍能读到终止奖励。逐步奖励的分配见 [`place_step_rewards`](../guides/configuration-reference.md)。
+
 本地和 Ray 派发都会立即返回。调用 `await manager.wait_all()` 等待派发和 Worker 内的评测全部结束。无效组沿用队列中的 `PROMPT_FAILURE` 标记。对于队列写入失败等后台任务未处理的异常，管理器和 Worker 各自保留首个未报告的异常，在后续提交、等待或关闭时向调用方抛出。关闭时即使发生异常也会执行资源清理。
 
 ## 3. 验证与升级
@@ -37,5 +39,7 @@ CPU 契约测试可在没有训练框架的机器上执行。真实集群还需�
 LEGO_RL_RUN_GPU_TESTS=1 LEGO_RL_GPU_MODEL_PATH=/path/to/model \
   uv run --locked --extra verl pytest tests/test_gpu_verl_e2e.py -v -s
 ```
+
+双卡训练测试保留 DeepCoder 原有的正确性检查，并用[测试专用环境](../../tests/gpu_smoke_env.py)给通过的回答按长度加分，让不同的正确回答也能产生组内分差。两步训练的梯度范数都应有限，至少一步必须为正。如果两步都为零，先检查同组采样是否全部同分，再排查掩码和训练数据交付。
 
 升级时在独立分支验证本地 Worker、Ray 派发、验证集隔离和两种上游运行模式。兄弟仓库联调及依赖锁定规则见 [AGENTS.md](../../AGENTS.md)。增加其他训练框架时直接适配其批次与采样接口，无需沿用此处的队列约定。

@@ -13,8 +13,8 @@ suite runs in ~3-4 minutes to verify real SGLang / FSDP2 / ``TransferQueue`` wir
    Runs a 2-step ``verl`` V1 ``separate_async`` GRPO smoke check mixing a
    multi-turn tool-using domain (``calculator_math``, ``max_turns=3``) and a
    single-turn tool-less domain (``deepcoder``, ``max_turns=1``) in the same
-   batch, verifying on-policy TITO logprob alignment (``pearson >= 0.99``) and
-   ``TransferQueue`` tensor delivery.
+   batch, verifying TITO logprob alignment, ``TransferQueue`` delivery and a
+   nonzero actor gradient on at least one step.
 
 Opt-in invocation:
     LEGO_RL_RUN_GPU_TESTS=1 \\
@@ -103,7 +103,10 @@ def _assert_training_numerical_health(
     *,
     expect_steps: tuple[int, ...] = (1, 2),
 ) -> None:
-    """Verify real-GPU TITO logprob alignment, masks, and finite actor loss/grad."""
+    """Check alignment and actor metrics in step_metrics for every step in expect_steps.
+
+    Fail if all expected steps have zero gradient, even when losses are finite.
+    """
     for step in expect_steps:
         assert step in step_metrics, f"Missing metrics for step {step}; parsed={sorted(step_metrics)}"
         m = step_metrics[step]
@@ -131,6 +134,10 @@ def _assert_training_numerical_health(
         assert m.get("response/aborted_ratio", 0.0) == 0.0, f"step {step}: unexpected aborted responses"
         assert math.isfinite(m["actor/loss"]), f"step {step}: non-finite actor/loss"
         assert math.isfinite(m["actor/grad_norm"]), f"step {step}: non-finite actor/grad_norm"
+
+    assert any(step_metrics[step]["actor/grad_norm"] > 0 for step in expect_steps), (
+        "All actor gradients were zero. Check within-group reward variation and response masks."
+    )
 
 
 def test_gpu_live_sglang_rollout_harness_and_judge(tmp_path: Path) -> None:
@@ -347,7 +354,7 @@ def test_gpu_live_sglang_rollout_harness_and_judge(tmp_path: Path) -> None:
 
 
 def test_gpu_verl_v1_multi_domain_smoke(tmp_path: Path) -> None:
-    """Smoke 2: 2-step verl V1 GRPO run mixing tool-using (calculator_math) & tool-less (deepcoder) domains."""
+    """Run two mixed-domain GRPO steps and check the training log saved under tmp_path."""
     base_rows = [
         {
             "data_source": "calculator_math",
@@ -404,7 +411,7 @@ def test_gpu_verl_v1_multi_domain_smoke(tmp_path: Path) -> None:
     env.pop("MASTER_PORT", None)
     env["RAY_USAGE_STATS_ENABLED"] = "0"
     env["HYDRA_FULL_ERROR"] = "1"
-    pythonpath_parts = [str(tmp_path), str(REPO_ROOT / "src"), str(REPO_ROOT)]
+    pythonpath_parts = [str(tmp_path), str(REPO_ROOT / "src"), str(REPO_ROOT), str(REPO_ROOT / "tests")]
     if env.get("PYTHONPATH"):
         pythonpath_parts.append(env["PYTHONPATH"])
     env["PYTHONPATH"] = ":".join(pythonpath_parts)
@@ -494,7 +501,7 @@ def test_gpu_verl_v1_multi_domain_smoke(tmp_path: Path) -> None:
         "++lego_rl.rollout.max_turns=3",
         "++lego_rl.environments.calculator_math.factory=examples.environments.calculator_math.env:create_env",
         "++lego_rl.environments.calculator_math.rollout.max_turns=3",
-        "++lego_rl.environments.deepcoder.factory=examples.environments.deepcoder.env:create_env",
+        "++lego_rl.environments.deepcoder.factory=gpu_smoke_env:ConciseDeepCoder",
         "++lego_rl.environments.deepcoder.rollout.max_turns=1",
         *mode_overrides,
     ]

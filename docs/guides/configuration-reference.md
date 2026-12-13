@@ -135,7 +135,7 @@ lego_rl:
 | `prompt_truncation` | `left`、`right`、`error` | `left` | 首轮 token 输入超限时从左、右裁剪，或报告错误。文本 API 需要完整消息，首轮超限会在发送前报错。后续轮次超限时停止采样。 |
 | `max_response_tokens` | 正整数或 null | `null` | 整条轨迹的生成和观察共用预算。每轮生成上限取剩余额度和单次采样上限的较小值。默认文本客户端本地按 UTF-8 字节计数，详见[采样与对齐](../architecture/04-sampling-provenance-and-algorithms.md)。 |
 | `sampling_params` | 映射 | `{}` | 传给策略客户端。可直接设置 `temperature`、`top_p`、`top_k`。是否支持取决于客户端。 |
-| `place_step_rewards`（仅 verl） | `bool` | `false` | 奖励位置策略：默认 `false` 将 `verify().reward + sum(step_rewards)` 汇总放在 `rm_scores[-1]`；设为 `true` 时按 `TurnSpan` 将每轮 `step_reward` 放在对应轮末位 token，终态残差放在最后一段子轨迹末位。 |
+| `place_step_rewards`（仅 verl） | `bool` | `false` | 默认将验证分与步骤分的总和写到每段最后一个模型生成的 token。设为 `true` 时，每轮步骤分写到该轮最后一个生成 token，验证分只加到最后一段的最后一个生成 token。两种模式都跳过末尾的工具观察。 |
 
 > **自动继承的上游 `verl` 参数与验证集覆盖**：
 > - `actor_rollout_ref.rollout.prompt_length`（回退 `data.max_prompt_length`）与 `data.truncation`（`left` \| `right` \| `error`）自动映射为 `max_prompt_tokens` 与 `prompt_truncation`；

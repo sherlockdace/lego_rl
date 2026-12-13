@@ -48,6 +48,7 @@ from lego_rl.bridge import (
     SandboxedAgentHarness,
     SimpleUTF8TokenBuilder,
 )
+from lego_rl.bridge.packer import PackedSubTrajectory, TurnSpan
 from lego_rl.env import (
     Action,
     DefaultEnvGroupBuilder,
@@ -328,6 +329,31 @@ def test_verl_continuous_token_builder_boundary_trim_and_tools_isolation() -> No
     assert upd.trimmed_gen_tokens == 1
     assert upd.obs_token_ids == [90, 91]
     assert upd.is_prefix_continuous([1, 2, 3], [10, 11, 12]) is True
+
+
+@pytest.mark.parametrize(
+    "place_step_rewards, expected",
+    [(False, [0, 0, 1, 0, 0]), (True, [0.25, 0, 0.75, 0, 0])],
+)
+def test_reward_after_final_tool_observation(place_step_rewards: bool, expected: list[float]) -> None:
+    """Check the expected token rewards for each place_step_rewards mode after a tool hits the turn limit."""
+    sub = PackedSubTrajectory(
+        episode_id="ep",
+        group_id="group",
+        task_id="tool",
+        prompt_ids=np.array([10]),
+        response_ids=np.array([11, 12, 13, 14, 15]),
+        response_mask=np.array([1, 0, 1, 0, 0]),
+        turn_spans=[
+            TurnSpan(turn_index=0, start_idx=0, end_idx=1, step_reward=0.25),
+            TurnSpan(turn_index=1, start_idx=2, end_idx=3, step_reward=0.25),
+        ],
+        total_episode_step_reward=0.5,
+        reward=1.0,
+    )
+    converter = VerlTrajectoryConverter(use_torch=False, place_step_rewards=place_step_rewards)
+    fields, _ = converter.to_tq_entry(sub, global_steps=0)
+    np.testing.assert_array_equal(fields["rm_scores"], expected)
 
 
 async def test_lego_agent_loop_manager_multi_domain_partial_fallback_and_prompt_failure() -> None:
