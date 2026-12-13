@@ -190,6 +190,39 @@ async def test_remote_reset_cancellation_releases_environment() -> None:
     assert pool.active_count == server.active_session_count == 0
 
 
+async def test_remote_creation_and_shutdown_during_slow_expired_close() -> None:
+    """Let new sessions proceed and finish the old close even when the first waiter is cancelled."""
+    now = [0.0]
+    closing, finish = asyncio.Event(), asyncio.Event()
+    closed = []
+
+    class SlowClose(ToolEnvironment):
+        async def close(self) -> None:
+            """Hold cleanup until released and record completed closes."""
+            closing.set()
+            await finish.wait()
+            closed.append(self)
+
+    server = RemoteEnvServer(env_factory=SlowClose, clock=lambda: now[0], max_sessions=2)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://env") as http:
+        payload = {"task": {"task_id": "case"}, "lease_ttl_s": 10}
+        first = await http.post("/v1/sessions", json=payload)
+        now[0] += 11
+        try:
+            second = await asyncio.wait_for(http.post("/v1/sessions", json=payload), 1)
+            assert second.status_code == 200
+            delete = asyncio.create_task(http.delete("/v1/sessions/" + first.json()["session_id"]))
+            await asyncio.wait_for(closing.wait(), 1)
+            delete.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await delete
+        finally:
+            finish.set()
+            await server.close_all_sessions()
+    assert len(closed) == 2 and closed[0] is not closed[1]
+    assert server.active_session_count == 0
+
+
 @pytest.mark.asyncio
 async def test_remote_env_server_lifecycle_idempotency_ttl_and_affinity() -> None:
     """Load the initial prompt by ID and exercise session affinity, retries and expiry."""
@@ -299,4 +332,4 @@ async def test_remote_env_server_lifecycle_idempotency_ttl_and_affinity() -> Non
             clock[0] += 20.0           # expire TTL while lock is held
         race_resp = await asyncio.wait_for(waiter, timeout=2.0)
         assert race_resp.status_code == 404
-        assert race_entry.closed is True
+        assert server.active_session_count == 0

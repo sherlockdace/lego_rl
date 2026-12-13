@@ -230,7 +230,7 @@ async def test_warm_pool_expiry_while_waiting_for_lock(tmp_path: Path) -> None:
         r_exp = await asyncio.wait_for(waiter, timeout=2.0)
         assert r_exp.status_code == 404
         assert rh.sandbox_id not in race_broker._active
-        assert rentry.released is True
+        assert backing.active_count == 0
     await race_broker.shutdown()
 
 
@@ -633,6 +633,9 @@ async def test_warm_pool_admission_does_not_wait_for_expired_command(tmp_path: P
             now[0] += 11
             second = await asyncio.wait_for(client.acquire(SandboxSpec()), 1)
             await client.release(second)
+            # The broker still owns cleanup if the caller gives up while exec holds the lock.
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(client.release(first), 0.05)
         finally:
             finish.set()
             await command

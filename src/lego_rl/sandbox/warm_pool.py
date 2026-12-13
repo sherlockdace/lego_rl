@@ -116,7 +116,7 @@ class _LeasedSandbox:
     spec: SandboxSpec
     expires_at: float
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    released: bool = False
+    release_task: asyncio.Task[None] | None = None
 
 
 class WarmPoolBroker:
@@ -276,9 +276,6 @@ class WarmPoolBroker:
 
     async def _release_entry_unlocked(self, entry: _LeasedSandbox, *, dirty: bool) -> None:
         """Destroy entry unless it is clean, unexpired and needed for a target. Always destroy dirty leases."""
-        if entry.released:
-            return
-        entry.released = True
         target = self._warm_targets.get(entry.spec.image, 0)
         if (
             not dirty
@@ -293,9 +290,21 @@ class WarmPoolBroker:
         except Exception:
             logger.exception("Error releasing backend sandbox '%s'", entry.backend_handle.sandbox_id)
 
-    async def _release_entry(self, entry: _LeasedSandbox, *, dirty: bool) -> None:
+    async def _finish_release(self, entry: _LeasedSandbox, *, dirty: bool) -> None:
+        """Wait for entry's command to finish, then return or destroy the lease according to dirty."""
         async with entry.lock:
-            await self._release_entry_unlocked(entry, dirty=dirty)
+            try:
+                await self._release_entry_unlocked(entry, dirty=dirty)
+            finally:
+                self._active.pop(entry.broker_id, None)
+
+    async def _release_entry(self, entry: _LeasedSandbox, *, dirty: bool, expired: bool = False) -> None:
+        """Wait for broker-owned release of entry. Destroy dirty leases and count expired ones once."""
+        if entry.release_task is None:
+            entry.release_task = asyncio.create_task(self._finish_release(entry, dirty=dirty))
+            if expired:
+                self.metrics.reaper_killed_orphans += 1
+        await asyncio.shield(entry.release_task)
 
     async def _discard_standbys(
         self, image: str, deadline: float, spec: SandboxSpec | None = None
@@ -326,15 +335,11 @@ class WarmPoolBroker:
     async def reap_expired(self) -> int:
         """Release expired leases and standbys and return the number of active leases reaped."""
         now = self._clock()
-        expired_ids = [bid for bid, entry in list(self._active.items()) if entry.expires_at <= now]
         reaped = 0
-        for bid in expired_ids:
-            entry = self._active.pop(bid, None)
-            if entry is None:
-                continue
-            await self._release_entry(entry, dirty=True)
-            reaped += 1
-            self.metrics.reaper_killed_orphans += 1
+        for entry in list(self._active.values()):
+            if entry.expires_at <= now and entry.release_task is None:
+                await self._release_entry(entry, dirty=True, expired=True)
+                reaped += 1
 
         for image in list(self._warm_pools):
             await self._discard_standbys(image, now)
@@ -342,38 +347,25 @@ class WarmPoolBroker:
 
     async def shutdown(self) -> None:
         """Release all active and warm standby sandboxes cleanly."""
-        active_entries = list(self._active.values())
-        self._active.clear()
-        for entry in active_entries:
+        for entry in list(self._active.values()):
             await self._release_entry(entry, dirty=True)
 
         for image in list(self._warm_pools):
             await self._discard_standbys(image, float("inf"))
 
-    async def _get_valid_active_entry(self, sandbox_id: str) -> _LeasedSandbox:
-        entry = self._active.get(sandbox_id)
-        if entry is None:
-            raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' not found or expired.")
-        if entry.expires_at <= self._clock():
-            popped = self._active.pop(sandbox_id, None)
-            if popped is not None:
-                await self._release_entry(popped, dirty=True)
-                self.metrics.reaper_killed_orphans += 1
-            raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' not found or expired.")
-        return entry
-
     @asynccontextmanager
     async def _acquire_leased_sandbox(self, sandbox_id: str):
-        """Acquire an active leased sandbox under its lock and refresh its TTL."""
-        entry = await self._get_valid_active_entry(sandbox_id)
-        async with entry.lock:
-            if entry.released or entry.expires_at <= self._clock():
-                if self._active.pop(sandbox_id, None) is not None:
-                    self.metrics.reaper_killed_orphans += 1
-                await self._release_entry_unlocked(entry, dirty=True)
-                raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' already released or expired.")
-            entry.expires_at = min(entry.backend_handle.lease_expires_at, self._clock() + entry.spec.lease_ttl_s)
-            yield entry
+        """Yield the locked lease for sandbox_id or reject expired and closing leases."""
+        entry = self._active.get(sandbox_id)
+        if entry is not None and entry.release_task is None:
+            async with entry.lock:
+                now = self._clock()
+                if entry.release_task is None and entry.expires_at > now:
+                    entry.expires_at = min(entry.backend_handle.lease_expires_at, now + entry.spec.lease_ttl_s)
+                    yield entry
+                    return
+            await self._release_entry(entry, dirty=True, expired=True)
+        raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' not found or expired.")
 
     @asynccontextmanager
     async def _lifespan(self, _app: FastAPI):
@@ -515,7 +507,8 @@ class WarmPoolBroker:
 
         @app.delete("/v1/sandboxes/{sandbox_id}")
         async def release(sandbox_id: str, dirty: bool = True) -> dict[str, Any]:
-            entry = self._active.pop(sandbox_id, None)
+            """Release sandbox_id once, destroying dirty workspaces, and acknowledge completion."""
+            entry = self._active.get(sandbox_id)
             if entry is not None:
                 await self._release_entry(entry, dirty=dirty)
             return {"released": True, "sandbox_id": sandbox_id}

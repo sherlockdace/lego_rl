@@ -86,7 +86,7 @@ class _SessionEntry:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     step_cache: dict[int, StepResult] = field(default_factory=dict)
     phase: Literal["active", "done", "verification"] = "active"
-    closed: bool = False
+    close_task: asyncio.Task[None] | None = None
 
 
 class RemoteEnvServer:
@@ -136,40 +136,38 @@ class RemoteEnvServer:
     def reaped_session_count(self) -> int:
         return self._reaped_count
 
-    async def _close_entry_unlocked(self, entry: _SessionEntry) -> None:
-        if entry.closed:
-            return
-        entry.closed = True
-        entry.step_cache.clear()
-        try:
-            await entry.env.close()
-        except Exception:
-            logger.exception("Error closing remote environment session '%s'", entry.session_id)
-
-    async def _close_entry(self, entry: _SessionEntry) -> None:
-        """Serialize ``env.close()`` behind ``entry.lock`` so in-flight steps never race."""
+    async def _finish_close(self, entry: _SessionEntry) -> None:
+        """Close entry after any running operation and then remove it from the session table."""
         async with entry.lock:
-            await self._close_entry_unlocked(entry)
+            entry.step_cache.clear()
+            try:
+                await entry.env.close()
+            except Exception:
+                logger.exception("Error closing remote environment session '%s'", entry.session_id)
+            finally:
+                self._sessions.pop(entry.session_id, None)
+
+    async def _close_entry(self, entry: _SessionEntry, *, expired: bool = False) -> None:
+        """Wait for entry's server-owned cleanup, counting expired leases only once."""
+        if entry.close_task is None:
+            entry.close_task = asyncio.create_task(self._finish_close(entry))
+            if expired:
+                self._reaped_count += 1
+        await asyncio.shield(entry.close_task)
 
     async def reap_expired_sessions(self) -> int:
-        """Close and evict every session whose lease TTL has elapsed."""
+        """Close expired sessions and return the number newly scheduled for cleanup."""
         now = self._clock()
-        expired_ids = [sid for sid, entry in list(self._sessions.items()) if entry.expires_at <= now]
         reaped = 0
-        for sid in expired_ids:
-            entry = self._sessions.pop(sid, None)
-            if entry is None:
-                continue
-            await self._close_entry(entry)
-            reaped += 1
-            self._reaped_count += 1
+        for entry in list(self._sessions.values()):
+            if entry.expires_at <= now and entry.close_task is None:
+                await self._close_entry(entry, expired=True)
+                reaped += 1
         return reaped
 
     async def close_all_sessions(self) -> None:
-        """Gracefully close all active sessions on shutdown."""
-        entries = list(self._sessions.values())
-        self._sessions.clear()
-        for entry in entries:
+        """Drain all sessions on shutdown, including cleanup started by disconnected requests."""
+        for entry in list(self._sessions.values()):
             await self._close_entry(entry)
 
     async def _resolve_task(self, req: CreateSessionRequest) -> TaskSpec:
@@ -202,22 +200,13 @@ class RemoteEnvServer:
     async def _acquire_live_session(self, session_id: str):
         """Yield the locked entry for session_id, rejecting expired or closed sessions."""
         entry = self._sessions.get(session_id)
-        if entry is None:
-            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found or expired.")
-        if entry.expires_at <= self._clock():
-            popped = self._sessions.pop(session_id, None)
-            if popped is not None:
-                await self._close_entry(popped)
-                self._reaped_count += 1
-            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found or expired.")
-
-        async with entry.lock:
-            if entry.closed or entry.expires_at <= self._clock():
-                if self._sessions.pop(session_id, None) is not None:
-                    self._reaped_count += 1
-                await self._close_entry_unlocked(entry)
-                raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found or expired.")
-            yield entry
+        if entry is not None and entry.close_task is None:
+            async with entry.lock:
+                if entry.close_task is None and entry.expires_at > self._clock():
+                    yield entry
+                    return
+            await self._close_entry(entry, expired=True)
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found or expired.")
 
     def _build_app(self) -> FastAPI:
         """Return the remote session API with lease maintenance and shutdown cleanup."""
@@ -250,7 +239,6 @@ class RemoteEnvServer:
         @app.post("/v1/sessions", response_model=CreateSessionResponse)
         async def create_session(req: CreateSessionRequest) -> CreateSessionResponse:
             """Reset req's task and return a leased session, closing the environment if reset fails."""
-            await self.reap_expired_sessions()
             if len(self._sessions) + self._inflight_creates >= self._max_sessions:
                 raise HTTPException(
                     status_code=503,
@@ -338,7 +326,8 @@ class RemoteEnvServer:
 
         @app.delete("/v1/sessions/{session_id}")
         async def close_session(session_id: str) -> dict[str, Any]:
-            entry = self._sessions.pop(session_id, None)
+            """Wait for idempotent cleanup of session_id and acknowledge closure."""
+            entry = self._sessions.get(session_id)
             if entry is not None:
                 await self._close_entry(entry)
             return {"closed": True, "session_id": session_id}
