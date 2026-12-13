@@ -6,14 +6,16 @@ This document defines the architectural invariants, package boundaries, and engi
 
 ## 1. Project Mission & Scope
 
-**`lego-rl`** is a lightweight, composable integration layer that fuses **decoupled RL environments, verifiers, and large-scale sandboxes** with the **latest `verl` training runtime** without forking `verl`.
+**`lego-rl`** is an independent framework for agent environments, verifiers, sandboxes, and evaluation. Users can drive an environment directly or call `lego_rl.bridge.evaluate_from_config` without installing or importing a training adapter.
+
+Keep environment and evaluation contracts independent of any trainer version. Runtime-specific batch schemas, tokenization, queue protocols, and framework configuration belong in optional adapters. Keep training algorithms and their configuration validation upstream. A new environment must be runnable and testable without a trainer.
 
 - **In Scope**:
   - Framework-agnostic `Environment`, `EnvGroupBuilder`, `Verifier`, and `Remote Env Server` protocol (`lego_rl.env`).
-  - Unified `SandboxProvider` SPI with pluggable backends: local subprocess, Harbor (Stage 1), lightweight code execution pools (Tier 1), and K8s WarmPool Brokers (large scale) (`lego_rl.sandbox`).
+  - Unified `SandboxProvider` SPI with pluggable backends: local subprocess, Harbor, stateless code pools, Kubernetes, and an optional WarmPool Broker for persistent backends (`lego_rl.sandbox`).
   - Algorithm-agnostic sampling provenance records, alignment schema, and lossless rollout data-channel passthrough (`lego_rl.provenance`).
   - Rollout orchestration, Token-In-Token-Out (TITO) trajectory packing, group straggler control, fault isolation, offline eval, and optional local harness proxy (`lego_rl.bridge`).
-  - Thin, zero-fork data-plane adapter for the latest `verl` V1 (`LegoAgentLoopManager` plugged via `agent_loop_manager_class` + `VerlPolicyClient` + `VerlContinuousTokenBuilder` + `VerlTrajectoryConverter` + default worker `factory`, publishing directly to `TransferQueue`/`tq_schema`) (`lego_rl.adapters.verl`).
+  - Optional, zero-fork data-plane adapter for the pinned `verl` V1 (`LegoAgentLoopManager` plugged via `agent_loop_manager_class` + `VerlPolicyClient` + `VerlContinuousTokenBuilder` + `VerlTrajectoryConverter` + default worker `factory`, publishing directly to `TransferQueue`/`tq_schema`) (`lego_rl.adapters.verl`).
 - **Out of Scope (Do Not Build)**:
   - **RL training algorithms, loss functions, advantage estimators, or IS/RS math** (PPO, GRPO, RLOO, StableReinforce, Score Centering, Rollout IS/RS, etc.). All training-side algorithms belong strictly in upstream `verl` (`core_algos.py`, `rollout_corr_helper.py`, `score_centering.py`)—`lego-rl` MUST NEVER implement `loss_hooks` or training loss/advantage calculations.
   - Custom distributed training engines (FSDP / Megatron-LM / weight sync live in `verl`).
@@ -29,8 +31,8 @@ Before designing or implementing any component, read the corresponding design do
 
 0. [`docs/guides/quickstart-and-env-guide.md`](docs/guides/quickstart-and-env-guide.md) — Beginner quickstart, custom `Environment` / `Verifier` / `RemoteEnvServer` integration recipes, and `verl` V1 launch checklist.
 1. [`docs/guides/custom-integration-guide.md`](docs/guides/custom-integration-guide.md) — Step-by-step cookbook for adapting custom `Environment`/`EnvGroupBuilder` (`custom_group`), non-Python remote HTTP services (5-endpoint REST spec), external CLI/SDK Agent Harnesses (`LocalHarnessProxy`, `SubprocessAgentHarness`), custom `SandboxProvider` SPI + `WarmPoolBroker`, and custom Judge/Verifier services.
-2. [`docs/guides/configuration-reference.md`](docs/guides/configuration-reference.md) — Complete `lego_rl.*` and `verl` V1 (GRPO+TIS / Megatron / Score Centering) parameter reference, concurrency model, and Parquet schema.
-3. [`docs/architecture/01-research-and-landscape.md`](docs/architecture/01-research-and-landscape.md) — Landscape analysis (`verl`, `uni-agent`, `NeMo-Gym`, `Tinker`, `MAI-2 Rocket`, `Harbor`) & Borrow-vs-Skip boundaries.
+2. [`docs/guides/configuration-reference.md`](docs/guides/configuration-reference.md) — Environment configuration and optional adapter input contracts, concurrency model, and Parquet schema.
+3. [`docs/architecture/01-research-and-landscape.md`](docs/architecture/01-research-and-landscape.md) — Landscape analysis (`verl`, `uni-agent`, `NeMo-Gym`, `Tinker`, Google ADK, `Harbor`) & Borrow-vs-Skip boundaries.
 4. [`docs/architecture/02-system-architecture.md`](docs/architecture/02-system-architecture.md) — Three-plane separation, end-to-end sequence flow, package layout, straggler control, and fault isolation.
 5. [`docs/architecture/03-environment-and-reward-protocol.md`](docs/architecture/03-environment-and-reward-protocol.md) — `Environment`, `EnvGroupBuilder`, `Remote Env Server`, and composable `Verifier` contracts.
 6. [`docs/architecture/04-sampling-provenance-and-algorithms.md`](docs/architecture/04-sampling-provenance-and-algorithms.md) — Lossless sampling provenance passthrough (`TurnSamplingRecord`, `TransferQueue` native tensor alignment, optional `ProvenanceStore`), TITO alignment, and Context Compaction splitting.
@@ -51,7 +53,7 @@ Every PR and implementation MUST uphold the following invariants:
    - `lego_rl.adapters.verl` is the **only** package allowed to depend directly on `verl`, `torch`, or `ray` (via lazy/optional imports so pure-CPU tests run without GPU packages).
 2. **Environment Zero-Awareness of Sampling & Algorithms**:
    - Never pass `token_ids`, `rollout_logprobs`, `sampling_logprobs`, `routed_experts`, or `policy_version` into `Environment` or `SandboxProvider`.
-   - LLM sampling control MUST stay on the training/bridge side (TITO via `verl`'s `LLMServerClient`), never inverted behind an environment HTTP proxy.
+   - LLM sampling stays with the caller or bridge policy client. Only the optional verl adapter uses its `LLMServerClient` for TITO.
 3. **Never Treat `INFRA_ERROR` as `reward = 0.0`**:
    - Sandbox OOMs, image pull failures, network timeouts, and verifier 5xx errors MUST be classified as `INFRA_ERROR`, retried according to policy, and excluded from gradient updates if still failing—never converted into a zero reward.
 4. **Lossless Rollout Data Passthrough & No Algorithm Creep ("什么活归什么模块")**:
@@ -84,7 +86,7 @@ lego_rl/
 ├── tests/                     # Pure-CPU unit/contract tests + opt-in real-GPU smoke suite
 └── src/
     └── lego_rl/
-        ├── cli.py             # `uv run lego-rl check-data` pre-training dataset & config validator
+        ├── cli.py             # `uv run lego-rl check-data` environment dataset & config validator
         ├── env/               # Pure Environment, ToolEnvironment (@tool), EnvGroupBuilder, minimal Verifier, RemoteEnvServer
         ├── sandbox/           # SandboxProvider SPI, SandboxEnvironment, CleanRoomVerifier, Harbor, CodePool, WarmPool, K8s
         ├── provenance/        # TurnSamplingRecord, PluginTensorRegistry, optional ProvenanceStore
@@ -98,12 +100,12 @@ lego_rl/
 ## 5. Development & Contribution Workflow
 
 - **Environment & Tooling (`uv`-Native Only)**:
-  - Managed strictly with `uv` and `requires-python = ">=3.12"` (`.python-version = 3.12`) so `lego-rl` co-installs cleanly with upstream `verl 0.11.0.dev` (`>=3.10,<3.13`) while remaining compatible with Python `3.13+`.
+  - Managed strictly with `uv` and `requires-python = ">=3.12"` (`.python-version = 3.12`) for the core. Use Python 3.12 for the optional `verl` extra. Its dependencies are skipped on Python 3.13+.
   - Always use native `uv` commands for dependency management and execution: `uv add <pkg>`, `uv add --optional <extra> <pkg>`, `uv sync`, `uv sync --extra <extra>`, `uv run -m <module>`, `uv run pytest`. Avoid `pip install` or `uv pip install` unless strictly unavoidable for external tooling.
   - Keep base dependencies minimal; put heavy integrations (`harbor`, `verl`, `k8s`) under `[project.optional-dependencies]`.
 - **Upstream `verl` Collaboration Strategy (No Git Submodules)**:
   - Do NOT add `verl` as a `git submodule` inside `lego_rl`.
-  - **Default (Level 0)**: Consume upstream `verl` as an optional dependency declared in `pyproject.toml` and locked by `uv.lock`.
+  - **Default (Level 0)**: Pin the optional `verl` extra by full upstream commit in `pyproject.toml` and lock it with its matching TransferQueue version in `uv.lock`. On upgrade, verify V1 extension points, queue schema, CPU contracts, and the opt-in GPU suite where available. Keep standalone execution independent of the pin.
   - **Local Patching (Level 1)**: Keep a sibling clone at `../verl` (backed by a private mirror repo or public fork with `upstream` pointing to `verl-project/verl`). For local co-development, temporarily point `[tool.uv.sources]` at `../verl` (`editable = true`) or `uv add --editable ../verl`, and lock published patches by commit `rev` in `pyproject.toml`. Keep any `verl` patches minimal and periodically rebase onto `upstream/main`.
 - **Language Stack Boundary**:
   - Keep all `lego_rl` orchestration, scheduling, provenance, and adapter layers in pure Python (`asyncio` + FastAPI/httpx/Pydantic/NumPy + Ray horizontal scaling; optional event-loop/JSON accelerators like `uvloop` or `orjson`/`msgspec` may be used by host runtimes without hard-requiring C/Rust extensions). Do not introduce Rust/PyO3 bindings into the core scheduling loop.

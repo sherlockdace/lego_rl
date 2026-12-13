@@ -6,17 +6,24 @@
 
 ## 1. 核心架构思想：三权分立（Three-Plane Separation）
 
-为了同时满足 **“环境与训练框架完全解耦”** 与 **“采样元数据（如 StableReinforce 概率信息）零损耗直达训练引擎”** 这两个看似冲突的目标，`lego-rl` 采用严格的三层分离架构：
+环境可以直接由调用者驱动。独立评测入口接收环境配置、任务和策略客户端。训练框架可以选择复用环境或复用整个调度流程。
+
+```text
+自有智能体循环 ─────────────────────────────> Environment → Verifier
+独立评测入口 ──┐                                        ↕
+             ├─> GroupRolloutCoordinator → EnvGroupBuilder → Environment
+训练适配器 ───┘            ↕                                 ↕
+                  调用方提供的策略客户端                    可选 SandboxProvider
+```
 
 1. **Environment & Verifier Plane（环境与验证面）**：
    - 负责任务状态管理、工具执行、环境反馈与 Reward 打分（`reset / step / verify / close`）。
    - **绝对不包含**任何 LLM 推理代码、Tokenizer、PyTorch 张量或 `verl` 依赖。
    - **同时支持两种运行形态**：进程内异步对象（In-Process Async，适合数学/逻辑/规则环境）与独立网络服务（Remote Env Server，类 NeMo-Gym `ResourcesServer`，适合代码/OS/多语言/强隔离环境）。
 2. **Rollout Bridge & Provenance Plane（`lego-rl` 融合桥接面）**：
-   - 整个 `lego-rl` 包的核心所在，通过 `verl` V1 官方 `agent_loop_manager_class` 扩展口挂载为 `LegoAgentLoopManager`（及其 Ray Rollout Workers）。
-   - **掌控采样权**：直接调用 `verl` 的 `LLMServerClient`（TITO），确保零重分词漂移。
-   - **掌控算法元数据**：每次采样生成唯一 `sequence_id`，将 `verl` 原生张量（`rollout_log_probs`、`routed_experts`、`rollout_topk_ids`、`rollout_topk_log_probs`、`rollout_support_complete`）对齐后直通写入 `TransferQueue`；仅在需要额外非 `verl` 自定义侧车数据时才使用可选的 `ProvenanceStore`，环境层全程无感知。
-   - **掌控组级调度**：通过 `EnvGroupBuilder` 并行驱动 $G$ 个环境实例，实施组超时、拖尾淘汰、Partial-Group Fallback 与基础设施异常隔离，直接按 `tq_schema` 协议写入 `TransferQueue`。
+   - `evaluate_from_config` 负责原生数据转换、环境装配和资源回收。`EvalRunner` 负责并发评测和指标汇总。
+   - 协调器通过 `EnvGroupBuilder` 创建独立实例，处理组超时、提前结束和基础设施故障。采样由 `AbstractPolicyClient` 实现，逐轮记录由 `provenance` 保存。
+   - 接入 verl 时，适配器实现策略客户端、token 构建器和轨迹转换器。下文涉及 Ray、TransferQueue 和训练集群的图均描述这一可选部署。
 3. **Sandbox Execution Plane（沙箱执行面）**：
    - 通过极简 `SandboxProvider` SPI 隐藏底层运行时差异（Harbor / Docker / Modal / SandboxFusion / K8s WarmPool）。
    - 沙箱只向 Environment 暴露隔离执行能力，不直接与 `verl` 通信。
@@ -148,6 +155,7 @@ src/lego_rl/
 │   ├── store.py          # 可选侧车 ProvenanceStore 与 MemoryProvenanceStore（UTC TTL + step GC）
 │   └── schema.py         # PluginTensorRegistry（声明响应对齐与 padding 规则）
 ├── bridge/               # [编排桥接层] 独立于具体 trainer，依赖 env + sandbox + provenance
+│   ├── rollout_config.py # 独立评测和多域共用参数
 │   ├── environment_config.py # 训练、预检和离线评测共用的环境装配与沙箱注入
 │   ├── episode.py        # EpisodeRunner（单条轨迹异步多轮执行、超时与首轮前无偏重试、Provenance 防泄漏）
 │   ├── coordinator.py    # GroupRolloutCoordinator（组级协程并发调度、早停、故障与陈旧度治理）
@@ -179,7 +187,7 @@ src/lego_rl/
    - 环境开发者 / 独立 Eval：`uv sync`（极轻，秒级安装）
    - 接入 Harbor：`uv sync --extra harbor`（或作为下游依赖 `uv add "lego-rl[harbor]"`）
    - 接入 Kubernetes 加固沙箱：`uv sync --extra k8s`（或 `uv add "lego-rl[k8s]"`）
-   - 接入 `verl` 训练集群：`uv sync --extra verl`（或 `uv add "lego-rl[verl]"`）
+   - Python 3.12 的可选训练适配器使用 `uv sync --locked --extra verl`
    - 统一使用原生 `uv` 工作流管理依赖与运行：`uv add <pkg>`、`uv sync`、`uv run -m <module>`、`uv run pytest`。
 
 ---

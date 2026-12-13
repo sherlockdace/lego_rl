@@ -12,7 +12,9 @@
 
 ### 1.1 安装与运行测试
 
-`lego-rl` 全面使用原生 `uv` 管理依赖（Python `>=3.12`，兼容 `verl 0.11.0.dev` 与 Python `3.13+`）：
+第一次使用可以先复制 [README 的完整 CPU 评测示例](../../README_CN.md)。它用模拟策略和真实验证器完成一次交互。自有智能体可直接驱动 `Environment`。只有对接训练框架时才需要后面的适配器说明。
+
+`lego-rl` 全面使用原生 `uv` 管理依赖（核心支持 Python 3.12+，可选的 verl 扩展使用 Python 3.12）：
 
 ```bash
 git clone https://github.com/sherlockdace/lego_rl.git
@@ -27,7 +29,7 @@ uv run pytest
 
 > 按需安装可选集成：
 > - 接入 Harbor 容器后端：`uv sync --extra harbor`
-> - 接入新版 `verl` 训练集群：`uv sync --extra verl`
+> - 可选的 verl 适配器使用 `uv sync --locked --extra verl`
 > - 接入 Kubernetes 加固沙箱：`uv sync --extra k8s`
 
 ### 1.2 用内置环境和真实 API 跑一次离线 Eval
@@ -187,11 +189,11 @@ async def verify_with_gate_and_judge(ctx: VerifyContext) -> RewardResult:
 
 ---
 
-## 3. 一键接入新版 `verl` V1 大规模训练
+## 3. 可选的 verl V1 训练框架接入
 
 `lego-rl` 通过 `verl` V1 官方配置项 `actor_rollout_ref.rollout.agent.agent_loop_manager_class` 零侵入挂载，**不需要 fork 或修改 `verl` 任何一行代码**。
 
-> **查阅全部配置参数与并发模型**：所有 `lego_rl.*` 配置项的精确含义、默认值、多任务远程环境并发关系、Parquet 列契约以及 Score Centering 必配清单，请参见 [**`docs/guides/configuration-reference.md`**](configuration-reference.md)。
+> **查阅全部配置参数与并发模型**：所有 `lego_rl.*` 配置项的精确含义、默认值、多任务远程环境并发关系、Parquet 列契约以及可选适配器的数据契约，请参见 [**`docs/guides/configuration-reference.md`**](configuration-reference.md)。
 
 ### 3.1 注册并配置你的自定义环境
 
@@ -266,13 +268,9 @@ uv run python -m verl.trainer.main_ppo \
   +lego_rl.sandbox.backend=docker
 ```
 
-### 3.3 从本地开发平滑扩展到大规模集群（代码零修改）
+### 3.3 选择沙箱
 
-只需改 `lego_rl.sandbox.provider` 一行配置：
-- **本地/单卡调试**：`provider: local`（零 Docker 依赖，基于临时目录子进程，默认 `scrub_host_env: true` 自动剥离宿主机 `*_API_KEY`/`*_TOKEN`/`KUBECONFIG`/`SSH_AUTH_SOCK`；无 OS 隔离，不用于多卡正式集群）
-- **小中规模（10 ~ 200 并发）**：`provider: harbor` + `backend: docker | modal | daytona | e2b | kata`（原生支持 `environment/Dockerfile` 构建上下文与 `max_concurrent_acquires` 冷启动限流）
-- **算法竞赛单文件代码（Tier 1）**：`provider: code_pool` + `endpoint: http://sandboxfusion:8080`
-- **千级~万级自建集群（Tier 2）**：先执行 `kubectl apply -f examples/recipes/k8s_sandbox_network_policy.yaml`，部署独立 `WarmPoolBroker`（后端接 `K8sSandboxProvider(runtime_class_name="gvisor")`），训练侧配 `provider: warm_pool` + `endpoint: http://warm-pool-broker:8090`
+纯工具任务可以省略沙箱。一次性代码判题可选 `code_pool`，多轮编辑需要持久工作区。Harbor 可使用 Docker 构建上下文，K8s 需要准备好镜像与运行时。更换后端时请同时移除旧后端的专属参数。在已有集群上需要预热和统一限流时可以部署 `WarmPoolBroker`。详见[选型指南](../architecture/05-sandbox-management.md)。
 
 ---
 
@@ -287,7 +285,7 @@ uv run python -m verl.trainer.main_ppo \
    - 不要在进程内 `async def verify()` 中直接跑耗时的同步 `SymPy` 或本地编译；放到 `RemoteEnvServer` 或沙箱中执行，避免卡死 `asyncio` 事件循环。
 3. **隐藏测试绝不能放进初始沙箱**：
    - 使用 Post-Rollout 隐藏测试注入（参考 [`examples/environments/terminal_bench/env.py`](../../examples/environments/terminal_bench/env.py)）或 `CleanRoomVerifier` 洁净室产物验证（参考 [`examples/environments/python_bugfix/env.py`](../../examples/environments/python_bugfix/env.py)），确保 `step()` 期间模型无法看到或篡改测试集。
-4. **数据集 `uid` 不能包含下划线 `_`**：
+4. **接入 verl 时检查队列 `uid`**：
    - `verl` V1 的 `tq_schema.uid_of()` 按首个 `_` 切分键名，确保 prompt `uid` 使用连字符或十六进制（如 `task-001` 而非 `task_001`）。
 5. **`close()` 必须幂等且不抛异常**：
    - 超时、取消或失败时 `EpisodeRunner` 会自动在 `finally` 中调用 `close()`；确保重复调用 `close()` 安全无副作用。

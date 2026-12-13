@@ -213,7 +213,7 @@ rows = [
             "ground_truth": {"expected": "42"},           # -> task.ground_truth
         },
         "extra_info": {
-            "task_id": "sql-0001",                        # 严禁包含下划线 '_'！
+            "task_id": "sql-0001",                        # 原生任务标识，可以包含下划线
             "domain": "my_sql",
             # 可选：每题自定义沙箱规格（如不同预构建镜像、Harbor environment/Dockerfile 构建上下文目录、默认工作目录与内存）
             # "sandbox_spec": {"image": "python:3.12-slim", "environment_dir": null, "workdir": "/workspace", "memory_mb": 4096},
@@ -224,7 +224,7 @@ pq.write_table(pa.Table.from_pylist(rows), "train.parquet")
 ```
 
 > **三条必避深坑**：
-> 1. **`uid` / `task_id` 严禁下划线 `_`**：`verl` V1 `tq_schema.uid_of()` 按首个 `_` 切分键名，统一用连字符 `-`（如 `sql-0001`）。
+> 1. **只有作为队列键的 `uid` 禁用下划线，原生 `task_id` 可以包含下划线**：`verl` V1 `tq_schema.uid_of()` 按首个 `_` 切分键名，统一用连字符 `-`（如 `sql-0001`）。
 > 2. **异构任务 Parquet 的 `None`-padding**：如果同一张 Parquet 表里不同题目的 `initial_files` 或 `hidden_tests` 字典 key 集合不同，PyArrow 会把每行缺失的 key 补成 `None`。可使用内置的 `lego_rl.sandbox.upload_files()`（已自动跳过 `None` 值并支持 `base64_encoded=True`）。
 > 3. **使用 `CleanRoomVerifier` 时的基线约定**：若提取命令为默认的 `git diff`，请在 `prepare_sandbox` 与 `prepare_clean_room` 中运行 `git init && git add -A && git commit ...` 建立干净提交基线（完整模板参考 [`examples/environments/python_bugfix/env.py`](../../examples/environments/python_bugfix/env.py)）。
 
@@ -477,19 +477,15 @@ lego_rl:
 
 同一 Worker 的同一域共享注入的 Provider，逐条创建独立的环境和沙箱租约。需要不同的验证后端时，单独配置 `verify_sandbox`。未配置时，`verify_provider` 复用 `sandbox_provider`。环境在 `close()` 归还自己的租约，Provider 如需释放共享连接池可实现异步 `aclose()`。默认 Worker 和预检负责关闭它们。
 
-离线评测可以复用相同的 `lego_rl` 节点。下面假设调用者已准备好配置字典 `config`、协调器 `coordinator`、任务列表 `tasks` 和评测参数 `rollout_config`，代码运行在异步函数内。
+离线评测可直接复用 [eval.yaml](../../examples/environments/python_bugfix/configs/eval.yaml) 的 `lego_rl` 节点。下面的代码在异步函数内运行。调用方提供原始行列表 `rows` 或已转换的 `TaskSpec` 列表，并管理策略客户端的生命周期。
 
 ```python
-from lego_rl.bridge import EvalRunner
-from lego_rl.bridge.environment_config import build_env_registry_from_lego_config
+from lego_rl.bridge import evaluate_from_config
 
-registry, default = build_env_registry_from_lego_config(config["lego_rl"])
-try:
-    runner = EvalRunner(coordinator, env_registry=registry, default_env_name=default)
-    report = await runner.evaluate(tasks, rollout_config)
-finally:
-    await registry.aclose()
+report = await evaluate_from_config(config["lego_rl"], rows, policy_client, max_concurrency=8)
 ```
+
+入口自动关闭协调器、注册表和注入的共享资源。默认用 UTF-8 字节估计长度，需要精确 token 预算时传入 `tokenizer=`。若调用方已有协调器，可分别调用 `bridge.environment_config.build_env_registry_from_lego_config` 和 `bridge.rollout_config.build_eval_rollout_configs`，将基础设置及 `domain_configs` 传给 `EvalRunner.evaluate`，最后关闭自建对象。
 
 ### 4.3 用 `WarmPoolBroker` 包装成共享温池服务
 

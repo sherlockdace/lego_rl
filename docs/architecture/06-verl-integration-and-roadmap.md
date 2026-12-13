@@ -1,12 +1,12 @@
-# 06. 新版 `verl` 集成方案与分阶段演进路线
+# 06. 可选的 verl 适配器与升级策略
 
-本文档说明 `lego-rl` 如何以**零侵入、薄适配**的方式接入新版 `verl` 包，避免重蹈“绑定旧版代理导致无法升级”的覆辙，并给出清晰的工程实施路线图与验收标准。
+独立运行环境和评测见[使用示例](../../README_CN.md)。本页只描述 `lego_rl.adapters.verl`。它消费现有任务、交互和轨迹协议，所有训练计算由上游执行。
 
----
+## 1. 对接基线
 
-## 1. 新版 `verl`（`0.11.0.dev` 实测核对）统一集成架构（`LegoAgentLoopManager`）
+可选依赖固定为 [verl 0.11.0.dev0 的 da2978ea1dff19a50f3e19606c31db41f785eb78](https://github.com/verl-project/verl/commit/da2978ea1dff19a50f3e19606c31db41f785eb78) 和 `TransferQueue==0.1.12`。固定开发版的提交可以复现所需的 [V1 队列协议](https://github.com/verl-project/verl/blob/da2978ea1dff19a50f3e19606c31db41f785eb78/verl/trainer/ppo/v1/tq_schema.py)。之前锁定的 0.10.0 缺少该模块。版本限制仅作用于可选依赖，Python 3.12 使用 `uv sync --locked --extra verl`，Python 3.13+ 会跳过该扩展的依赖。
 
-以下挂载点已对照本地克隆的上游 `verl`（`0.11.0.dev`）V1 源码（`agent_loop.py`、`agent_loop_tq.py`、`tq_schema.py`、`streaming_dataloader.py`）核对确认。`lego-rl` **统一采用 `LegoAgentLoopManager`（通过 `verl` 官方 `agent_loop_manager_class` 插件口接入）**，不维护受限的单轨 `AgentLoopBase` 分叉路径，且完全不修改 `verl` 源码。
+升级时同步检查上游 Python 范围、TransferQueue 版本、管理器签名、采样返回值、队列键与张量对齐。更新 `pyproject.toml` 及 `uv.lock` 后运行独立评测和适配器契约测试，再在配有模型与推理引擎的主机上执行 GPU 冒烟测试。CPU 测试无法确认真实分布式运行时兼容性。
 
 ### 1.1 架构决策：为什么选 `LegoAgentLoopManager` 而不选单轨 `AgentLoopBase`？
 
@@ -32,11 +32,7 @@
 
 可选的 `lego_rl.task_spec_converter` 指向一个接收行字典并返回 `TaskSpec` 的同步函数，预检与 Worker 在环境路由前调用。默认保留标准行映射。转换器应只做轻量字段映射，将判分数据放入 `ground_truth`。
 
-环境装配由 `bridge.environment_config` 负责，`adapters.verl.rollout_config` 负责合并和校验全局、单环境和多域参数。原 `adapters.verl.factory` 的公开导入路径保持可用。Worker 与离线评测使用同一个已解析域名选择构建器和分域参数，原始 `TaskSpec.domain` 保持不变。默认工厂创建的 Worker 关闭时会释放注册表资源。手动传入注册表时默认由调用方关闭，可通过 `owns_env_registry=True` 转移给 Worker。
-
-> **关键依赖兼容性提示（实测发现）**：上游 `verl 0.11.0.dev` 在 `verl/pyproject.toml` 中声明了 `requires-python = ">=3.10,<3.13"`（受 PyTorch / vLLM / SGLang 原生 wheel 栈约束）。`Remote Env Server` 等独立服务可以使用任意 Python 版本（如 3.13+），但 `lego-rl` 包本身需要能装进 `verl` 的 `.venv`（供 `adapters/verl` 被 import），因此 `lego-rl` 已在 `pyproject.toml` 中声明 `requires-python = ">=3.12"`（`.python-version = 3.12`，同时兼容 3.12 与 3.13+）。
-
----
+环境装配由 `bridge.environment_config` 负责，`bridge.rollout_config` 解析通用和分域参数，`adapters.verl.rollout_config` 负责框架特有的训练和验证默认值。原 `adapters.verl.factory` 的公开导入路径保持可用。Worker 与离线评测使用同一个已解析域名选择构建器和分域参数，原始 `TaskSpec.domain` 保持不变。默认工厂创建的 Worker 关闭时会释放注册表资源。手动传入注册表时默认由调用方关闭，可通过 `owns_env_registry=True` 转移给 Worker。
 
 ## 2. 外部黑盒 Agent Harness 的可选兼容方案
 
@@ -68,10 +64,6 @@ lego_rl:
     type: "remote_http"                 # 4 种通用接入模式: "custom" | "custom_group" | "remote_http" | "harness"
     endpoint: "http://env-server:8080"
     use_task_id_only: true
-  sandbox:
-    provider: "harbor"                  # "local" | "harbor" | "code_pool" | "warm_pool" | "k8s"
-    backend: "modal"                    # harbor: docker | modal | daytona | e2b | kata
-    max_concurrent_acquires: 16         # 限制瞬时容器冷启动/构建并发峰值
   rollout:
     group_size: 8
     min_group_size: 6                   # Partial-Group Fallback 阈值
@@ -94,7 +86,7 @@ lego_rl:
     always_log_errors: true
 ```
 
-只要更换配置中的任意一块积木（例如把 `sandbox.provider` 从 `local` / `harbor` 换成 `warm_pool` / `k8s`，或把 `environment.type` 从 `custom` 换成 `remote_http` / `harness`），其余三层代码**零修改**。每个配置项的精确类型、默认值及 `verl` V1 Score Centering 必配清单见 [**`docs/guides/configuration-reference.md`**](../guides/configuration-reference.md)。
+上例由远程服务创建并管理沙箱。客户端只需要远程环境地址和任务标识。进程内环境可通过工厂的 `sandbox_provider` 参数注入执行后端。各后端能力和配置见[沙箱选型](05-sandbox-management.md)与[配置手册](../guides/configuration-reference.md)。
 
 ---
 
@@ -142,18 +134,17 @@ lego_rl:
   - **异步 Model-Based Judge 示例**：[`examples/verifiers/llm_judge.py`](../../examples/verifiers/llm_judge.py)（独立异步 Judge Endpoint，严格隔离 `INFRA_ERROR`）。
 - **按需可选项**：`TreeRolloutCoordinator`（纯 rollout 侧树状分叉调度器，按实际算法需求再实现）。
 
-### Phase 3（已完成）：超大规模沙箱治理（千级~万级并发生产级）
+### Phase 3 沙箱治理接口与集群联调
 - **已交付**：
   - [`StatelessCodePoolProvider`](../../src/lego_rl/sandbox/code_pool.py)：Tier 1 无状态轻量代码执行池适配（兼容 SandboxFusion `/run_code`，同时提供直调 `run_code()` 与 `SandboxProvider` SPI）；
   - [`WarmPoolBroker` & `WarmPoolSandboxProvider`](../../src/lego_rl/sandbox/warm_pool.py)：独立温池 Broker 参考服务与客户端（按镜像预热温池、`prefetch_images` 批量预取、`503` 背压限流、锁保护 Lease Reaper 孤儿回收、Prometheus `/metrics` 指标暴露）；
   - [`K8sSandboxProvider`](../../src/lego_rl/sandbox/k8s.py)：加固型 Kubernetes Pod 后端（默认 `runtimeClassName="gvisor"`、Default-Deny Egress 标签、CPU/内存/临时磁盘硬限与禁用 ServiceAccount token 挂载，配套 [`examples/recipes/k8s_sandbox_network_policy.yaml`](../../examples/recipes/k8s_sandbox_network_policy.yaml)），可与 `WarmPoolBroker` 自由组合。
 
-### 当前状态与后续实测事项
+### 验证范围
 
-- **已验证（纯 CPU + 真实 GPU）**：
-  - **全量纯 CPU 契约与单元测试套件**（`uv run pytest`，<7 秒）：覆盖 Phase 0–3 全部核心模块、包依赖隔离红线（`tests/test_import_boundaries.py`）与 5 个自包含示例环境；
-  - **真实 GPU 轻量冒烟测试**（[`tests/test_gpu_verl_e2e.py`](../../tests/test_gpu_verl_e2e.py)，通过 `LEGO_RL_RUN_GPU_TESTS=1 uv run pytest tests/test_gpu_verl_e2e.py -v -s` 触发）：对标 `NeMo-Gym` 与 `uni-agent` 的轻量测试金字塔，在 ~3–4 分钟内验证独立 SGLang `EvalRunner` + SSE `LocalHarnessProxy` + `LLMJudgeVerifier` 链路，以及多域混合（有工具多轮 + 无工具单轮）`verl` V1 `separate_async` GRPO + `TransferQueue` 数值对齐健康度。
-- **待按集群环境实测**：vLLM + Score Centering（`topk_log_probs`）实机训练，以及外部基础设施依赖的真实 SandboxFusion / Docker·Modal Harbor / 生产 K8s gVisor 集群联调。
+- 本地执行 `uv run pytest`，覆盖环境、示例、沙箱、评测、依赖隔离和适配器契约。
+- [GPU 冒烟测试](../../tests/test_gpu_verl_e2e.py)默认跳过。在配置模型与引擎的机器上按 [AGENTS.md](../../AGENTS.md) 启用，分别验证 SGLang 评测、外部 Harness 代理和多域 verl V1 队列交付。
+- 实际 SandboxFusion、Harbor 和 K8s 集群的隔离策略与容量需要在对应部署上单独验证。
 
 ---
 

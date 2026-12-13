@@ -1,6 +1,6 @@
 # 配置参数完整手册与核心运行时概念
 
-环境和沙箱由 [environment_config.py](../../src/lego_rl/bridge/environment_config.py) 装配，[rollout_config.py](../../src/lego_rl/adapters/verl/rollout_config.py) 将训练与验证配置转换成 `RolloutConfig`，[factory.py](../../src/lego_rl/adapters/verl/factory.py) 负责创建 Worker。预检与训练复用前两部分。
+独立评测只需 `lego_rl` 节点。见[完整 CPU 示例](../../README_CN.md)和[样例 YAML](../../examples/environments/python_bugfix/configs/eval.yaml)。[环境装配](../../src/lego_rl/bridge/environment_config.py)、[通用交互配置](../../src/lego_rl/bridge/rollout_config.py)和[沙箱配置](../../src/lego_rl/sandbox/config.py)可独立使用。只有选择 verl 适配器时才需要 Worker、TransferQueue 或训练框架配置。下图以可选的 verl 部署为例。
 
 ---
 
@@ -77,9 +77,9 @@ lego_rl:
 uv run lego-rl check-data examples/environments/python_bugfix/data/example.jsonl --config bugfix.yaml
 ```
 
-- **数据转换**对整个配置生效。标准 `verl` 数据可省略 `task_spec_converter`。示例中的转换器只适用于该原始 JSONL 格式。混合多种格式时，可先统一为标准数据，或让同一个转换函数按行分派。预检仍要求 `prompt` 或 `raw_prompt`，缺少 `uid` 时会临时生成。训练时转换函数只能访问上游实际传入的列，建议把业务字段放入 `extra_info` 和 `reward_model`，在接入前确认列名。
+- **数据转换**对整个配置生效。标准 `verl` 数据可省略 `task_spec_converter`。示例中的转换器只适用于该原始 JSONL 格式。混合多种格式时，可先统一为标准数据，或让同一个转换函数按行分派。原生预检将原始行直接交给转换器，转换后的任务应包含有效消息。原始行可使用任意字段名。训练时转换函数只能访问上游实际传入的列，建议把业务字段放入 `extra_info` 和 `reward_model`，在接入前确认列名。
 - **扩展到多个环境**时，把 `environment` 下的内容移入 `environments.python_bugfix`，移除内部 `domain`，再增加同级域。无需改注册表或 Worker。工厂所在的 Python 包须在预检机和每个 Worker 上可导入。
-- **路由**按样本的 `domain`、`extra_info.domain`、`data_source`、`"default"` 依次取值。匹配不到时，显式 `environment` 作为回退，预检报告 `fallback_domain` 警告。只配 `environments` 时，预检把未知域视作错误，防止拼写错误进入训练。为兼容旧配置，跳过预检时 Worker 仍回退到首个域。回退后使用目标环境的参数，保留原始任务域和数据来源。
+- **路由**按样本的 `domain`、`extra_info.domain`、`data_source`、`"default"` 依次取值。匹配不到时，显式 `environment` 作为回退，预检报告 `fallback_domain` 警告。只配 `environments` 时，预检、评测和 Worker 都拒绝未知域。需要默认环境的旧配置请显式声明 `environment`。回退后使用目标环境的参数，保留原始任务域和数据来源。
 - **配置约束**要求至少一个环境。单数与复数可以同时使用，域名不可重复。`factory`、`endpoint`、`harness` 三选一，对应默认类型 `custom`、`remote_http`、`harness`。`custom_group` 需显式指定。远程地址须为完整 HTTP(S) URL。工厂须同步返回实例，自定义参数放在 `kwargs` 内。预检会按签名检查缺失和多余的关键字，接收 `**kwargs` 的工厂自行校验其内容。
 - **参数优先级**从低到高为上游 `verl` 参数、`lego_rl.rollout`、`environment.rollout` 或 `environments.<域>.rollout`。同一层内 `sampling_params` 中的同名键优先于 `temperature`、`top_p`、`top_k`。训练的组大小、探针和采样设置不覆盖验证集的 `val_kwargs`。轮数、超时和重试设置对训练与验证都生效。`place_step_rewards` 仅在全局配置。
 - **覆盖校验**会检查所有已声明环境，包括本次数据未覆盖的域。未知 `rollout` 键会报错。若全局设置 `min_group_size: 3`，某个域需要 `group_size: 1`，请在该域同时设置 `min_group_size: 1` 或 `null`。如需关闭继承的超采，设置 `oversample_size: null`。
@@ -128,7 +128,7 @@ lego_rl:
 
 ### 2.3 沙箱配置：`lego_rl.sandbox` 与 `lego_rl.verify_sandbox`
 
-`lego_rl.sandbox` 决定不可信代码/命令到底在哪个底层隔离后端执行；可选的 `lego_rl.verify_sandbox`（支持完全相同的参数表）用于为使用 `CleanRoomVerifier` 的环境单独指定洁净室验证沙箱池（未配置时自动回退复用 `lego_rl.sandbox`）。**切换 `provider` 无需修改任何环境代码。**
+`lego_rl.sandbox` 决定不可信代码/命令到底在哪个底层隔离后端执行；可选的 `lego_rl.verify_sandbox`（支持完全相同的参数表）用于为使用 `CleanRoomVerifier` 的环境单独指定洁净室验证沙箱池（未配置时自动回退复用 `lego_rl.sandbox`）。**只可替换具备任务所需能力的后端**。每个配置段只接受所选 Provider 的专属参数。多轮 shell、洁净室验证和预热池需要持久工作区。gVisor 属于 K8s 运行时选项。见[选型与组合](../architecture/05-sandbox-management.md)。
 
 | `provider` | 底层实现 | 适用场景 | 专属子参数（类型 / 默认值 / 含义） |
 | :--- | :--- | :--- | :--- |
@@ -145,7 +145,7 @@ lego_rl:
 
 | 参数 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `group_size` | `int` | 继承 `actor_rollout_ref.rollout.n`（默认 `1`；纯 Python 直调 `RolloutConfig()` 默认 `8`） | 每道题并发采样多少条轨迹（GRPO 的 `G`）。支持单样本通过 `__rollout_n__` 动态覆盖。 |
+| `group_size` | `int` | 独立评测默认 `1`，verl 适配器继承 `actor_rollout_ref.rollout.n`（默认 `1`；纯 Python 直调 `RolloutConfig()` 默认 `8`） | 每道题并发采样多少条轨迹（GRPO 的 `G`）。支持单样本通过 `__rollout_n__` 动态覆盖。 |
 | `min_group_size` | `int \| null` | `group_size` | **Partial-Group Fallback 阈值**：若同组中部分轨迹发生 `INFRA_ERROR` 被剔除，只要剩余有效轨迹 `>= min_group_size`，该组依然进入训练，不浪费其余已跑完的算力；否则整组丢弃。 |
 | `oversample_size` | `int \| null` | `null`（关闭） | **组内超采 + 早停**：例如 `group_size=8, oversample_size=10` 时，先同时启动 10 条 rollout，一旦凑满 8 条有效轨迹立刻取消剩余 2 条长尾（straggler）并回收其沙箱。 |
 | `baseline_probe_count` | `int` | `0`（关闭） | 每组额外启动多少条 `role=BASELINE_PROBE` 的探针轨迹（不计入梯度更新，用于基线方差缩减或额外采样观测）。 |
@@ -196,16 +196,21 @@ lego_rl:
 
 ---
 
-## 3. 数据集 Parquet 列契约与训练前静态预检
+## 3. 原生任务、预检与可选数据映射
 
-### 3.1 训练前预检（`uv run lego-rl check-data`）
+### 3.1 环境预检（`uv run lego-rl check-data`）
 
-在拉起昂贵的 Ray + SGLang/vLLM 集群前，建议先跑一次内置预检 CLI——它会扫描数据集（`.parquet` / `.jsonl` / `.json`）与配置：校验 `uid` 是否违规含 `_`、`data_source` 是否全部在 `lego_rl.environments` 注册、`verl` V1 必配开关（`return_raw_chat` / `transfer_queue` / Score Centering 约束）是否正确，并抽样执行本地环境的 `reset()` 与 `close()`。远程环境与 Harness 跳过实际交互。即使关闭干跑，预检仍会导入工厂并构造所需的 Provider 与组级构建器，请只加载可信配置。
+原生数据可用 `task_id`、`domain`、`prompt`、`ground_truth`、`sandbox_spec` 和 `metadata`。字符串 prompt 转为单条用户消息，其余列并入 metadata。使用自定义转换器时由转换器决定字段映射。原生任务 ID 允许下划线。
+
+- `--adapter native` 强制按原生配置和任务预检，即使包含 `data_source`、`uid` 等同名业务字段。
+- `--adapter verl` 使用适配器的提示行格式和队列键检查。配置了自定义转换器时仍使用该转换器。
+- 默认 `--adapter auto` 识别已有的 verl 配置和旧数据列。对独立数据建议显式选择 native，消除列名歧义。
+
+预检扫描 Parquet、JSONL 或 JSON，并抽样调用本地环境的 `reset()` 和 `close()`。远程环境和 Harness 跳过真实交互。即使关闭干跑也会导入配置工厂，请只加载可信配置。
 
 ```bash
-uv run lego-rl check-data data/train.parquet data/val.parquet \
-  --config examples/recipes/verl_v1_grpo_multi_domain.yaml \
-  --set +lego_rl.environments.deepcoder.factory=examples.environments.deepcoder.env:create_env
+uv run lego-rl check-data examples/environments/python_bugfix/data/example.jsonl \
+  --adapter native --config examples/environments/python_bugfix/configs/eval.yaml
 ```
 
 常用 CLI 选项（完整实现见 [`src/lego_rl/cli.py`](../../src/lego_rl/cli.py)）：
@@ -233,42 +238,18 @@ uv run lego-rl check-data data/train.parquet data/val.parquet \
 
 ---
 
-## 4. 上游 `verl` V1 必配参数清单（GRPO + TIS / Megatron / Score Centering）
+## 4. 可选的 verl V1 数据契约
 
-`lego-rl` 不实现任何 RL 算法，所有训练算法均由上游 `verl` 执行。以下参数直接决定能否正常启动（已核对 `verl 0.11.0.dev` 源码并实机验证）：
+使用 Python 3.12 和 `uv sync --locked --extra verl`。具体版本、升级步骤和扩展点见[适配器说明](../architecture/06-verl-integration-and-roadmap.md)。
 
-### 4.1 所有模式通用必配项
+| 参数 | 作用 |
+| --- | --- |
+| `actor_rollout_ref.rollout.agent.agent_loop_manager_class` | 设置为 `lego_rl.adapters.verl.manager.LegoAgentLoopManager` |
+| `lego_rl.worker_factory` | 内置工厂为 `lego_rl.adapters.verl.factory.create_verl_workers` |
+| `data.return_raw_chat=true` | 提供原始对话 |
+| `transfer_queue.enable=true` | 启用原生轨迹交付 |
 
-| 上游 `verl` 参数 | 推荐值 / 要求 | 为什么必须这样配 |
-| :--- | :--- | :--- |
-| `++actor_rollout_ref.rollout.agent.agent_loop_manager_class` | `lego_rl.adapters.verl.manager.LegoAgentLoopManager` | 把 `lego-rl` 零侵入挂载进 `verl` V1（命令行覆盖须带 `++`）。 |
-| `transfer_queue.enable` | `True` | 启用 `verl` V1 `TransferQueue` 数据通道。 |
-| `data.return_raw_chat` | `True` | 确保 `raw_prompt` 保留原始对话消息列表给 `LegoAgentLoopManager`。 |
-| `actor_rollout_ref.rollout.calculate_log_probs` | `True` | GRPO + Token-TIS / Score Centering / 数值对齐监控必开。 |
-| `++ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH` | 你的代码目录与 `lego_rl` 排在 `verl` 之前 | 确保 Ray Worker 可导入自定义环境/Harness 且不被 `verl/examples` 遮蔽。 |
-
-### 4.2 GRPO + Token-level TIS（SGLang / vLLM，FSDP2 / Megatron，`separate_async`）
-
-| 上游 `verl` 参数 | 推荐值 | 说明 |
-| :--- | :--- | :--- |
-| `actor_rollout_ref.rollout.name` | `sglang` 或 `vllm` | GRPO + Token-level TIS 同时兼容 SGLang 与 vLLM。 |
-| `algorithm.rollout_correction.rollout_is` / `rollout_is_threshold` | `token` / `2.0` | 开启 `verl` 原生 token 级截断重要性采样（TIS）。 |
-| `model_engine=megatron` + `actor_rollout_ref.actor.strategy=megatron` | 可选（替代默认 `fsdp2`） | 切换 Megatron-Core 训练引擎（将 `model_engine=megatron` 作为首个 Hydra 覆盖项，按 `verl` Megatron 文档配置 TP/PP/CP 与 `megatron.*` 参数）。 |
-| `trainer.use_v1=True` + `trainer.v1.trainer_mode=separate_async` | 异步拆分训练 | 配合 `actor_rollout_ref.hybrid_engine=False`、`actor_rollout_ref.rollout.mode=async`、`checkpoint_engine.backend=nccl`、`watermark_batches=1`、`max_outstanding_batches=2`、`parameter_sync_step=1` 实现 Actor/Rollout 物理拆分。 |
-
-### 4.3 开启 Score Centering 时的专属必配项（vLLM）
-
-| 上游 `verl` 参数 | 推荐值 / 要求 | 为什么必须这样配 |
-| :--- | :--- | :--- |
-| `actor_rollout_ref.model.use_fused_kernels` | `False` | **注意在 `model` 下而不在 `actor` 下**：`model` 默认为 `True`，`actor` 会自动继承它；FSDP2 下 Score Centering 需关闭不支持返回 top-k logprobs 的 fused kernel。 |
-| `actor_rollout_ref.rollout.name` | `vllm` | `verl` 的 `topk_log_probs` 与 Score Centering 目前仅支持 vLLM rollout。 |
-| `actor_rollout_ref.rollout.logprobs_mode` | `processed_logprobs` | `verl` 硬性校验：`topk_log_probs > 0` 时必须是 `processed_logprobs`。 |
-| `actor_rollout_ref.rollout.topk_log_probs` | `128`（省显存可设 `32`） | 记录每个 token 的采样器 top-k 分布，供 Score Centering 计算期望梯度修正。 |
-| `actor_rollout_ref.rollout.temperature` | `1.0`（必须 `> 0`） | Score Centering 要求随机采样，不能为 `0`。 |
-| `actor_rollout_ref.actor.policy_loss.loss_mode` | `bypass_mode` | 开启 Score Centering 必配。 |
-| `algorithm.rollout_correction.*` **与** `actor_rollout_ref.actor.policy_loss.rollout_correction.*` | **两处必须完全镜像一致**：<br>`score_centering=True`<br>`bypass_mode=True`<br>`loss_type=reinforce`<br>`rollout_is=token`（或 `null`）<br>`rollout_is_threshold=2.0`<br>`rollout_is_batch_normalize=False` | `verl` 启动校验 `_validate_score_centering_config` 强制要求两处字段完全一致，否则直接报 `ValueError`。 |
-
-完整可抄用的启动脚本见 [`examples/environments/deepcoder/train.sh`](../../examples/environments/deepcoder/train.sh) 与 [`examples/recipes/verl_v1_grpo_multi_domain.yaml`](../../examples/recipes/verl_v1_grpo_multi_domain.yaml)。自定义环境/远程服务/沙箱/Harness 详细适配示例见 [`docs/guides/custom-integration-guide.md`](custom-integration-guide.md)。
+预检检查数据和对接开关。算法选择、损失配置和训练参数校验由[上游 verl](https://github.com/verl-project/verl)负责。
 
 ---
 
