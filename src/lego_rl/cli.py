@@ -28,9 +28,10 @@ import yaml
 from lego_rl import __version__
 from lego_rl.bridge.environment_config import (
     TaskConverter,
+    TaskRowError,
     build_env_registry_from_lego_config,
     configured_task_converter,
-    native_task_from_row,
+    convert_task_row,
 )
 from lego_rl.bridge.harness_runner import HarnessEnvironment
 from lego_rl.bridge.rollout_config import build_eval_rollout_configs
@@ -38,7 +39,6 @@ from lego_rl.bridge.rollout_logger import RolloutDebugConfig
 from lego_rl.env.protocol import TaskSpec
 from lego_rl.env.registry import EnvRegistry
 from lego_rl.env.server import RemoteEnvClient
-from lego_rl.sandbox.spi import SandboxSpec
 
 
 @dataclass
@@ -194,13 +194,6 @@ def load_dataset_rows(path: str | Path, *, max_rows: int | None = None) -> list[
     raise ValueError(f"Unsupported dataset file extension {suffix!r} for {p} (use .parquet, .jsonl, or .json).")
 
 
-def _is_verl_row(row: Mapping[str, Any]) -> bool:
-    """Identify legacy prompt rows by their data-plane fields, allowing native task metadata."""
-    return any(k in row for k in ("raw_prompt", "data_source", "reward_model", "extra_info")) or (
-        "uid" in row and "task_id" not in row
-    )
-
-
 def _resolve_dataset_paths(
     dataset_paths: Sequence[str | Path],
     cfg_dict: Mapping[str, Any],
@@ -275,11 +268,10 @@ def _scan_dataset_file(
     sample_tasks_by_domain: dict[str, list[TaskSpec]],
     task_converter: TaskConverter | None,
     uses_verl: bool,
-    detect_legacy_rows: bool,
 ) -> None:
     """Scan path up to max_rows, adding validation findings to report.
 
-    Check queue UIDs when uses_verl or detect_legacy_rows identifies adapter input.
+    Check queue UIDs only when uses_verl is enabled.
     Apply task_converter when supplied. Update domain_counter and empty_gt_counter,
     retaining up to dry_run_reset tasks per domain in sample_tasks_by_domain.
     """
@@ -297,82 +289,28 @@ def _scan_dataset_file(
         )
         return
 
+    if uses_verl:
+        from lego_rl.adapters.verl.dataset import (
+            prompt_dict_to_task_spec,
+            validate_row_uid,
+        )
+
+        task_converter = task_converter or prompt_dict_to_task_spec
+
     seen_uids: set[str] = set()
     for idx, row in enumerate(rows):
         report.total_rows += 1
-        legacy = uses_verl or (detect_legacy_rows and task_converter is None and _is_verl_row(row))
-        if legacy:
-            from lego_rl.adapters.verl.dataset import (
-                prompt_dict_to_task_spec,
-                validate_row_uid,
-            )
-
+        if uses_verl:
             for code, message in validate_row_uid(row, seen_uids):
                 report.issues.append(CheckIssue("error", code, message, file=file_str, row=idx))
-
-        if task_converter is None:
-            raw_prompt = row.get("raw_prompt") if legacy and row.get("raw_prompt") is not None else row.get("prompt")
-            if raw_prompt is None or (isinstance(raw_prompt, (str, Sequence)) and len(raw_prompt) == 0):
-                report.issues.append(
-                    CheckIssue(
-                        level="error",
-                        code="missing_prompt",
-                        message="Row is missing non-empty `prompt` / `raw_prompt`.",
-                        file=file_str,
-                        row=idx,
-                    )
-                )
-                continue
-
-            if not isinstance(raw_prompt, str):
-                if not isinstance(raw_prompt, Sequence) or not all(
-                    isinstance(m, Mapping) and m.get("role") for m in raw_prompt
-                ):
-                    report.issues.append(
-                        CheckIssue(
-                            level="error",
-                            code="malformed_prompt_messages",
-                            message="`prompt` must be a non-empty list of `{role, content}` message dicts (or a string).",
-                            file=file_str,
-                            row=idx,
-                        )
-                    )
-                    continue
+            row = {"uid": f"row-{idx}", **row}
 
         try:
-            if legacy:
-                task = (task_converter or prompt_dict_to_task_spec)({"uid": f"row-{idx}", **row})
-            elif task_converter:
-                task = task_converter(dict(row))
-            else:
-                task = native_task_from_row(row, idx)
-            if not task.prompt or not all(m.get("role") for m in task.prompt):
-                raise ValueError("Converted task needs a non-empty chat prompt with roles.")
-        except Exception as exc:
-            report.issues.append(
-                CheckIssue(
-                    level="error",
-                    code="task_spec_conversion_error",
-                    message=f"Failed to convert row to TaskSpec: {exc}",
-                    file=file_str,
-                    row=idx,
-                )
-            )
+            task = convert_task_row(row, task_converter, row_idx=idx)
+        except Exception as exc:  # noqa: BLE001 - isolate user converters per row
+            code = exc.code if isinstance(exc, TaskRowError) else "task_spec_conversion_error"
+            report.issues.append(CheckIssue("error", code, str(exc), file=file_str, row=idx))
             continue
-
-        if task.sandbox_spec is not None:
-            try:
-                SandboxSpec.model_validate(task.sandbox_spec)
-            except Exception as exc:
-                report.issues.append(
-                    CheckIssue(
-                        level="error",
-                        code="invalid_sandbox_spec",
-                        message=f"Invalid sandbox_spec: {exc}",
-                        file=file_str,
-                        row=idx,
-                    )
-                )
 
         domain_counter[task.domain] += 1
         if not task.ground_truth:
@@ -433,7 +371,7 @@ async def check_datasets(
 ) -> DatasetCheckReport:
     """Return a validation report for dataset_paths or the paths in config.
 
-    Set adapter to native to disable legacy schema inference or verl to require queue checks.
+    Select native or verl with adapter. Auto uses only config to select the adapter.
     Read up to max_rows per file (None means all) and reset dry_run_reset
     samples per domain (zero disables resets). Close created environments and pools.
     """
@@ -474,7 +412,6 @@ async def check_datasets(
             sample_tasks_by_domain=sample_tasks_by_domain,
             task_converter=task_converter,
             uses_verl=uses_verl,
-            detect_legacy_rows=adapter == "auto",
         )
 
     report.domain_counts = dict(domain_counter)
@@ -576,7 +513,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--adapter",
         choices=("auto", "native", "verl"),
         default="auto",
-        help="Select native TaskSpec or verl input checks. Auto also recognizes legacy prompt rows.",
+        help="Select native TaskSpec or verl input checks. Auto uses the config only.",
     )
     check_p.add_argument(
         "--dry-run-reset",

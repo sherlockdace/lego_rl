@@ -21,6 +21,7 @@ from lego_rl.env.protocol import DefaultEnvGroupBuilder, EnvGroupBuilder, TaskSp
 from lego_rl.env.registry import EnvRegistry
 from lego_rl.env.server import RemoteEnvGroupBuilder
 from lego_rl.sandbox.config import build_sandbox_provider, validate_sandbox_config
+from lego_rl.sandbox.spi import SandboxSpec
 
 _BOOL = TypeAdapter(bool)
 _TASK_SPEC_CORE_KEYS = frozenset(TaskSpec.model_fields)
@@ -30,6 +31,8 @@ def native_task_from_row(row: Mapping[str, Any], row_idx: int) -> TaskSpec:
     """Convert a native row using row_idx for anonymous tasks and retain extra fields in metadata."""
     base = {k: row[k] for k in _TASK_SPEC_CORE_KEYS if k in row}
     base.setdefault("task_id", f"row-{row_idx}")
+    if not base.get("prompt"):
+        raise TaskRowError("missing_prompt", "Row requires a non-empty prompt.")
     if isinstance(base.get("prompt"), str):
         base["prompt"] = [{"role": "user", "content": base["prompt"]}]
     extra_meta = {k: v for k, v in row.items() if k not in _TASK_SPEC_CORE_KEYS}
@@ -41,6 +44,36 @@ def native_task_from_row(row: Mapping[str, Any], row_idx: int) -> TaskSpec:
 
 
 TaskConverter = Callable[[dict[str, Any]], TaskSpec]
+
+
+class TaskRowError(ValueError):
+    """Invalid task data carrying a stable preflight issue code."""
+
+    def __init__(self, code: str, message: str) -> None:
+        """Attach the machine-readable code to the human-readable message."""
+        super().__init__(message)
+        self.code = code
+
+
+def convert_task_row(
+    row: Mapping[str, Any], converter: TaskConverter | None, *, row_idx: int = 0
+) -> TaskSpec:
+    """Return a validated task from row, calling converter or using the native schema.
+
+    Use row_idx for anonymous native rows. Raise TaskRowError for unusable
+    prompts and sandbox settings, propagating converter exceptions.
+    """
+    task = converter(dict(row)) if converter is not None else native_task_from_row(row, row_idx)
+    if not task.prompt:
+        raise TaskRowError("missing_prompt", "Converted task requires a non-empty prompt.")
+    if not all(message.get("role") for message in task.prompt):
+        raise TaskRowError("malformed_prompt_messages", "Each prompt message requires a role.")
+    if task.sandbox_spec is not None:
+        try:
+            SandboxSpec.model_validate(task.sandbox_spec)
+        except ValueError as exc:
+            raise TaskRowError("invalid_sandbox_spec", f"Invalid sandbox_spec: {exc}") from exc
+    return task
 
 
 def configured_task_converter(lego_cfg: Any) -> TaskConverter | None:

@@ -117,3 +117,60 @@ async def test_eval_custom_converter_and_owned_cleanup(monkeypatch: pytest.Monke
     assert report.valid_groups == 1
     assert report.group_results[0].group.trajectories[0].meta.task_id == "case_1"
     provider.aclose.assert_awaited_once()
+
+
+async def test_preflight_and_eval_use_same_native_route(tmp_path: Path) -> None:
+    """Use legacy-looking metadata in tmp_path and check routing before and during evaluation."""
+    from lego_rl.cli import check_datasets
+
+    cfg = {"environments": {"math": {"factory": f"{__name__}:make_quiz"}}}
+    row = {"task_id": "case_1", "prompt": "2+2?", "data_source": "math"}
+    path = tmp_path / "data.jsonl"
+    path.write_text(json.dumps(row), encoding="utf-8")
+    policy = MockPolicyClient(lambda request, turn: MockTurnScript(text="4"))
+    check = await check_datasets([path], config={"lego_rl": cfg})
+    assert [error.code for error in check.errors] == ["unregistered_domain"]
+    with pytest.raises(KeyError, match="default"):
+        await evaluate_from_config(cfg, [row], policy)
+
+    row.update(domain="math", uid="metadata_1", extra_info={"domain": "other"})
+    path.write_text(json.dumps(row), encoding="utf-8")
+    check = await check_datasets([path], config={"lego_rl": cfg})
+    assert check.ok and check.domain_counts == {"math": 1}
+    report = await evaluate_from_config(cfg, [row], policy)
+    assert report.group_results[0].group.task_id == "case_1"
+
+
+async def test_mixed_harness_and_step_workflows_share_eval(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Register a Harness via monkeypatch and score it alongside a step-based workflow."""
+    import httpx
+
+    from lego_rl.bridge import AgentHarness, HarnessContext
+
+    class QuizHarness(AgentHarness):
+        async def run(self, ctx: HarnessContext) -> RewardResult:
+            """Drive two model calls via ctx and return the final answer's score."""
+            messages = list(ctx.task.prompt)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=ctx.asgi_app), base_url=ctx.base_url
+            ) as client:
+                for _ in range(2):
+                    response = await client.post("chat/completions", json={"messages": messages})
+                    response.raise_for_status()
+                    answer = response.json()["choices"][0]["message"]
+                    messages.extend([answer, {"role": "user", "content": "check"}])
+            return RewardResult(reward=float(answer["content"] == "4"))
+
+    monkeypatch.setattr(f"{__name__}.quiz_harness", QuizHarness, raising=False)
+    cfg = {
+        "environments": {
+            "step": {"factory": f"{__name__}:make_quiz"},
+            "agent": {"harness": f"{__name__}:quiz_harness", "use_tcp_server": False},
+        }
+    }
+    policy = MockPolicyClient(lambda req, turn: MockTurnScript(text="4"))
+    rows = [{"domain": name, "prompt": "2+2?"} for name in cfg["environments"]]
+    report = await evaluate_from_config(cfg, rows, policy)
+    assert report.valid_groups == 2
+    assert report.metrics["domain/step/reward/mean"] == report.metrics["domain/agent/reward/mean"] == 1
+    assert [len(group.group.trajectories[0].turns) for group in report.group_results] == [1, 2]

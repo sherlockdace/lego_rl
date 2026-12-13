@@ -35,6 +35,68 @@ class _VirtualSession:
     files: dict[str, bytes] = field(default_factory=dict)
 
 
+def _parse_result(body: Any, max_output_bytes: int, duration_ms: float) -> ExecResult:
+    """Decode a flat or SandboxFusion body with measured duration_ms and per-stream max_output_bytes.
+
+    Raise httpx.RemoteProtocolError if execution cannot be confirmed. A compile
+    failure or explicit code timeout is a valid result even without a run phase.
+    """
+    if not isinstance(body, dict):
+        raise httpx.RemoteProtocolError("Code pool response must be an object.")
+    nested = "run_result" in body or "compile_result" in body
+    result = body.get("run_result") if nested else body
+    compile_only = result is None
+    if compile_only:
+        result = body.get("compile_result")
+    if not isinstance(result, dict):
+        raise httpx.RemoteProtocolError("Code pool response lacks a command result.")
+
+    status = str(result.get("status", "")).lower()
+    timed_out = result.get("timed_out", False)
+    if not isinstance(timed_out, bool):
+        raise httpx.RemoteProtocolError("Code pool timed_out must be boolean.")
+    timeout_status = status in {"timeout", "timed_out", "timelimitexceeded", "time_limit_exceeded"}
+    timed_out = timed_out or timeout_status
+    rc = result.get("return_code")
+    if rc is None:
+        rc = result.get("exit_code")
+    elif result.get("exit_code") is not None and result["exit_code"] != rc:
+        raise httpx.RemoteProtocolError("Code pool returned conflicting exit codes.")
+    if rc is None and timed_out:
+        rc = -1
+    if isinstance(rc, bool) or not isinstance(rc, int):
+        raise httpx.RemoteProtocolError("Code pool returned no integer exit code.")
+
+    succeeded = rc == 0 and not timed_out
+    if status not in {"", "finished"} and not timeout_status:
+        valid_statuses = {"success", "ok"} if succeeded else {"failed", "error"}
+        if status not in valid_statuses:
+            raise httpx.RemoteProtocolError("Code pool returned an invalid command status.")
+    if nested:
+        outer = str(body.get("status", "")).lower()
+        expected = "success" if succeeded else "failed"
+        if (compile_only and succeeded) or outer not in {"", expected}:
+            raise httpx.RemoteProtocolError("Code pool response has missing or inconsistent execution results.")
+
+    def output(key: str) -> tuple[str, bool]:
+        """Return bounded text and truncation flag for the optional stream at key."""
+        value = result.get(key)
+        if value is not None and not isinstance(value, str):
+            raise httpx.RemoteProtocolError(f"Code pool {key} must be text or null.")
+        return truncate_output((value or "").encode("utf-8", errors="replace"), max_output_bytes)
+
+    stdout, out_trunc = output("stdout")
+    stderr, err_trunc = output("stderr")
+    return ExecResult(
+        stdout=stdout,
+        stderr=stderr,
+        exit_code=rc,
+        timed_out=timed_out,
+        truncated=out_trunc or err_trunc,
+        duration_ms=duration_ms,
+    )
+
+
 class StatelessCodePoolProvider(SandboxProvider):
     """Async HTTP client for SandboxFusion / stateless code-execution pools."""
 
@@ -78,7 +140,11 @@ class StatelessCodePoolProvider(SandboxProvider):
         files: dict[str, bytes] | None = None,
         max_output_bytes: int = 65536,
     ) -> ExecResult:
-        """Execute stateless code via SandboxFusion-compatible ``POST /run_code``."""
+        """Run code in language with stdin and staged files under timeout_s seconds.
+
+        Return an ExecResult capped at max_output_bytes per stream. HTTP and
+        protocol errors propagate so the caller can retry infrastructure failures.
+        """
         encoded_files = {
             path: base64.b64encode(data).decode("ascii")
             for path, data in (files or {}).items()
@@ -102,57 +168,11 @@ class StatelessCodePoolProvider(SandboxProvider):
             timeout=http_timeout,
         )
         resp.raise_for_status()
-        body = resp.json()
-        duration_ms = (time.monotonic() - start) * 1000.0
-
-        # Support both SandboxFusion nested `compile_result`/`run_result` and flat response shapes.
-        compile_res = body.get("compile_result") if isinstance(body.get("compile_result"), dict) else None
-        raw_run_res = body.get("run_result")
-        if isinstance(raw_run_res, dict):
-            run_res = raw_run_res
-        elif compile_res is not None:
-            run_res = compile_res
-        else:
-            run_res = body
-
-        if compile_res is not None and raw_run_res is None:
-            comp_rc = compile_res.get("return_code")
-            if comp_rc is None:
-                comp_rc = compile_res.get("exit_code")
-            comp_status = str(compile_res.get("status", body.get("status", ""))).lower()
-            if comp_rc is None and comp_status not in ("", "finished", "success", "ok"):
-                comp_rc = 1
-        else:
-            comp_rc = None
-
-        status_str = str(run_res.get("status", body.get("status", ""))).lower()
-        timed_out = bool(
-            run_res.get("timed_out", False)
-            or "timeout" in status_str
-            or "timelimit" in status_str
-            or "time_limit" in status_str
-        )
-        stdout_raw = str(run_res.get("stdout", "") or "").encode("utf-8", errors="replace")
-        stderr_raw = str(run_res.get("stderr", "") or "").encode("utf-8", errors="replace")
-        stdout, out_trunc = truncate_output(stdout_raw, max_output_bytes)
-        stderr, err_trunc = truncate_output(stderr_raw, max_output_bytes)
-
-        raw_rc = comp_rc if comp_rc is not None else run_res.get("return_code")
-        if raw_rc is None:
-            raw_rc = run_res.get("exit_code")
-        if raw_rc is None:
-            exit_code = 0 if (not timed_out and status_str in ("", "finished", "success", "ok")) else -1
-        else:
-            exit_code = int(raw_rc)
-
-        return ExecResult(
-            stdout=stdout,
-            stderr=stderr,
-            exit_code=exit_code,
-            timed_out=timed_out,
-            truncated=out_trunc or err_trunc,
-            duration_ms=duration_ms,
-        )
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise httpx.RemoteProtocolError("Code pool returned invalid JSON.") from exc
+        return _parse_result(body, max_output_bytes, (time.monotonic() - start) * 1000.0)
 
     def _get_session(self, handle: SandboxHandle) -> _VirtualSession:
         session = self._sessions.get(handle.sandbox_id)

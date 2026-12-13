@@ -513,3 +513,47 @@ async def test_warm_pool_matches_workspace_and_caps_lease(tmp_path: Path) -> Non
             await client.release(handle, dirty=True)
     finally:
         await broker.shutdown()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        [],
+        {"status": "Success"},
+        {"run_result": {}},
+        {"run_result": "invalid", "exit_code": 0},
+        {"compile_result": {"return_code": 0}, "run_result": None},
+        {"run_result": {"status": "Error", "return_code": None}},
+        {"status": "SandboxError", "run_result": {"return_code": 0}},
+        {"status": "Failed", "run_result": {"return_code": 0}},
+        {"exit_code": 0, "return_code": 1},
+        {"status": "Success", "exit_code": 1},
+        {"exit_code": False},
+        {"return_code": 0, "stdout": []},
+        {"timed_out": "false", "exit_code": 0},
+    ],
+)
+async def test_code_pool_rejects_ambiguous_responses(body: object) -> None:
+    """Ensure an HTTP 200 body without reliable execution evidence is a protocol failure."""
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json=body))
+    async with httpx.AsyncClient(transport=transport) as client:
+        pool = StatelessCodePoolProvider("http://pool.test", http_client=client)
+        with pytest.raises(httpx.RemoteProtocolError):
+            await pool.run_code("pass")
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        ({"status": "Success", "run_result": {"status": "Finished", "return_code": 0}}, 0),
+        ({"status": "Failed", "run_result": {"status": "Finished", "return_code": 2}}, 2),
+        ({"exit_code": 0, "stdout": "done"}, 0),
+    ],
+)
+async def test_code_pool_accepts_execution_results(body: dict, expected: int) -> None:
+    """Confirm nested or flat body yields the expected exit code for a completed command."""
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json=body))
+    async with httpx.AsyncClient(transport=transport) as client:
+        pool = StatelessCodePoolProvider("http://pool.test", http_client=client)
+        assert (await pool.run_code("pass")).exit_code == expected

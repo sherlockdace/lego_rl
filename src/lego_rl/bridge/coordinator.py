@@ -111,6 +111,9 @@ class GroupRolloutResult(BaseModel):
 
     group: TrajectoryGroup
     is_valid_group: bool
+    # Keep only scalar outcomes across the group filter. None denotes a failed primary.
+    primary_scores: list[RewardResult | None] = Field(default_factory=list)
+    scored_turns: int = 0
     dropped_infra_errors: int = 0
     dropped_stale: int = 0
     cancelled_stragglers: int = 0
@@ -319,7 +322,12 @@ class GroupRolloutCoordinator:
             traj.meta.error_detail for traj, _, _ in failed_outcomes if traj.meta.error_detail
         ))[:5]
 
-        group_metrics = aggregate_metrics([r for _, _, r in completed_primary if r is not None])
+        primary_scores: list[RewardResult | None] = [
+            RewardResult(reward=traj.reward, success=traj.success, components=traj.reward_components)
+            for traj, _, _ in completed_primary
+        ]
+        primary_scores.extend(None for traj, _, _ in failed_outcomes if traj.meta.role == TrajectoryRole.PRIMARY)
+        group_metrics = aggregate_metrics(primary_scores)
         if cancelled > 0:
             group_metrics["straggler_cancelled_count"] = float(cancelled)
         probe_rewards = [t.reward for t, _, _ in completed_probes if t.reward is not None]
@@ -355,6 +363,8 @@ class GroupRolloutCoordinator:
         return GroupRolloutResult(
             group=group,
             is_valid_group=is_valid_group,
+            primary_scores=primary_scores,
+            scored_turns=sum(len(traj.turns) for traj, _, _ in completed_primary),
             dropped_infra_errors=dropped_infra,
             dropped_stale=dropped_stale,
             cancelled_stragglers=cancelled,

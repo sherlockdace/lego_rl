@@ -26,6 +26,8 @@ async def test_check_data_verl_row(tmp_path: Path) -> None:
         [
             "check-data",
             str(good_jsonl),
+            "--adapter",
+            "verl",
             "--set",
             "+lego_rl.environments.math.factory=lego_rl.env:ToolEnvironment",
             "--json",

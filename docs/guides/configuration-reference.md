@@ -79,7 +79,7 @@ uv run lego-rl check-data examples/environments/python_bugfix/data/example.jsonl
 
 - **数据转换**对整个配置生效。标准 `verl` 数据可省略 `task_spec_converter`。示例中的转换器只适用于该原始 JSONL 格式。混合多种格式时，可先统一为标准数据，或让同一个转换函数按行分派。原生预检将原始行直接交给转换器，转换后的任务应包含有效消息。原始行可使用任意字段名。训练时转换函数只能访问上游实际传入的列，建议把业务字段放入 `extra_info` 和 `reward_model`，在接入前确认列名。
 - **扩展到多个环境**时，把 `environment` 下的内容移入 `environments.python_bugfix`，移除内部 `domain`，再增加同级域。无需改注册表或 Worker。工厂所在的 Python 包须在预检机和每个 Worker 上可导入。
-- **路由**按样本的 `domain`、`extra_info.domain`、`data_source`、`"default"` 依次取值。匹配不到时，显式 `environment` 作为回退，预检报告 `fallback_domain` 警告。只配 `environments` 时，预检、评测和 Worker 都拒绝未知域。需要默认环境的旧配置请显式声明 `environment`。回退后使用目标环境的参数，保留原始任务域和数据来源。
+- **路由**使用转换后的 `TaskSpec.domain`。原生行读取 `domain`，缺省为 `"default"`。仅 verl 默认转换器依次读取 `domain`、`extra_info.domain`、`data_source`、`"default"`。匹配不到时，显式 `environment` 作为回退，预检报告 `fallback_domain` 警告。只配 `environments` 时，预检、评测和 Worker 都拒绝未知域。需要默认环境的旧配置请显式声明 `environment`。回退后使用目标环境的参数，保留原始任务域和数据来源。
 - **配置约束**要求至少一个环境。单数与复数可以同时使用，域名不可重复。`factory`、`endpoint`、`harness` 三选一，对应默认类型 `custom`、`remote_http`、`harness`。`custom_group` 需显式指定。远程地址须为完整 HTTP(S) URL。工厂须同步返回实例，自定义参数放在 `kwargs` 内。预检会按签名检查缺失和多余的关键字，接收 `**kwargs` 的工厂自行校验其内容。
 - **参数优先级**从低到高为上游 `verl` 参数、`lego_rl.rollout`、`environment.rollout` 或 `environments.<域>.rollout`。同一层内 `sampling_params` 中的同名键优先于 `temperature`、`top_p`、`top_k`。训练的组大小、探针和采样设置不覆盖验证集的 `val_kwargs`。轮数、超时和重试设置对训练与验证都生效。`place_step_rewards` 仅在全局配置。
 - **覆盖校验**会检查所有已声明环境，包括本次数据未覆盖的域。未知 `rollout` 键会报错。若全局设置 `min_group_size: 3`，某个域需要 `group_size: 1`，请在该域同时设置 `min_group_size: 1` 或 `null`。如需关闭继承的超采，设置 `oversample_size: null`。
@@ -204,7 +204,7 @@ lego_rl:
 
 - `--adapter native` 强制按原生配置和任务预检，即使包含 `data_source`、`uid` 等同名业务字段。
 - `--adapter verl` 使用适配器的提示行格式和队列键检查。配置了自定义转换器时仍使用该转换器。
-- 默认 `--adapter auto` 识别已有的 verl 配置和旧数据列。对独立数据建议显式选择 native，消除列名歧义。
+- 默认 `--adapter auto` 根据配置中的 `actor_rollout_ref`、`transfer_queue` 或 `data.return_raw_chat` 启用 verl 适配器，其余情况用原生格式。单独预检旧版提示行时请显式加 `--adapter verl`。原生评测中 `data_source` 只作为元数据保留，按域路由请使用 `domain` 或显式转换器。
 
 预检扫描 Parquet、JSONL 或 JSON，并抽样调用本地环境的 `reset()` 和 `close()`。远程环境和 Harness 跳过真实交互。即使关闭干跑也会导入配置工厂，请只加载可信配置。
 

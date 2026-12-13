@@ -31,7 +31,11 @@ from lego_rl.adapters.verl.tq_backend import (
     VerlTransferQueueBackend,
 )
 from lego_rl.bridge.coordinator import GroupRolloutCoordinator, RolloutConfig
-from lego_rl.bridge.environment_config import TaskConverter, configured_task_converter
+from lego_rl.bridge.environment_config import (
+    TaskConverter,
+    configured_task_converter,
+    convert_task_row,
+)
 from lego_rl.bridge.packer import TrajectoryPacker
 from lego_rl.bridge.policy_client import AbstractPolicyClient, ToolParser
 from lego_rl.bridge.rollout_logger import RolloutJsonlLogger
@@ -201,7 +205,7 @@ class LegoRolloutWorker:
         )
 
         try:
-            task = self._task_spec_converter(prompt)
+            task = convert_task_row(prompt, self._task_spec_converter)
             domain, builder = resolve_task_environment(
                 task, self._registry, self._default_env_name, self._default_builder
             )

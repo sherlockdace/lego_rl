@@ -113,6 +113,8 @@ class SandboxProvider(ABC):
 
 ### 6.1 Tier-1 无状态代码池（SandboxFusion）
 
+代码池支持 [SandboxFusion 的嵌套结果](https://bytedance.github.io/SandboxFusion/docs/api/run-code-run-code-post/) 和扁平响应。执行结果必须提供整数 `return_code` 或 `exit_code`，明确的执行超时允许缺少退出码。只有编译阶段的结果时，仅接受可确认的编译失败或超时。空响应、状态冲突、服务异常和缺失执行结果均按协议错误处理，由调用方按基础设施故障策略重试或剔除。
+
 适合算法刷题 / 单文件单测（如 [`examples/environments/deepcoder/`](../../examples/environments/deepcoder/)）：
 
 ```bash

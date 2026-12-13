@@ -671,7 +671,7 @@ async def test_single_environment_rollout_applies_to_fallback_and_preflight(tmp_
     row = {"uid": "q1", "data_source": "quiz", "prompt": "6+6", "ground_truth": {"answer": 12}}
     path = tmp_path / "quiz.jsonl"
     path.write_text(json.dumps(row), encoding="utf-8")
-    report = await check_datasets([path], config=config)
+    report = await check_datasets([path], config=config, adapter="verl")
     assert report.ok and report.dry_run_domains["quiz"] == ["calculate"]
     tokenizer = SimpleUTF8TokenBuilder()
     client = _FakeLLMServerClient(tokenizer)
@@ -708,7 +708,7 @@ async def test_preflight_detects_unused_domain_errors(tmp_path: Path, settings: 
     path.write_text('{"prompt":"test","data_source":"ok"}', encoding="utf-8")
     env = {"factory": f"{__name__}:make_injected_env"}
     config = {"lego_rl": {"environments": {"ok": env, "broken": {**env, **settings}}}}
-    report = await check_datasets([path], config=config, dry_run_reset=0)
+    report = await check_datasets([path], config=config, dry_run_reset=0, adapter="verl")
     assert any("broken" in issue.message and key in issue.message for issue in report.errors), report.errors
 
 

@@ -19,7 +19,7 @@ from lego_rl.bridge.coordinator import (
 from lego_rl.bridge.environment_config import (
     build_env_registry_from_lego_config,
     configured_task_converter,
-    native_task_from_row,
+    convert_task_row,
 )
 from lego_rl.bridge.policy_client import AbstractPolicyClient
 from lego_rl.bridge.rollout_config import build_eval_rollout_configs
@@ -29,17 +29,18 @@ from lego_rl.bridge.token_builder import (
     SimpleUTF8TokenBuilder,
     TokenizerProtocol,
 )
-from lego_rl.env.protocol import EnvGroupBuilder, RewardResult, TaskSpec, VerifyStatus
+from lego_rl.env.protocol import EnvGroupBuilder, TaskSpec
 from lego_rl.env.registry import EnvRegistry, resolve_task_environment
 from lego_rl.env.verifier import aggregate_metrics_by_domain
 
 
 class EvalReport(BaseModel):
-    """Aggregated global and per-domain evaluation report."""
+    """Count terminal primary outcomes before the group filter, excluding probes and cancellations."""
 
     total_tasks: int
     valid_groups: int
     total_trajectories: int
+    retained_trajectories: int
     dropped_infra_errors: int
     avg_turns: float
     duration_s: float
@@ -105,49 +106,19 @@ class EvalRunner:
             raise
         duration_s = time.monotonic() - start
 
-        domain_rewards: list[tuple[str, RewardResult]] = []
-        valid_groups = 0
-        total_trajectories = 0
-        total_turns = 0
-        dropped_infra = 0
-        group_results: list[GroupRolloutResult] = []
-
-        for task, res in pairs:
-            group_results.append(res)
-            dropped_infra += res.dropped_infra_errors
-            if res.is_valid_group:
-                valid_groups += 1
-
-            for traj in res.group.primary_trajectories():
-                total_trajectories += 1
-                total_turns += len(traj.turns)
-                if traj.reward is not None:
-                    domain_rewards.append(
-                        (
-                            task.domain,
-                            RewardResult(
-                                reward=traj.reward,
-                                success=traj.success,
-                                components=dict(traj.reward_components),
-                                status=VerifyStatus.OK,
-                            ),
-                        )
-                    )
-
-            for _ in range(res.dropped_infra_errors):
-                domain_rewards.append(
-                    (task.domain, RewardResult(reward=0.0, status=VerifyStatus.INFRA_ERROR))
-                )
-
+        domain_rewards = [(task.domain, score) for task, res in pairs for score in res.primary_scores]
+        group_results = [res for _, res in pairs]
         metrics = aggregate_metrics_by_domain(domain_rewards)
-        avg_turns = (total_turns / total_trajectories) if total_trajectories else 0.0
+        scored = sum(score is not None for _, score in domain_rewards)
+        avg_turns = sum(res.scored_turns for res in group_results) / scored if scored else 0.0
         metrics["avg_turns"] = avg_turns
 
         return EvalReport(
             total_tasks=len(tasks),
-            valid_groups=valid_groups,
-            total_trajectories=total_trajectories,
-            dropped_infra_errors=dropped_infra,
+            valid_groups=sum(res.is_valid_group for res in group_results),
+            total_trajectories=len(domain_rewards),
+            retained_trajectories=sum(len(res.group.primary_trajectories()) for res in group_results),
+            dropped_infra_errors=len(domain_rewards) - scored,
             avg_turns=avg_turns,
             duration_s=duration_s,
             metrics=metrics,
@@ -171,14 +142,10 @@ async def evaluate_from_config(
     groups with max_concurrency.
     """
     convert = configured_task_converter(lego_cfg)
-    tasks = []
-    for index, row in enumerate(rows):
-        if isinstance(row, TaskSpec):
-            tasks.append(row)
-        elif convert:
-            tasks.append(convert(dict(row)))
-        else:
-            tasks.append(native_task_from_row(row, index))
+    tasks = [
+        row if isinstance(row, TaskSpec) else convert_task_row(row, convert, row_idx=index)
+        for index, row in enumerate(rows)
+    ]
     base, domains = build_eval_rollout_configs(lego_cfg)
     debug = RolloutDebugConfig(**config_dict(cfg_get(lego_cfg, "debug", {}), "lego_rl.debug"))
     async with AsyncExitStack() as cleanup:

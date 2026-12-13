@@ -8,13 +8,17 @@
 
 环境可以直接由调用者驱动。独立评测入口接收环境配置、任务和策略客户端。训练框架可以选择复用环境或复用整个调度流程。
 
+每个任务域可以独立决定由谁推进交互。同一批次中，逐步执行的环境与已有 Harness 共用域路由、并发控制、重试、组级评分和结果汇总。
+
 ```text
-自有智能体循环 ─────────────────────────────> Environment → Verifier
-独立评测入口 ──┐                                        ↕
-             ├─> GroupRolloutCoordinator → EnvGroupBuilder → Environment
-训练适配器 ───┘            ↕                                 ↕
-                  调用方提供的策略客户端                    可选 SandboxProvider
+独立评测 / 可选训练适配器
+          ↓
+GroupRolloutCoordinator → EpisodeRunner
+                            ├─ 环境提供 reset / step / verify，由框架推进
+                            └─ Harness 提供 run(ctx)，自行组织模型调用和判分
 ```
+
+Harness 通过 `ctx.base_url` 调用模型，代理记录轨迹。当前至少需要一次可追踪的模型调用。`HarnessEnvironment` 仅用于复用现有注册与调度接口，调用者通过 `harness` 工厂接入。无需额外定义 Agent 类。任务也可由外部调用方直接驱动环境协议。
 
 1. **Environment & Verifier Plane（环境与验证面）**：
    - 负责任务状态管理、工具执行、环境反馈与 Reward 打分（`reset / step / verify / close`）。

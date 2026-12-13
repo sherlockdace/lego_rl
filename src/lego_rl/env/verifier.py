@@ -119,13 +119,13 @@ def ensure_verifier(verifier: VerifierLike) -> Verifier:
     raise TypeError(f"Expected a Verifier or callable, got {type(verifier).__name__}")
 
 
-def aggregate_metrics(results: Sequence[RewardResult]) -> dict[str, float]:
-    """Aggregate scalar reward, success rate, infra error rate, and component means."""
+def aggregate_metrics(results: Sequence[RewardResult | None]) -> dict[str, float]:
+    """Return metrics over results, counting missing scores (None) only in the failure rate."""
     if not results:
         return {}
 
     total = len(results)
-    ok_results = [r for r in results if r.status == VerifyStatus.OK]
+    ok_results = [r for r in results if r is not None and r.status == VerifyStatus.OK]
     infra_errors = total - len(ok_results)
 
     metrics: dict[str, float] = {
@@ -157,14 +157,14 @@ def aggregate_metrics(results: Sequence[RewardResult]) -> dict[str, float]:
 
 
 def aggregate_metrics_by_domain(
-    domain_results: Sequence[tuple[str, RewardResult]],
+    domain_results: Sequence[tuple[str, RewardResult | None]],
 ) -> dict[str, float]:
-    """Aggregate global and per-domain rollout reward metrics for multi-task mixtures."""
+    """Return global and per-domain metrics for domain_results, including missing scores."""
     if not domain_results:
         return {}
 
     metrics = aggregate_metrics([res for _, res in domain_results])
-    grouped: dict[str, list[RewardResult]] = {}
+    grouped: dict[str, list[RewardResult | None]] = {}
     for domain, res in domain_results:
         grouped.setdefault(domain, []).append(res)
 

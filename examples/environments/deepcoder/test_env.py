@@ -235,3 +235,35 @@ async def test_deepcoder_anti_hacking_blocks_all_exploit_vectors(tmp_path: Path)
     assert r5.group.trajectories[0].meta.status == TrajectoryStatus.COMPLETED
     assert r5.group.trajectories[0].reward == 0.0
     assert elapsed < 4.0, f"Functional infinite loop ignored per_case_timeout_s (took {elapsed:.2f}s)"
+
+
+async def test_empty_pool_reply_retries_without_scoring() -> None:
+    """Exercise the real verifier through retry exhaustion with an invalid HTTP 200 reply."""
+    import httpx
+
+    from lego_rl.bridge import EvalRunner
+    from lego_rl.sandbox import StatelessCodePoolProvider
+
+    requests = []
+
+    def empty_reply(request: httpx.Request) -> httpx.Response:
+        """Record request and simulate a broken pool returning an empty object."""
+        requests.append(request)
+        return httpx.Response(200, json={})
+
+    task = prompt_dict_to_task_spec({**_PREP._smoke_rows()[0], "uid": "pool-error"})
+    policy = _scripted_policy("```python\nprint(0)\n```")
+    coord = GroupRolloutCoordinator(policy, SimpleUTF8TokenBuilder())
+    async with httpx.AsyncClient(transport=httpx.MockTransport(empty_reply)) as http:
+        pool = StatelessCodePoolProvider("http://pool.test", http_client=http)
+        builder = DefaultEnvGroupBuilder(lambda: _ENV.create_env(pool))
+        runner = EvalRunner(coord, default_group_builder=builder)
+        try:
+            report = await runner.evaluate([task], RolloutConfig(group_size=1, infra_error_retries=1))
+        finally:
+            await coord.aclose()
+        assert pool.active_count == 0
+    assert len(requests) == 2
+    assert report.total_trajectories == report.dropped_infra_errors == 1
+    assert report.retained_trajectories == report.metrics["valid_count"] == 0
+    assert "reward/mean" not in report.metrics

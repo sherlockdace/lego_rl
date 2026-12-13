@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import numpy as np
 import pytest
 
 from lego_rl.bridge import (
@@ -921,3 +920,37 @@ async def test_simultaneous_oversamples_release_extra_provenance() -> None:
         RolloutConfig(group_size=1, oversample_size=4, record_stability_info=True),
     )
     assert store.size == len(result.group.all_provenance_refs()) == 1
+
+
+@pytest.mark.parametrize("minimum", [1, 2])
+async def test_eval_counts_scores_before_group_filter(minimum: int) -> None:
+    """Verify minimum controls delivery without changing primary score or failure statistics."""
+    from unittest.mock import AsyncMock
+
+    client = MockPolicyClient(lambda req, turn: MockTurnScript(text="ANSWER: 4"))
+    coord = GroupRolloutCoordinator(client, SimpleUTF8TokenBuilder())
+    builder = DefaultEnvGroupBuilder(_SimpleCalcEnv)
+    builder.compute_group_rewards = AsyncMock(
+        return_value=[
+            RewardResult(reward=0.75, success=True, components={"quality": 0.75}),
+            RewardResult(reward=0, status=VerifyStatus.INFRA_ERROR),
+        ]
+    )
+    task = TaskSpec(task_id="pair", domain="quiz", prompt=[{"role": "user", "content": "solve"}])
+    runner = EvalRunner(coord, default_group_builder=builder)
+    try:
+        report = await runner.evaluate(
+            [task], RolloutConfig(group_size=2, min_group_size=minimum, infra_error_retries=0)
+        )
+    finally:
+        await coord.aclose()
+    assert report.total_trajectories == 2
+    assert report.dropped_infra_errors == 1
+    assert report.retained_trajectories == len(report.group_results[0].group.trajectories) == (2 - minimum)
+    assert report.valid_groups == (2 - minimum)
+    assert report.avg_turns == 1
+    for prefix in ("", "domain/quiz/"):
+        assert report.metrics[prefix + "infra_error_rate"] == 0.5
+        assert report.metrics[prefix + "valid_count"] == 1
+        assert report.metrics[prefix + "reward/mean"] == 0.75
+        assert report.metrics[prefix + "component/quality/mean"] == 0.75
