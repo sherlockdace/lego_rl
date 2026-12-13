@@ -109,8 +109,9 @@ lego_rl/
   - Keep all `lego_rl` orchestration, scheduling, provenance, and adapter layers in pure Python (`asyncio` + FastAPI/httpx/Pydantic/NumPy + Ray horizontal scaling; optional event-loop/JSON accelerators like `uvloop` or `orjson`/`msgspec` may be used by host runtimes without hard-requiring C/Rust extensions). Do not introduce Rust/PyO3 bindings into the core scheduling loop.
   - Only the standalone Phase 3 Sandbox WarmPool Broker / K8s controller (outside the `SandboxProvider` RPC boundary) is a candidate for Go or Rust.
 - **Git Branching**:
-  - Never develop or commit directly on `main`.
-  - Create topic branches using prefixes `feat/`, `fix/`, `refactor/`, `docs/`, `chore/`.
+  - Before editing any files for a new task, create and switch to a dedicated branch from `main` (e.g., `git switch -c feat/add-verifier main`). Never reuse another task's branch.
+  - Use a descriptive branch name with the prefix `feat/`, `fix/`, `refactor/`, `docs/`, or `chore/`.
+  - Keep all changes, tests, and commits for the task on its branch. Never develop or commit directly on `main`.
 - **Testing & Verification**:
   - **Pure-CPU Contract & Unit Suite**: `lego_rl.env`, `lego_rl.sandbox`, `lego_rl.provenance`, `lego_rl.bridge`, and `lego_rl.adapters.verl` (via lazy third-party imports) MUST remain 100% unit-testable on pure CPU without `verl`, `torch`, or GPUs installed (`uv run pytest`).
   - Maintain contract tests verifying: (a) AST import boundary isolation (`tests/test_import_boundaries.py`), (b) TITO prefix continuity & truncation slicing, (c) `infra_error` exclusion from training batches, and (d) `ProvenanceStore` TTL cleanup.
