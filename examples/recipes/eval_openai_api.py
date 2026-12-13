@@ -24,6 +24,7 @@ import anyio
 import yaml
 
 from examples.environments.terminal_bench.env import HarborTaskAdapter
+from examples.recipes._dotenv import load_dotenv
 from lego_rl.bridge import OpenAIPolicyClient, evaluate_from_config
 from lego_rl.env import TaskSpec
 
@@ -45,24 +46,9 @@ def _create_sample_harbor_task(root: Path) -> TaskSpec:
     return HarborTaskAdapter.load_task_dir(task_dir, domain=str(term_cfg["domain"]))
 
 
-def _load_dotenv(path: Path = Path(".env")) -> None:
-    """Minimal stdlib .env loader (does not overwrite existing environment variables)."""
-    if not path.is_file():
-        return
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        value = value.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = value
-
-
 async def run_eval(args: argparse.Namespace) -> None:
     """Evaluate both example domains using CLI args and print their scores as JSON."""
-    await asyncio.to_thread(_load_dotenv)
+    await asyncio.to_thread(load_dotenv)
     api_key = args.api_key or os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("OPENAI_API_KEY")
     if not api_key:
         raise SystemExit("Set DEEPSEEK_API_KEY (or pass --api-key) to run live API evaluation.")

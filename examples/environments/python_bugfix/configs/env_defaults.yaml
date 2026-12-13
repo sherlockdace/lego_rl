@@ -25,8 +25,6 @@ execution:
 cli:
   base_url: "https://api.deepseek.com/v1"
   model: "deepseek-chat"
-  group_size: 1
-  max_turns: 10
   max_concurrency: 2
   max_tokens: 4096
   host: "127.0.0.1"

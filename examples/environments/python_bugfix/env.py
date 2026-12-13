@@ -328,32 +328,12 @@ def create_remote_server(
     )
 
 
-def _load_dotenv(path: Path = Path(".env")) -> None:
-    if not path.is_file():
-        return
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        value = value.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = value
-
-
 async def _run_eval(args: argparse.Namespace) -> None:
-    """Run the local dataset with CLI args and print a summary including patch sizes."""
-    from lego_rl.bridge import (
-        EvalRunner,
-        GroupRolloutCoordinator,
-        OpenAIPolicyClient,
-        RolloutConfig,
-        SimpleUTF8TokenBuilder,
-    )
-    from lego_rl.env import DefaultEnvGroupBuilder
+    """Evaluate tasks selected by args and print a summary including patch sizes."""
+    from examples.recipes._dotenv import load_dotenv
+    from lego_rl.bridge import OpenAIPolicyClient, evaluate_from_config
 
-    await asyncio.to_thread(_load_dotenv)
+    await asyncio.to_thread(load_dotenv)
     api_key = args.api_key or os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("OPENAI_API_KEY")
     if not api_key:
         raise SystemExit("Set DEEPSEEK_API_KEY / OPENAI_API_KEY (or pass --api-key) for --mode eval.")
@@ -364,61 +344,51 @@ async def _run_eval(args: argparse.Namespace) -> None:
         if not tasks:
             raise SystemExit(f"No task matching --task-id={args.task_id!r}")
 
-    async with anyio.TemporaryDirectory() as tmp:
-        provider = LocalSubprocessSandboxProvider(base_dir=Path(tmp) / "sandboxes")
-        builder = DefaultEnvGroupBuilder(lambda: create_env(provider))
+    config_path = anyio.Path(ENV_DIR / "configs" / "eval.yaml")
+    config = yaml.safe_load(await config_path.read_text(encoding="utf-8"))["lego_rl"]
+    if args.group_size is not None:
+        config["rollout"]["group_size"] = args.group_size
+    if args.max_turns is not None:
+        config["rollout"]["max_turns"] = args.max_turns
 
-        sampling_params: dict[str, Any] = {"max_tokens": args.max_tokens}
-        if args.temperature is not None:
-            sampling_params["temperature"] = args.temperature
+    sampling_params: dict[str, Any] = {"max_tokens": args.max_tokens}
+    if args.temperature is not None:
+        sampling_params["temperature"] = args.temperature
 
-        async with OpenAIPolicyClient(
-            model=args.model,
-            api_key=api_key,
-            base_url=args.base_url,
-            default_sampling_params=sampling_params,
-        ) as policy:
-            coordinator = GroupRolloutCoordinator(policy, SimpleUTF8TokenBuilder())
-            try:
-                runner = EvalRunner(coordinator, default_group_builder=builder)
-                report = await runner.evaluate(
-                    tasks,
-                    RolloutConfig(
-                        group_size=args.group_size,
-                        min_group_size=1,
-                        max_turns=args.max_turns,
-                        infra_error_retries=1,
-                    ),
-                    max_concurrency=args.max_concurrency,
-                )
-            finally:
-                await coordinator.aclose()
+    async with OpenAIPolicyClient(
+        model=args.model,
+        api_key=api_key,
+        base_url=args.base_url,
+        default_sampling_params=sampling_params,
+    ) as policy:
+        report = await evaluate_from_config(config, tasks, policy, max_concurrency=args.max_concurrency)
 
-        summary = {
-            "dataset": str(args.dataset or DEFAULT_DATASET_PATH),
-            "total_tasks": report.total_tasks,
-            "valid_groups": report.valid_groups,
-            "dropped_infra_errors": report.dropped_infra_errors,
-            "avg_turns": round(report.avg_turns, 2),
-            "duration_s": round(report.duration_s, 2),
-            "metrics": report.metrics,
-            "trajectories": [
-                {
-                    "task_id": traj.meta.task_id,
-                    "status": traj.meta.status.value,
-                    "turns": len(traj.turns),
-                    "reward": traj.reward,
-                    "success": traj.success,
-                    "patch_bytes": traj.diagnostics.get("patch_bytes"),
-                }
-                for gr in report.group_results
-                for traj in gr.group.trajectories
-            ],
-        }
-        print(json.dumps(summary, indent=2, ensure_ascii=False))
+    summary = {
+        "dataset": str(args.dataset or DEFAULT_DATASET_PATH),
+        "total_tasks": report.total_tasks,
+        "valid_groups": report.valid_groups,
+        "dropped_infra_errors": report.dropped_infra_errors,
+        "avg_turns": round(report.avg_turns, 2),
+        "duration_s": round(report.duration_s, 2),
+        "metrics": report.metrics,
+        "trajectories": [
+            {
+                "task_id": traj.meta.task_id,
+                "status": traj.meta.status.value,
+                "turns": len(traj.turns),
+                "reward": traj.reward,
+                "success": traj.success,
+                "patch_bytes": traj.diagnostics.get("patch_bytes"),
+            }
+            for gr in report.group_results
+            for traj in gr.group.trajectories
+        ],
+    }
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
 
 
 def main() -> None:
+    """Parse CLI options and run the evaluation or remote server."""
     parser = argparse.ArgumentParser(description="python_bugfix Clean-Room RL environment CLI.")
     parser.add_argument("--mode", choices=("eval", "serve"), default="eval")
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET_PATH)
@@ -426,8 +396,8 @@ def main() -> None:
     parser.add_argument("--base-url", default=str(_CLI_CFG.get("base_url", "https://api.deepseek.com/v1")))
     parser.add_argument("--model", default=str(_CLI_CFG.get("model", "deepseek-chat")))
     parser.add_argument("--api-key", default=None)
-    parser.add_argument("--group-size", type=int, default=int(_CLI_CFG.get("group_size", 1)))
-    parser.add_argument("--max-turns", type=int, default=int(_CLI_CFG.get("max_turns", 10)))
+    parser.add_argument("--group-size", type=int)
+    parser.add_argument("--max-turns", type=int)
     parser.add_argument("--max-concurrency", type=int, default=int(_CLI_CFG.get("max_concurrency", 2)))
     parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--max-tokens", type=int, default=int(_CLI_CFG.get("max_tokens", 4096)))
@@ -446,4 +416,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if not __package__:
+        # Allow the example imports in eval.yaml when invoked by file path.
+        import sys
+
+        sys.path.insert(0, str(ENV_DIR.parents[2]))
     main()

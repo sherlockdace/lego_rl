@@ -28,7 +28,7 @@ Rollout 沙箱（不含隐藏测试）                 Clean-Room 验证沙箱�
 | :--- | :--- |
 | [`data/example.jsonl`](data/example.jsonl) | 3 条真实 Python Bug 修复任务：`bugfix-lru-cache-ttl`、`bugfix-semver-sorter`、`bugfix-rate-limiter` |
 | [`env.py`](env.py) | `load_tasks()`、`create_env()`、`create_remote_server()` 以及 `--mode eval` / `--mode serve` CLI |
-| [`configs/eval.yaml`](configs/eval.yaml) | 独立评测与数据预检配置 |
+| [`configs/eval.yaml`](configs/eval.yaml) | 独立评测与数据预检共用的配置。`--group-size` 和 `--max-turns` 可覆盖评测默认值 |
 | [`configs/verl_grpo.yaml`](configs/verl_grpo.yaml) | 接入上游 `verl` V1 GRPO 的参考配置（支持 `local` / `harbor` / `warm_pool` / `k8s` 一键切换） |
 | [`test_env.py`](test_env.py) | 纯 CPU 单元测试：正向修复拿分、未修复 0 分、篡改测试/沙箱投毒防作弊验证、`RemoteEnvServer` 端到端 |
 
