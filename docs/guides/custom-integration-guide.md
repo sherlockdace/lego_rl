@@ -1,24 +1,14 @@
-# 自定义环境、外部 Agent、远程服务与私有沙箱适配实战
+# 自定义环境、外部智能体、远程服务与沙箱
 
-本指南面向**要把自己的真实业务环境、外部 Agent Harness、已有微服务或私有沙箱平台接入 `lego-rl`** 的开发者。所有接口签名、HTTP 路由与配置项均严格对照当前仓库源码核对，可直接照抄落地。
+先跑通[快速上手](quickstart-and-env-guide.md)。工厂返回轻量实例，把网络和磁盘操作放在异步方法中。下文的 `+lego_rl...` 是可选 Hydra 覆盖项，在独立评测里使用相同键的嵌套字典即可。
 
-> 如果你是第一次接触 `lego-rl`，建议先花 5 分钟跑通 [`quickstart-and-env-guide.md`](quickstart-and-env-guide.md)；查全量配置参数请看 [`configuration-reference.md`](configuration-reference.md)。
-
----
-
-## 0. 10 秒选型：我该走哪条接入路径？
-
-| 你手里有什么 | 推荐接入方式 | Hydra `lego_rl` 配置 | 需要改 `verl` 吗 |
-| :--- | :--- | :--- | :---: |
-| 新的 Python 单/多轮任务（数学、工具调用、代码、问答） | 用 `ToolEnvironment` + `@tool`（或 `SandboxEnvironment` / 继承 `Environment`） | `environment.type: custom` | 否 |
-| 需要**组级相对打分**（如 pairwise/group judge）或组内共享初始化 | 继承 `EnvGroupBuilder`（重写 `make_envs` / `compute_group_rewards`） | `environment.type: custom_group` | 否 |
-| 重型 Python 依赖（SymPy/编译/数据库）或希望独立团队维护环境 | 用 `RemoteEnvServer` 包装为 HTTP 服务 | `environment.type: remote_http` | 否 |
-| **已有非 Python 远程环境服务**（Go / Rust / Java / Node 微服务） | 按第 2.2 节实现 5 个 REST 端点直连 | `environment.type: remote_http` | 否 |
-| **外部黑盒 CLI / SDK Agent**（Codex CLI / Claude Code / SWE-agent / OpenHands / 自研 OpenAI 循环） | 用 `SubprocessAgentHarness` 或 `SandboxedAgentHarness` 包装 | `environment.type: harness` | 否 |
-| **自己的云沙箱 / 内部容器平台**（自建 K8s / Firecracker / E2B / 内部 Sandbox 服务） | 实现 `SandboxProvider` 5 原语，直传环境或经 `WarmPoolBroker` 暴露 | `sandbox.provider: warm_pool`（或在自定义工厂内注入） | 否 |
-| 独立模型打分 / 内部评测打分 API | 自定义 `Verifier` / 原生 Python `verify(ctx)` 函数（参考 `examples/verifiers/llm_judge.py`） | 在 `ToolEnvironment`、`SandboxEnvironment` 或 `AgentHarness` 中传入 `verifier=` | 否 |
-
----
+| 要接入的功能 | 最少需要实现的接口 |
+| --- | --- |
+| 新的 Python 任务 | `Environment` 或 `ToolEnvironment`，用 `factory` 配置 |
+| 共享初始化、组级判分 | `EnvGroupBuilder`，显式设置 `type: custom_group` |
+| 独立 HTTP 服务 | 配置 `endpoint` 并满足第 2 节会话协议 |
+| 已有 CLI 或 SDK 循环 | `AgentHarness.run(ctx)`，用 `harness` 配置 |
+| 私有沙箱、验证服务 | 分别见第 4、5 节，可与前述任务组合 |
 
 ## 1. 接入你自己的 Python `Environment` 与 `EnvGroupBuilder`
 
@@ -96,8 +86,8 @@ class MyToolEnv(Environment):
     async def verify(self, trajectory_summary: TrajectorySummary) -> RewardResult:
         assert self._task is not None
         # 基础设施故障应返回 VerifyStatus.INFRA_ERROR，切勿返回 reward=0.0
-        expected = str(self._task.ground_truth.get("expected", ""))
-        ok = expected in trajectory_summary.final_text
+        expected = str(self._task.ground_truth["expected"])
+        ok = expected == trajectory_summary.final_text.strip()
         return RewardResult(
             reward=1.0 if ok else 0.0,
             success=ok,
@@ -195,47 +185,9 @@ def create_my_group_builder(sandbox_provider: SandboxProvider | None = None) -> 
 | 沙箱 OOM / 镜像拉取失败 / 容器被驱逐 / HTTP 5xx / 评测服务宕机 | `StepStatus.INFRA_ERROR` 或 `VerifyStatus.INFRA_ERROR`（或直接抛未捕获异常） | 自动按 `infra_error_retries` 重试；仍失败则剔除该条（触发 Partial-Group Fallback），**绝不污染梯度** |
 | 外部 Judge API 网络超时 | `VerifyStatus.TIMEOUT` | 与 `INFRA_ERROR` 同等隔离重试 |
 
-### 1.4 准备训练 / 验证 Parquet 数据集
+### 1.4 数据与验证
 
-`verl` 加载 `data.train_files` / `data.val_files`（必须配 `data.return_raw_chat=True`），每行字段按如下方式映射为 `TaskSpec`：
-
-```python
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-rows = [
-    {
-        "data_source": "my_sql",                          # -> task.domain（用于多域路由与指标聚合）
-        "prompt": [{"role": "user", "content": "..."}],   # -> task.prompt（OpenAI messages 列表）
-        "ability": "code",
-        "reward_model": {
-            "style": "rule",
-            "ground_truth": {"expected": "42"},           # -> task.ground_truth
-        },
-        "extra_info": {
-            "task_id": "sql-0001",                        # 原生任务标识，可以包含下划线
-            "domain": "my_sql",
-            # 可选：每题自定义沙箱规格（如不同预构建镜像、Harbor environment/Dockerfile 构建上下文目录、默认工作目录与内存）
-            # "sandbox_spec": {"image": "python:3.12-slim", "environment_dir": null, "workdir": "/workspace", "memory_mb": 4096},
-        },
-    }
-]
-pq.write_table(pa.Table.from_pylist(rows), "train.parquet")
-```
-
-> **三条必避深坑**：
-> 1. **只有作为队列键的 `uid` 禁用下划线，原生 `task_id` 可以包含下划线**：`verl` V1 `tq_schema.uid_of()` 按首个 `_` 切分键名，统一用连字符 `-`（如 `sql-0001`）。
-> 2. **异构任务 Parquet 的 `None`-padding**：如果同一张 Parquet 表里不同题目的 `initial_files` 或 `hidden_tests` 字典 key 集合不同，PyArrow 会把每行缺失的 key 补成 `None`。可使用内置的 `lego_rl.sandbox.upload_files()`（已自动跳过 `None` 值并支持 `base64_encoded=True`）。
-> 3. **使用 `CleanRoomVerifier` 时的基线约定**：若提取命令为默认的 `git diff`，请在 `prepare_sandbox` 与 `prepare_clean_room` 中运行 `git init && git add -A && git commit ...` 建立干净提交基线（完整模板参考 [`examples/environments/python_bugfix/env.py`](../../examples/environments/python_bugfix/env.py)）。
-
-### 1.5 四步验证法（先 CPU 再 GPU，极速排错）
-
-1. **毫秒级单测**：用 `MockPolicyClient` + `EpisodeRunner` 验证正向拿分、错解 0 分、异常 `INFRA_ERROR` 与 `close()` 清理（参考 [`examples/environments/python_bugfix/test_env.py`](../../examples/environments/python_bugfix/test_env.py)）。
-2. **真实 API 离线评测**：用 `OpenAIPolicyClient` + `EvalRunner` 跑 5–20 道题，确认 tool calling 格式、轮数与打分完全符合预期（参考 [`examples/recipes/eval_openai_api.py`](../../examples/recipes/eval_openai_api.py)）。
-3. **本地单卡 SGLang/vLLM 评测与静态预检**：起单卡 `python -m sglang.launch_server` 指向你真正要训的基座模型验证 tool parser 与通过率，并执行 `uv run lego-rl check-data train.parquet val.parquet --config your_cfg.yaml` 校验 `uid`、域名注册、`verl` 开关与 `env.reset()` 干跑。
-4. **接入 `verl` V1 训练**：先跑 2 步冒烟检查 `rollout_actor_probs_pearson_corr`、`rollout_corr/kl` 与奖励趋势，可开启 `+lego_rl.debug.dump_jsonl_dir=/tmp/rollout_logs` 抽样核查多轮轨迹与 `response_mask` 统计（全量配置参数见 [`configuration-reference.md`](configuration-reference.md)，端到端测试参考 [`tests/test_gpu_verl_e2e.py`](../../tests/test_gpu_verl_e2e.py)）。
-
----
+优先用原生 JSONL 和独立评测检查新环境。字段映射、CLI 与可选的 Parquet 格式见[配置参考](configuration-reference.md)。检查一次正确答案、一次真实判错、一次服务中断，确认最后一种只影响基础设施错误率。带隐藏测试的任务还应验证文件在交互阶段不可见，参考[修复代码的测试](../../examples/environments/python_bugfix/test_env.py)。
 
 ## 2. 接入你自己的远程环境服务（Python 或任意语言）
 
@@ -304,25 +256,11 @@ if __name__ == "__main__":
 
 ## 3. 接入外部黑盒 Agent Harness（Codex CLI / Claude Code / SWE-agent / OpenHands / OpenAI SDK）
 
-### 3.1 底层原理：为什么外部 Agent 不用改造就能精确拿到 `rollout_log_probs`？
+### 3.1 交互与采样
 
-很多用户担心“外部 CLI 只会调 OpenAI HTTP 接口，怎么拿训练用的 token ID 和 logprob？”。`lego-rl` 在每个 `LegoRolloutWorker` **本机回环地址**拉起轻量级 `LocalHarnessProxy`：
+`AgentHarness.run(ctx)` 控制交互，调用 `ctx.base_url` 下的 Chat Completions 服务并返回 `RewardResult`。独立评测和适配器使用相同的 Harness 工厂。外部程序通过会话地址访问代理，进程内实现也可用 `use_tcp_server: false` 和 `httpx.ASGITransport(app=ctx.asgi_app)`。参见[混合工作流测试](../../tests/test_environment_config.py)。
 
-```text
-外部 CLI / Agent（只认 OPENAI_BASE_URL）
-   │  首选: POST http://127.0.0.1:<随机端口>/sessions/{sid}/v1/chat/completions  (支持 stream=True SSE)
-   │  备选: POST http://127.0.0.1:<随机端口>/v1/chat/completions + Header `X-Lego-Session-Id: {sid}` (或请求体 `session_id`)
-   ▼
-LocalHarnessProxy（Worker 本机回环网关）
-   │  1. 按语义前缀比对历史 messages：连续则沿用精确 TITO token_ids；发生 Context Compaction 则自动切分 SubTrajectory
-   │  2. enforce_sampling_params=True 强制覆盖为训练侧 temperature / top_p / logprobs / topk_log_probs
-   │  3. 直调 VerlPolicyClient -> verl 原生 LLMServerClient.generate(prompt_ids=...)（零外部 HTTP 推理代理）
-   ▼
-verl 推理引擎（SGLang / vLLM）
-   │  返回精确 token_ids + rollout_log_probs + routed_experts + rollout_topk_* + global_steps
-   ▼
-LocalHarnessProxy 把文本/tool_calls 按 OpenAI JSON 或 SSE 返回给外部 Agent，同时无损记录 TurnSamplingRecord -> TransferQueue
-```
+代理把请求交给当前策略客户端。能否获得精确 token、logprob 与 top-k 取决于该客户端和推理引擎。代理支持把完整结果编码成 SSE 帧，收到首帧的时间包含完整采样等待。上下文重写会影响[轨迹切分](../architecture/04-sampling-provenance-and-algorithms.md)。
 
 ### 3.2 方式 A：接入外部 CLI 二进制 / 脚本（`SubprocessAgentHarness`）
 

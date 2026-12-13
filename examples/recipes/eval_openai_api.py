@@ -2,10 +2,10 @@
 
 Usage:
     export DEEPSEEK_API_KEY="sk-..."
-    uv run python examples/recipes/eval_openai_api.py
+    uv run python -m examples.recipes.eval_openai_api
 
     # Optional overrides (e.g. OpenAI / Ollama / vLLM):
-    uv run python examples/recipes/eval_openai_api.py \
+    uv run python -m examples.recipes.eval_openai_api \
         --base-url https://api.deepseek.com/v1 \
         --model deepseek-chat \
         --group-size 2
@@ -17,23 +17,15 @@ import argparse
 import asyncio
 import json
 import os
-import tempfile
 from pathlib import Path
 from typing import Any
 
+import anyio
 import yaml
 
-from examples.environments.calculator_math.env import CalculatorMathEnv
-from examples.environments.terminal_bench.env import HarborTaskAdapter, HarborTaskEnvironment
-from lego_rl.bridge import (
-    EvalRunner,
-    GroupRolloutCoordinator,
-    OpenAIPolicyClient,
-    RolloutConfig,
-    SimpleUTF8TokenBuilder,
-)
-from lego_rl.env import DefaultEnvGroupBuilder, EnvRegistry, TaskSpec
-from lego_rl.sandbox import LocalSubprocessSandboxProvider
+from examples.environments.terminal_bench.env import HarborTaskAdapter
+from lego_rl.bridge import OpenAIPolicyClient, evaluate_from_config
+from lego_rl.env import TaskSpec
 
 _CFG: dict[str, Any] = (
     yaml.safe_load((Path(__file__).resolve().parent / "eval_openai_api.yaml").read_text(encoding="utf-8")) or {}
@@ -44,6 +36,7 @@ _SAMPLE_TASKS: dict[str, Any] = _CFG.get("sample_tasks", {})
 
 
 def _create_sample_harbor_task(root: Path) -> TaskSpec:
+    """Write the trusted sample under root and load its terminal TaskSpec."""
     term_cfg = _SAMPLE_TASKS["terminal"]
     task_dir = root / str(term_cfg["name"])
     (task_dir / "tests").mkdir(parents=True, exist_ok=True)
@@ -68,24 +61,15 @@ def _load_dotenv(path: Path = Path(".env")) -> None:
 
 
 async def run_eval(args: argparse.Namespace) -> None:
-    _load_dotenv()
+    """Evaluate both example domains using CLI args and print their scores as JSON."""
+    await asyncio.to_thread(_load_dotenv)
     api_key = args.api_key or os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("OPENAI_API_KEY")
     if not api_key:
         raise SystemExit("Set DEEPSEEK_API_KEY (or pass --api-key) to run live API evaluation.")
 
-    tokenizer = SimpleUTF8TokenBuilder()
-    with tempfile.TemporaryDirectory() as tmp:
+    async with anyio.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
-        sandbox_provider = LocalSubprocessSandboxProvider(base_dir=tmp_path / "sandboxes")
-        terminal_task = _create_sample_harbor_task(tmp_path / "tasks")
-
-        registry = EnvRegistry()
-        registry.register_env("math", CalculatorMathEnv)
-        registry.register_group_builder(
-            "terminal_bench",
-            lambda: DefaultEnvGroupBuilder(lambda: HarborTaskEnvironment(sandbox_provider)),
-        )
-
+        terminal_task = await asyncio.to_thread(_create_sample_harbor_task, tmp_path / "tasks")
         math_cfg = _SAMPLE_TASKS["math"]
         tasks = [
             TaskSpec(
@@ -109,21 +93,18 @@ async def run_eval(args: argparse.Namespace) -> None:
             base_url=args.base_url,
             default_sampling_params=sampling_params,
         ) as policy:
-            coordinator = GroupRolloutCoordinator(policy, tokenizer)
-            try:
-                runner = EvalRunner(coordinator, env_registry=registry)
-                report = await runner.evaluate(
-                    tasks,
-                    RolloutConfig(
-                        group_size=args.group_size,
-                        min_group_size=int(_ROLLOUT_CFG.get("min_group_size", 1)),
-                        max_turns=int(_ROLLOUT_CFG.get("max_turns", 6)),
-                        infra_error_retries=int(_ROLLOUT_CFG.get("infra_error_retries", 1)),
-                    ),
-                    max_concurrency=int(_ROLLOUT_CFG.get("max_concurrency", 2)),
-                )
-            finally:
-                await coordinator.aclose()
+            rollout = dict(_ROLLOUT_CFG)
+            concurrency = rollout.pop("max_concurrency")
+            rollout["group_size"] = args.group_size
+            config = {
+                "environments": {
+                    tasks[0].domain: {"factory": "examples.environments.calculator_math.env:create_env"},
+                    terminal_task.domain: {"factory": "examples.environments.terminal_bench.env:create_env"},
+                },
+                "sandbox": {"provider": "local", "base_dir": str(tmp_path / "sandboxes")},
+                "rollout": rollout,
+            }
+            report = await evaluate_from_config(config, tasks, policy, max_concurrency=concurrency)
 
         trajectory_details = []
         for gr in report.group_results:

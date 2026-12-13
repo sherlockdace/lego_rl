@@ -1,33 +1,16 @@
-# `lego-rl` 文档导航
+# lego-rl 文档
 
-文档按读者角色分为 **「使用指南（`guides/`）」** 与 **「架构设计规范（`architecture/`）」** 两个子目录：
+先用 [CPU 快速上手](guides/quickstart-and-env-guide.md) 跑通任务、工具调用和评分。运行环境和独立评测只需基础依赖。
 
----
+| 我想做什么 | 入口 |
+| --- | --- |
+| 在现有任务中换环境、工具、外部智能体、沙箱或判分服务 | [自定义接入](guides/custom-integration-guide.md) · [可运行示例](../examples/README.md) |
+| 配置多域、并发、重试、日志或校验数据 | [配置参考](guides/configuration-reference.md) |
+| 理解与其他环境、智能体及训练框架的分工 | [开源项目调研](architecture/01-research-and-landscape.md) |
+| 阅读异步执行路径，排查吞吐或资源问题 | [架构与并发](architecture/02-system-architecture.md) |
+| 实现本地环境、HTTP 服务、组级判分与验证器 | [环境协议](architecture/03-environment-and-reward-protocol.md) |
+| 检查多轮切分、掩码及采样信息 | [轨迹对齐](architecture/04-sampling-provenance-and-algorithms.md) |
+| 选择执行后端、隔离运行时、租约与预热策略 | [沙箱部署](architecture/05-sandbox-management.md) |
+| 将现有环境接入 verl 或升级适配器 | [可选适配器](architecture/06-verl-integration-and-roadmap.md) |
 
-## 使用指南（`docs/guides/`）— 新手与日常使用必读
-
-| 文档 | 内容 |
-| :--- | :--- |
-| [`guides/quickstart-and-env-guide.md`](guides/quickstart-and-env-guide.md) | **1. 入门必读**：5 分钟纯 CPU 上手、4 种常见环境接入概览、接入 `verl` V1 基本步骤与新手避坑清单 |
-| [`guides/custom-integration-guide.md`](guides/custom-integration-guide.md) | **2. 自定义适配实战**：适配自己的 `Environment` / `EnvGroupBuilder`（`custom_group`）、非 Python 远程服务 5 端点协议、外部 CLI/SDK Agent Harness（`LocalHarnessProxy` 原理与 `SubprocessAgentHarness`）、私有云沙箱 `SandboxProvider` SPI + `WarmPoolBroker` 及内部 Judge 服务 |
-| [`guides/configuration-reference.md`](guides/configuration-reference.md) | **3. 全量参数手册**：`RemoteEnvServer`/`Environment`/`Sandbox` 三层并发图解、`lego_rl.*` 与 `verl` V1（GRPO+TIS / Megatron / Score Centering）配置字典、Parquet 列契约 |
-
----
-
-## 架构设计规范（`docs/architecture/`）— 原理深挖与贡献者参考
-
-| 文档 | 内容 |
-| :--- | :--- |
-| [`architecture/01-research-and-landscape.md`](architecture/01-research-and-landscape.md) | 业界方案调研（`verl` / `uni-agent` / `NeMo-Gym` / `Tinker` / `MAI-2 Rocket` / `Harbor`）与 Borrow-vs-Skip 边界 |
-| [`architecture/02-system-architecture.md`](architecture/02-system-architecture.md) | 三权分立总体架构、多轮 Rollout 时序图、包结构与依赖隔离红线、拖尾与 `INFRA_ERROR` 治理 |
-| [`architecture/03-environment-and-reward-protocol.md`](architecture/03-environment-and-reward-protocol.md) | `Environment`、`EnvGroupBuilder`、`RemoteEnvServer` 协议与可组合 `Verifier` / 防作弊验证模式 |
-| [`architecture/04-sampling-provenance-and-algorithms.md`](architecture/04-sampling-provenance-and-algorithms.md) | 采样元数据无损直通 `TransferQueue` 边界、TITO 连续性校验与 Context Compaction 切分 |
-| [`architecture/05-sandbox-management.md`](architecture/05-sandbox-management.md) | Tier 0/1/2 分级执行模型、Harbor 评估、`SandboxProvider` SPI、大规模 K8s WarmPool 与实操部署速查 |
-| [`architecture/06-verl-integration-and-roadmap.md`](architecture/06-verl-integration-and-roadmap.md) | 新版 `verl` V1 挂载点、`LocalHarnessProxy` 兼容方案、组合式配置与 Phase 0–3 演进状态 |
-
----
-
-## 其他入口
-
-- 示例环境与启动配方：[`examples/README.md`](../examples/README.md)
-- 贡献者与 AI Agent 架构红线：[`AGENTS.md`](../AGENTS.md)
+贡献代码前请阅读 [工程约定](../AGENTS.md)。

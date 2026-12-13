@@ -21,21 +21,12 @@ from collections.abc import Set as AbstractSet
 import json
 import os
 from pathlib import Path, PurePosixPath
-import tempfile
 from typing import Any
 
+import anyio
 import yaml
 
-from lego_rl.bridge import (
-    EvalRunner,
-    GroupRolloutCoordinator,
-    OpenAIPolicyClient,
-    RolloutConfig,
-    SimpleUTF8TokenBuilder,
-)
 from lego_rl.env import (
-    DefaultEnvGroupBuilder,
-    EnvRegistry,
     Environment,
     RemoteEnvServer,
     RewardResult,
@@ -352,24 +343,30 @@ def _load_dotenv(path: Path = Path(".env")) -> None:
 
 
 async def _run_eval(args: argparse.Namespace) -> None:
-    _load_dotenv()
+    """Run the local dataset with CLI args and print a summary including patch sizes."""
+    from lego_rl.bridge import (
+        EvalRunner,
+        GroupRolloutCoordinator,
+        OpenAIPolicyClient,
+        RolloutConfig,
+        SimpleUTF8TokenBuilder,
+    )
+    from lego_rl.env import DefaultEnvGroupBuilder
+
+    await asyncio.to_thread(_load_dotenv)
     api_key = args.api_key or os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("OPENAI_API_KEY")
     if not api_key:
         raise SystemExit("Set DEEPSEEK_API_KEY / OPENAI_API_KEY (or pass --api-key) for --mode eval.")
 
-    tasks = load_tasks(args.dataset)
+    tasks = await asyncio.to_thread(load_tasks, args.dataset)
     if args.task_id:
         tasks = [t for t in tasks if t.task_id == args.task_id]
         if not tasks:
             raise SystemExit(f"No task matching --task-id={args.task_id!r}")
 
-    with tempfile.TemporaryDirectory() as tmp:
+    async with anyio.TemporaryDirectory() as tmp:
         provider = LocalSubprocessSandboxProvider(base_dir=Path(tmp) / "sandboxes")
-        registry = EnvRegistry()
-        registry.register_group_builder(
-            DOMAIN,
-            lambda: DefaultEnvGroupBuilder(lambda: create_env(provider)),
-        )
+        builder = DefaultEnvGroupBuilder(lambda: create_env(provider))
 
         sampling_params: dict[str, Any] = {"max_tokens": args.max_tokens}
         if args.temperature is not None:
@@ -383,7 +380,7 @@ async def _run_eval(args: argparse.Namespace) -> None:
         ) as policy:
             coordinator = GroupRolloutCoordinator(policy, SimpleUTF8TokenBuilder())
             try:
-                runner = EvalRunner(coordinator, env_registry=registry)
+                runner = EvalRunner(coordinator, default_group_builder=builder)
                 report = await runner.evaluate(
                     tasks,
                     RolloutConfig(

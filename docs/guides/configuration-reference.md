@@ -1,47 +1,18 @@
 # 配置参数完整手册与核心运行时概念
 
-独立评测只需 `lego_rl` 节点。见[完整 CPU 示例](../../README_CN.md)和[样例 YAML](../../examples/environments/python_bugfix/configs/eval.yaml)。[环境装配](../../src/lego_rl/bridge/environment_config.py)、[通用交互配置](../../src/lego_rl/bridge/rollout_config.py)和[沙箱配置](../../src/lego_rl/sandbox/config.py)可独立使用。只有选择 verl 适配器时才需要 Worker、TransferQueue 或训练框架配置。下图以可选的 verl 部署为例。
+独立评测只需 `lego_rl` 节点。见[完整 CPU 示例](../../README_CN.md)和[样例 YAML](../../examples/environments/python_bugfix/configs/eval.yaml)。[环境装配](../../src/lego_rl/bridge/environment_config.py)、[通用交互配置](../../src/lego_rl/bridge/rollout_config.py)和[沙箱配置](../../src/lego_rl/sandbox/config.py)可独立使用。只有选择 verl 适配器时才需要 Worker、TransferQueue 或训练框架配置。
 
 ---
 
-## 1. 先搞懂 3 个核心概念（一图看清并发与隔离）
+## 1. 选择入口
 
-很多人第一次用 `lego-rl` 时容易把 **远程环境服务**、**Environment 会话** 和 **Sandbox 沙箱** 混在一起。它们是三个完全不同粒度的概念：
+| 入口 | 配置范围 |
+| --- | --- |
+| `evaluate_from_config(lego_cfg, rows, policy_client, max_concurrency=16)` | 只传 `lego_rl` 的内容。并发数为正整数，控制同时推进的任务组数，作为函数参数传入。 |
+| `lego-rl check-data --config file.yaml` | 读取包含 `lego_rl` 的完整文件。默认只抽样重置每个域的一个本地环境。 |
+| 可选的 verl 适配器 | 读取上游完整配置，适配器专属项包括 `worker_factory`、`tool_parser`、`provenance` 和全局 `rollout.place_step_rewards`。 |
 
-```mermaid
-flowchart LR
-    subgraph Train["verl 训练侧 (LegoRolloutWorker)"]
-        T1["任务 A (GRPO group_size=8)"]
-        T2["任务 B (GRPO group_size=8)"]
-    end
-
-    subgraph Remote["1 个远程 RemoteEnvServer 进程 (max_sessions=1024)"]
-        S1["session-a1 (Env 实例)"]
-        S2["session-a2 (Env 实例)"]
-        S3["session-b1 (Env 实例)"]
-    end
-
-    subgraph Sandbox["底层沙箱执行层 (SandboxProvider)"]
-        SB1["有状态任务: 每条 session 独占 1 个容器/Pod"]
-        SB2["无状态任务: 所有 session 共享 SandboxFusion 代码池"]
-    end
-
-    T1 --> S1 & S2
-    T2 --> S3
-    S1 & S2 --> SB1
-    S3 --> SB2
-```
-
-| 概念 | 它是什么 | 数量 / 并发关系 |
-| :--- | :--- | :--- |
-| **`RemoteEnvServer`**（远程环境服务） | 一个常驻 FastAPI HTTP 进程，部署在远程机器或 K8s Service 上 | **1 个远程服务可以同时跑几百~上千个不同任务、不同 rollout**（默认 `max_sessions=1024`）。**不需要**“一个任务起一个远程服务”。 |
-| **`Environment`**（单条 rollout 会话对象） | 代码里的一个 Python 实例，保存某一次解题的轮次与状态 | **1 条 rollout = 1 个 `Environment` 实例（在远程服务里就是 1 个 `session_id`）**。同一道题做 GRPO `group_size=8`，会并发开 8 个互不干扰的 session。 |
-| **`Sandbox`**（隔离执行体） | 真正跑不可信 shell / Python 代码的容器、Pod 或子进程 | **按任务是否有状态决定**：<br>• **有状态多轮任务**（如 SWE / 终端改文件 / Agent Harness）：**必须 1 条 rollout 独占 1 个沙箱**，防止 8 条 rollout 互相覆盖文件系统。<br>• **无状态任务**（如 DeepCoder 算法判题、数学验证、纯 API 工具）：**不需要独占常驻沙箱**，所有任务共享同一个 `code_pool`（如 SandboxFusion），只在 `verify()` 判分那几秒借用即还。 |
-
-> **常见疑问：如果我只有一个远程环境，能同时训练多个不同任务吗？**  
-> **可以。** 只要远程 `RemoteEnvServer` 的 `task_loader(task_id)`（或直接由训练侧传入完整 `TaskSpec`）能按 `task_id` 加载不同题目，几百条来自**不同任务、不同 GRPO 组**的 rollout 都会通过各自独立的 `session_id` 在这同一个远程服务内异步并发执行，互不干扰；且每个 session 都有 `lease_ttl_s` 租约，训练侧意外崩溃后服务端会自动回收孤儿 session 与底层沙箱。
-
----
+同域的环境实例共享注入的 Provider。单条轨迹单独申请租约。远程环境由 HTTP 服务管理，服务容量与客户端并发数分别设置。见[并发与资源](../architecture/02-system-architecture.md)。
 
 ## 2. `lego_rl` 全量配置参数参考
 
@@ -66,7 +37,7 @@ lego_rl:
   task_spec_converter: examples.environments.python_bugfix.env:row_to_task_spec  # 将示例 JSONL 顶层隐藏测试转入 ground_truth
   environment:
     factory: examples.environments.python_bugfix.env:create_env  # 每条轨迹调用一次，返回独立环境
-    domain: python_bugfix  # 与数据集的 domain 或 data_source 对应，省略时为 default
+    domain: python_bugfix  # 与转换后的 domain 对应，省略时为 default
     rollout:
       max_turns: 5  # 每条轨迹最多交互的轮数，必须为正整数
   sandbox:
@@ -91,7 +62,7 @@ uv run lego-rl check-data examples/environments/python_bugfix/data/example.jsonl
 | `custom` | 加载你自定义的任何 `Environment` 类或工厂函数（支持 `pkg.mod.fn` 或 `pkg.mod:fn` 写法，包括 `ToolEnvironment`、`SandboxEnvironment` 等所有任务）。 | • `factory` (`str`, **必填**)：环境工厂路径，如 `examples.environments.python_bugfix.env:create_env`<br>• `kwargs` (`dict`, 可选)：透传给 `factory` 的自定义关键字参数<br>• **自动依赖注入**：若 `factory` 签名包含 `sandbox_provider` 或 `verify_provider`，框架自动按本域（或全局）`sandbox` / `verify_sandbox` 构建并注入对应 `SandboxProvider`<br>• `sandbox` / `verify_sandbox` / `rollout` (可选)：按域覆盖全局沙箱与 rollout 超参 |
 | `custom_group` | 加载你自定义的 `EnvGroupBuilder`（支持自定义组级批量初始化 `make_envs()` 与组级相对打分 `compute_group_rewards()`）。 | • `factory` (`str`, **必填**)：返回 `EnvGroupBuilder` 实例的工厂路径（同样支持 `kwargs` 与 `sandbox_provider` / `verify_provider` 自动注入）<br>• `sandbox` / `verify_sandbox` / `rollout` (可选)：按域覆盖 |
 | `remote_http` | 连接外部独立部署的 `RemoteEnvServer` HTTP 服务（或任意语言实现同协议的 5 端点 REST 微服务）；训练侧零环境依赖。 | • `endpoint` (`str`, **必填**)：远程服务地址，如 `http://env-server:8100`<br>• `lease_ttl_s` (`float`, 默认 `600.0`)：单条 session 租约秒数，超时服务端自动回收<br>• `timeout_s` (`float`, 默认 `60.0`)：单次 HTTP 请求超时秒数<br>• `use_task_id_only` (`bool`, 默认 `false`)：设为 `true` 时客户端只传 `task_id`，隐藏测试集与 `ground_truth` 永不离开远程服务端<br>• `rollout` (可选)：按域覆盖全局 `lego_rl.rollout` |
-| `harness` | 接入任意**外部黑盒 Agent Harness**（SWE-agent / OpenHands / Codex CLI / OpenAI SDK 循环），通过 Worker 本机 `LocalHarnessProxy` 自动保留 TITO、强覆盖训练侧采样参数并支持 SSE `stream=True`。 | • `harness` (`str`, **必填**)：返回 `AgentHarness` 的工厂路径（支持 `kwargs` 与 `sandbox_provider` / `verify_provider` 自动注入），如 `examples.environments.harness_coding.harness:create_harness`<br>• `enforce_sampling_params` (`bool`, 默认 `true`)：强制以训练侧 `temperature`/`top_p`/`topk_log_probs` 覆盖外部 Agent 默认值（Score Centering 必开）<br>• `use_tcp_server` (`bool`, 默认 `true`)：自动在 Worker 本机监听 `proxy_host:proxy_port`<br>• `proxy_host` (`str`, 默认 `"127.0.0.1"`) / `proxy_port` (`int`, 默认 `0` 随机端口)<br>• `model_name` (`str`, 默认 `"lego-rl-policy"`)：注入给 `HarnessContext.model` / `OPENAI_MODEL`<br>• `sandbox` / `verify_sandbox` / `rollout` (可选)：按域覆盖 |
+| `harness` | 外部智能体通过会话代理发起策略请求，自己控制交互。 | `harness` 为工厂路径，`kwargs` 为可选参数。默认 `use_tcp_server=true`、`proxy_host=127.0.0.1`、`proxy_port=0`、`model_name=lego-rl-policy`、`enforce_sampling_params=true`。同一协调器共享代理。 |
 
 **多域混合配置示例（含按域独立沙箱与按域 `rollout` 超参）**：
 
@@ -135,7 +106,7 @@ lego_rl:
 | `local`（默认） | `LocalSubprocessSandboxProvider`（宿主机临时目录 + 子进程） | 开发机/单卡快速跑通联调（**无 OS 级安全隔离，不建议上多卡正式集群**） | • `base_dir` (`str \| null`, 默认系统临时目录)：沙箱临时工作目录根路径<br>• `scrub_host_env` (`bool`, 默认 `true`)：自动过滤宿主机 `*_API_KEY`、`*_TOKEN`、`*_SECRET`、`KUBECONFIG`、`SSH_AUTH_SOCK` 等敏感环境变量防调试泄密 |
 | `custom` | 自定义 `SandboxProvider` 子类或同步工厂 | 私有执行平台，可用于 `sandbox` 和 `verify_sandbox` | `factory` 为必填 Python 路径，`kwargs` 为可选关键字参数映射。见[接入示例](custom-integration-guide.md#42-通过配置接入自定义-sandboxprovider)。 |
 | `code_pool` | `StatelessCodePoolProvider`（兼容 SandboxFusion `/run_code`） | **算法竞赛 / 函数判题高并发首选**（如 DeepCoder、MBPP；注意每次 `/run_code` 无状态，远端磁盘修改不会跨多次 `exec()` 保留） | • `endpoint` (`str`, **必填**)：代码池 HTTP 地址，如 `http://127.0.0.1:8080`<br>• `run_endpoint` (`str`, 默认 `"/run_code"`)：执行接口路径<br>• `default_language` (`str`, 默认 `"bash"`)：默认执行语言（`"bash"`/`"sh"` 时自动注入 `cwd` 与 `env`）<br>• `timeout_s` (`float`, 默认 `30.0`)：HTTP 客户端基础超时（实际请求自动取 `max(timeout_s, exec_timeout + 10s)` 防止误报 `INFRA_ERROR`） |
-| `harbor` | `HarborSandboxProvider`（Harbor SDK `>=0.26`） | 中小规模容器隔离、Terminal-Bench 2.0 / Harbor `environment/Dockerfile` 构建上下文兼容 | • `backend` (`str`, 默认 `"docker"`)：Harbor 后端类型，如 `docker`、`modal`、`daytona`、`e2b`、`kata`<br>• `max_concurrent_acquires` (`int \| null`, 默认 `null`)：并发冷启动/构建限流信号量（防瞬时容器创建打爆 Docker / 云 API）<br>• `trials_dir` (`str \| null`, 默认系统临时目录)：Harbor 临时 `TrialPaths` 挂载根目录（`release()` 时自动清理）<br>• `backend_kwargs` (`dict`, 默认 `{}`)：透传给 Harbor `EnvironmentFactory.create_environment` 的附加参数（如 `extra_docker_compose`） |
+| `harbor` | `HarborSandboxProvider`（可选 Harbor SDK） | 中小规模容器隔离、Terminal-Bench 2.0 / Harbor `environment/Dockerfile` 构建上下文兼容 | • `backend` (`str`, 默认 `"docker"`)：Harbor 后端类型，如 `docker`、`modal`、`daytona`、`e2b`、`kata`<br>• `max_concurrent_acquires` (`int \| null`, 默认 `null`)：并发冷启动/构建限流信号量（防瞬时容器创建打爆 Docker / 云 API）<br>• `trials_dir` (`str \| null`, 默认系统临时目录)：Harbor 临时 `TrialPaths` 挂载根目录（`release()` 时自动清理）<br>• `backend_kwargs` (`dict`, 默认 `{}`)：透传给 Harbor `EnvironmentFactory.create_environment` 的附加参数（如 `extra_docker_compose`） |
 | `warm_pool` | `WarmPoolSandboxProvider`（连接 `WarmPoolBroker`） | **大规模多轮容器训练**（提前按镜像预热容器，秒级分配 + 背压 + 租约回收） | • `endpoint` (`str`, **必填**)：`WarmPoolBroker` HTTP 地址<br>• `timeout_s` (`float`, 默认 `60.0`)：基础 HTTP 超时（长耗时 `exec`/`acquire` 自动按 `max(timeout_s, req_timeout + 10s)` 延展） |
 | `k8s` | `K8sSandboxProvider`（直接操作 Kubernetes Pod） | 自建 K8s 集群强隔离生产环境（需先 `kubectl apply -f examples/recipes/k8s_sandbox_network_policy.yaml` 部署匹配 `lego-rl.io/network-mode` 标签的 `NetworkPolicy`） | • `namespace` (`str`, 默认 `"lego-rl-sandboxes"`)：K8s 命名空间<br>• `runtime_class_name` (`str`, 默认 `"gvisor"`)：容器运行时隔离层（`gvisor` / `kata`）<br>• `node_selector` (`dict[str, str]`, 默认 `{"lego-rl.io/pool": "cpu-sandbox"}`)：物理隔离 CPU 沙箱节点选择器（单池测试集群可显式设为 `{}` 关闭）<br>• `in_cluster` (`bool`, 默认 `false`)：在集群内 Pod 运行时设为 `true`，本地 kubeconfig 设为 `false` |
 
@@ -155,20 +126,24 @@ lego_rl:
 | `verify_timeout_s` | `float` | `120.0` | `env.verify()` 最终打分超时秒数。 |
 | `episode_timeout_s` | `float` | `300.0` | 整条 episode 的总软超时秒数。到点后会立即停止继续交互，直接进入 `verify()` 结算当前成果（不误判为 `INFRA_ERROR`）。 |
 | `infra_error_retries` | `int` | `2` | 初始批量分配、单条轨迹和组级评分各自遇到基础设施故障时的最大重试次数。耗尽后将缺失评分计入基础设施错误，排除在平均奖励之外。 |
-| `infra_retry_backoff_s` | `float` | `0.5`（纯 Python 直调 `RolloutConfig()` 默认 `0.0`） | `INFRA_ERROR` 指数退避重试的基础等待秒数。 |
+| `infra_retry_backoff_s` | `float` | 独立评测 `0.0`，verl 适配器 `0.5` | `INFRA_ERROR` 指数退避重试的基础等待秒数。 |
 | `retry_after_first_turn` | `bool` | `true` | 是否在策略已采样至少 1 轮后仍对中途 `INFRA_ERROR` 重试。在容器/终端环境（如 Harbor / Terminal-Bench）建议设为 `false`：仅对**首轮前**沙箱启动/镜像拉取失败无偏重试，而对模型行动后引发的容器崩溃直接剔除（配合 `min_group_size`），避免引入 GRPO 组内正向采样偏置（Selection Bias）。 |
 | `max_staleness` | `int \| null` | `null`（关闭） | 异步训练陈旧度过滤上限：若轨迹采样时的 `policy_version` 落后当前步数超过该阈值，则自动过滤丢弃。 |
-| `place_step_rewards` | `bool` | `false` | 奖励位置策略：默认 `false` 将 `verify().reward + sum(step_rewards)` 汇总放在 `rm_scores[-1]`；设为 `true` 时按 `TurnSpan` 将每轮 `step_reward` 放在对应轮末位 token，终态残差放在最后一段子轨迹末位。 |
+| `max_prompt_tokens` | 正整数或 null | `null` | 单轮输入预算。默认 UTF-8 构建器按字节计算。 |
+| `prompt_truncation` | `left`、`right`、`error` | `left` | 超限时从左、右裁剪，或报告错误。 |
+| `max_response_tokens` | 正整数或 null | `null` | 限制回答长度。采样请求本身的限制由策略端决定。 |
+| `sampling_params` | 映射 | `{}` | 传给策略客户端。可直接设置 `temperature`、`top_p`、`top_k`。是否支持取决于客户端。 |
+| `place_step_rewards`（仅 verl） | `bool` | `false` | 奖励位置策略：默认 `false` 将 `verify().reward + sum(step_rewards)` 汇总放在 `rm_scores[-1]`；设为 `true` 时按 `TurnSpan` 将每轮 `step_reward` 放在对应轮末位 token，终态残差放在最后一段子轨迹末位。 |
 
 > **自动继承的上游 `verl` 参数与验证集覆盖**：
 > - `actor_rollout_ref.rollout.prompt_length`（回退 `data.max_prompt_length`）与 `data.truncation`（`left` \| `right` \| `error`）自动映射为 `max_prompt_tokens` 与 `prompt_truncation`；
 > - `actor_rollout_ref.rollout.response_length`（回退 `data.max_response_length`）自动映射为 `max_response_tokens` 与 `TrajectoryPacker` 截断上限；
 > - `actor_rollout_ref.model.model_type` / `custom_chat_template` 与 `data.apply_chat_template_kwargs` 自动透传至 `VerlContinuousTokenBuilder`；
-> - 当 `verl` 进入验证阶段（`validate=True`）或样本携带 `__do_sample__=False` 时，自动切换贪心采样（`temperature=0.0, top_p=1.0, top_k=-1`），验证集使用 `actor_rollout_ref.rollout.val_kwargs` 且不采集 `topk_log_probs`。
+> - 验证阶段使用 `val_kwargs`。样本显式指定 `__do_sample__=False` 时覆盖为贪心采样。
 
 ---
 
-### 2.5 元数据与侧车配置：`lego_rl.provenance`
+### 2.5 仅 verl 适配器使用的元数据与侧车配置：`lego_rl.provenance`
 
 | 参数 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -219,12 +194,12 @@ uv run lego-rl check-data examples/environments/python_bugfix/data/example.jsonl
 - 省略位置参数 `files` 时，自动从 `--config` 的 `data.train_files` 与 `data.val_files` 读取数据路径；
 - `-c / --config`：指定 YAML/JSON 配置；`-s / --set KEY=VALUE`（可重复，亦支持直接在位置参数写 `+key=val`）注入 Hydra 风格覆盖；
 - `--dry-run-reset N`：每个域抽样执行真实 `env.reset()` + `close()` 的样本数（默认 `1`，传 `0` 关闭干跑）；
-- `--max-rows N`：限制每个文件最多扫描的行数（超大 Parquet 秒级抽检）；
+- `--max-rows N`：限制每个文件最多扫描的行数（当前 Parquet 路径会先加载整表）；
 - `--json`：输出机器可读的 JSON 校验报告（适合接入 CI）；`uv run lego-rl --version` 打印版本号。
 
 ### 3.2 Parquet 列映射契约与单样本 `SandboxSpec` 字段
 
-`verl` 读取 `data.train_files` / `data.val_files`（Parquet 格式）后，[`prompt_dict_to_task_spec`](../../src/lego_rl/adapters/verl/manager.py) 会按以下字段自动转换成 `TaskSpec`：
+`verl` 读取 `data.train_files` / `data.val_files`（Parquet 格式）后，[`prompt_dict_to_task_spec`](../../src/lego_rl/adapters/verl/dataset.py) 会按以下字段自动转换成 `TaskSpec`：
 
 | Parquet 列名 | 必填 | 格式示例 | 映射到 `TaskSpec` 的含义 |
 | :--- | :---: | :--- | :--- |
@@ -252,20 +227,3 @@ uv run lego-rl check-data examples/environments/python_bugfix/data/example.jsonl
 | `transfer_queue.enable=true` | 启用原生轨迹交付 |
 
 预检检查数据和对接开关。算法选择、损失配置和训练参数校验由[上游 verl](https://github.com/verl-project/verl)负责。
-
----
-
-## 5. 外部 Agent Harness 训练支持（已全链路打通）
-
-如果你的真实场景是把 **OpenHands / SWE-agent / Claude Code / Codex CLI / 自定义 OpenAI SDK Agent** 接进 RL 训练，现在已通过以下三层实现**完整端到端接入**：
-
-1. **[`LocalHarnessProxy`](../../src/lego_rl/bridge/harness_proxy.py)**（Worker 本机回环代理）：
-   - 支持 URL 级零改造路由 `POST /sessions/{sid}/v1/chat/completions` 与 `/sessions/{sid}/v1/models`（只需给外部 Agent 设 `OPENAI_BASE_URL=http://127.0.0.1:<port>/sessions/{sid}/v1`，无需自定义 Header），同时也兼容 `POST /v1/chat/completions` + `X-Lego-Session-Id` 请求头（或 JSON 顶层 `session_id` / `extra_body.session_id`）；
-   - 原生支持 SSE 流式响应（`stream: true`）与非流式响应；
-   - 支持 `enforce_sampling_params=True`，强制以训练侧 `temperature` / `top_p` / `topk_log_probs` 覆盖外部 Harness 的贪心默认值，保障 GRPO 多样性与 Score Centering；
-   - 按语义规范化比对消息前缀（容忍 `content: null/""`、`tool_calls.index`、JSON 空白差异），避免误切 `SubTrajectory`，仅在真正 Context Compaction / 改写历史时切分。
-2. **[`AgentHarness` / `SandboxedAgentHarness` / `SubprocessAgentHarness`](../../src/lego_rl/bridge/harness_runner.py)**：
-   - `SandboxedAgentHarness` 自动管理沙箱 `acquire/prepare/release` 并衔接策略无关的 `CleanRoomVerifier`（或任意自定义 `Verifier`）防作弊打分；
-   - `SubprocessAgentHarness` 直接拉起外部 CLI 进程，自动注入 `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL` / `LEGO_SESSION_ID` / `LEGO_SANDBOX_ID`，超时或被早停取消时自动强杀子进程。
-3. **`verl` V1 一键配置（`lego_rl.environment.type: harness`）**：
-   - 自动复用 `GroupRolloutCoordinator` 全套组调度、Partial-Group Fallback、超采早停、`INFRA_ERROR` 重试与 `TransferQueue` 多轮 `rollout_topk_*` / `routed_experts` 透传。完整示范见 [`examples/environments/harness_coding/`](../../examples/environments/harness_coding/)。

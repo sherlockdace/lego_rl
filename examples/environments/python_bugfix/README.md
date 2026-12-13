@@ -1,6 +1,6 @@
 # `python_bugfix` — Clean-Room 防作弊 Python 代码修复环境
 
-本示例展示如何基于 `lego-rl` 的通用积木（`SandboxEnvironment` + 策略无关的 `CleanRoomVerifier`）构建一个**真实、生产级防作弊的多轮代码修复 RL 环境**，并无缝复用 `EvalRunner`、`RemoteEnvServer` 与 `verl` V1 适配器。
+本示例展示如何基于 `lego-rl` 的通用积木（`SandboxEnvironment` + 策略无关的 `CleanRoomVerifier`）构建一个**多轮代码修复环境**，并无缝复用 `EvalRunner`、`RemoteEnvServer` 与 `verl` V1 适配器。
 
 ---
 
@@ -18,7 +18,7 @@ Rollout 沙箱（不含隐藏测试）                 Clean-Room 验证沙箱�
                                             7. 运行 unittest -> 输出 reward (0.0 / 1.0)
 ```
 
-即使模型在 Rollout 沙箱中篡改 `tests/test_public.py`、伪造测试脚本或污染环境变量，由于**只有纯 `git diff` 补丁**会进入全新 Clean-Room 沙箱，隐藏测试评分依然 100% 不可篡改。
+干净工作区只接收通过路径检查的补丁。隐藏测试在交互结束后写入。补丁仍包含可执行代码，部署时需要隔离两套工作区。本地后端仅供可信样例使用。
 
 ---
 
@@ -28,6 +28,7 @@ Rollout 沙箱（不含隐藏测试）                 Clean-Room 验证沙箱�
 | :--- | :--- |
 | [`data/example.jsonl`](data/example.jsonl) | 3 条真实 Python Bug 修复任务：`bugfix-lru-cache-ttl`、`bugfix-semver-sorter`、`bugfix-rate-limiter` |
 | [`env.py`](env.py) | `load_tasks()`、`create_env()`、`create_remote_server()` 以及 `--mode eval` / `--mode serve` CLI |
+| [`configs/eval.yaml`](configs/eval.yaml) | 独立评测与数据预检配置 |
 | [`configs/verl_grpo.yaml`](configs/verl_grpo.yaml) | 接入上游 `verl` V1 GRPO 的参考配置（支持 `local` / `harbor` / `warm_pool` / `k8s` 一键切换） |
 | [`test_env.py`](test_env.py) | 纯 CPU 单元测试：正向修复拿分、未修复 0 分、篡改测试/沙箱投毒防作弊验证、`RemoteEnvServer` 端到端 |
 
