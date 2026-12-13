@@ -13,6 +13,7 @@ Verifies exact ``verl 0.11.0.dev`` integration contracts without requiring
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -852,3 +853,30 @@ async def test_unknown_domain_fails_before_sampling() -> None:
         assert not client.calls
     finally:
         await worker.aclose()
+
+
+async def test_completed_worker_failure_reaches_manager() -> None:
+    """Report an early queue failure even after the task has left the in-flight set."""
+    failed = asyncio.Event()
+
+    class BrokenQueue(InMemoryTransferQueueBackend):
+        async def async_kv_put(self, **kwargs):
+            """Signal failure before publishing the status fields in kwargs."""
+            failed.set()
+            raise ConnectionError("queue offline")
+
+    tokenizer = SimpleUTF8TokenBuilder()
+    worker = LegoRolloutWorker(
+        policy_client=VerlPolicyClient(_FakeLLMServerClient(tokenizer), tokenizer),
+        tokenizer=tokenizer,
+        tq_backend=BrokenQueue(),
+        rollout_config=RolloutConfig(group_size=1),
+        default_group_builder=DefaultEnvGroupBuilder(_SimpleMathEnv),
+    )
+    manager = LegoAgentLoopManager(workers=[worker])
+    manager.generate_sequences([{"uid": "q1", "prompt": "6+6"}])
+    await asyncio.wait_for(failed.wait(), timeout=2)
+    await asyncio.sleep(0)
+    with pytest.raises(ConnectionError, match="queue offline"):
+        await manager.wait_all()
+    await manager.aclose()

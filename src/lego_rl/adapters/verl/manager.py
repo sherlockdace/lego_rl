@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Future
 from typing import Any
 
@@ -99,6 +99,50 @@ def _extract_prompt_items(batch: Any) -> tuple[list[dict[str, Any]], bool]:
     return items, validate
 
 
+class _BackgroundTasks:
+    """Release finished tasks promptly and retain only the first unreported failure."""
+
+    def __init__(self) -> None:
+        """Start with no pending tasks or failures."""
+        self.pending: set[asyncio.Task[Any]] = set()
+        self._error: BaseException | None = None
+
+    def track(self, task: asyncio.Task[Any]) -> None:
+        """Take ownership of task until its result has been observed."""
+        self.pending.add(task)
+        task.add_done_callback(self._finished)
+
+    def _finished(self, task: asyncio.Task[Any]) -> None:
+        """Remove task and remember its exception even when no caller is waiting."""
+        self.pending.discard(task)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            logger.error("Background rollout task failed", exc_info=error)
+            if self._error is None:
+                self._error = error
+
+    def raise_if_failed(self) -> None:
+        """Surface the first outstanding failure once to the caller."""
+        if self._error is not None:
+            error, self._error = self._error, None
+            raise error
+
+    async def wait_all(self) -> None:
+        """Drain outstanding work before reporting an earlier or in-flight failure."""
+        if self.pending:
+            await asyncio.gather(*self.pending, return_exceptions=True)
+        self.raise_if_failed()
+
+
+async def _drain(calls: Sequence[Awaitable[Any]]) -> None:
+    """Wait for all worker calls to settle before propagating a failure."""
+    for result in await asyncio.gather(*calls, return_exceptions=True):
+        if isinstance(result, BaseException):
+            raise result
+
+
 class LegoRolloutWorker:
     """Async rollout worker driving ``GroupRolloutCoordinator`` and writing to TransferQueue."""
 
@@ -155,30 +199,32 @@ class LegoRolloutWorker:
         self._converter = converter or VerlTrajectoryConverter()
         self._include_non_trainable = include_non_trainable
         self._task_spec_converter = task_spec_converter
-        self.background_tasks: set[asyncio.Task[Any]] = set()
+        self._rollouts = _BackgroundTasks()
+        self.background_tasks = self._rollouts.pending
 
     async def generate_sequences(self, batch: Any) -> None:
-        """Spawn non-blocking background group rollouts for every prompt in ``batch``."""
+        """Report earlier failures, then schedule one background rollout per prompt in batch."""
+        self._rollouts.raise_if_failed()
         items, validate = _extract_prompt_items(batch)
         partition_id = "val" if validate else "train"
         for prompt in items:
             task = asyncio.create_task(self._run_prompt_group(prompt, partition_id=partition_id))
-            self.background_tasks.add(task)
-            task.add_done_callback(self.background_tasks.discard)
+            self._rollouts.track(task)
 
     async def wait_all(self) -> None:
-        """Await all in-flight background prompt-group tasks."""
-        if self.background_tasks:
-            await asyncio.gather(*list(self.background_tasks))
+        """Wait for all submitted prompt groups and report unhandled failures."""
+        await self._rollouts.wait_all()
 
     async def aclose(self) -> None:
         """Drain rollouts, close the coordinator and release owned environment resources."""
         try:
             await self.wait_all()
-            await self._coordinator.aclose()
         finally:
-            if self._owns_env_registry and self._registry is not None:
-                await self._registry.aclose()
+            try:
+                await self._coordinator.aclose()
+            finally:
+                if self._owns_env_registry and self._registry is not None:
+                    await self._registry.aclose()
 
     async def _run_prompt_group(self, prompt: dict[str, Any], *, partition_id: str) -> None:
         """Roll out prompt and publish its group or failure status to partition_id."""
@@ -372,7 +418,7 @@ class LegoAgentLoopManager:
         self.reward_loop_worker_handles = reward_loop_worker_handles
         self.workers: list[Any] = list(workers or [])
         self._next_worker = 0
-        self._dispatch_tasks: set[asyncio.Task[Any]] = set()
+        self._dispatch_tasks = _BackgroundTasks()
         self._remote_dispatches: set[Future[Any]] = set()
 
     @classmethod
@@ -426,7 +472,7 @@ class LegoAgentLoopManager:
         return [items[i::num_workers] for i in range(min(num_workers, len(items)))]
 
     def generate_sequences(self, prompts: Any) -> None:
-        """Submit prompts round-robin. Surface Ray dispatch errors on the next submission or wait_all."""
+        """Submit prompts round-robin and surface dispatch errors on the next submission or wait_all."""
         if not self.workers:
             raise RuntimeError("LegoAgentLoopManager has no configured workers.")
 
@@ -453,11 +499,10 @@ class LegoAgentLoopManager:
             return
 
         # Local in-process mode: schedule onto the active asyncio loop without blocking.
+        self._dispatch_tasks.raise_if_failed()
         loop = asyncio.get_running_loop()
         for worker, chunk in pairs:
-            task = loop.create_task(worker.generate_sequences(chunk))
-            self._dispatch_tasks.add(task)
-            task.add_done_callback(self._dispatch_tasks.discard)
+            self._dispatch_tasks.track(loop.create_task(worker.generate_sequences(chunk)))
 
     async def _call_workers(self, method: str) -> None:
         """Await a no-argument lifecycle method on each supporting local or Ray worker."""
@@ -466,16 +511,17 @@ class LegoAgentLoopManager:
             callback = getattr(worker, method, None)
             if callback is not None:
                 calls.append(callback.remote() if hasattr(callback, "remote") else callback())
-        await asyncio.gather(*calls)
+        await _drain(calls)
 
     async def wait_all(self) -> None:
         """Await submitted dispatches before draining local or Ray workers."""
-        if self._remote_dispatches:
-            pending, self._remote_dispatches = self._remote_dispatches, set()
-            await asyncio.gather(*(asyncio.wrap_future(future) for future in pending))
-        if self._dispatch_tasks:
-            await asyncio.gather(*list(self._dispatch_tasks))
-        await self._call_workers("wait_all")
+        try:
+            if self._remote_dispatches:
+                pending, self._remote_dispatches = self._remote_dispatches, set()
+                await _drain([asyncio.wrap_future(future) for future in pending])
+            await self._dispatch_tasks.wait_all()
+        finally:
+            await self._call_workers("wait_all")
 
     async def aclose(self) -> None:
         """Close workers even when a previous dispatch reports an error."""
