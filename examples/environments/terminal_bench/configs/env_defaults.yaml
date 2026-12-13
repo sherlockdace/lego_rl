@@ -8,6 +8,8 @@ task_loading:
   # Inline `tests/` as base64 in TaskSpec only up to 256 KiB; larger fixture trees
   # (e.g. `tests/repo_overlay/`) stay on disk via `tests_dir` to avoid Parquet bloat.
   inline_tests_max_bytes: 262144
+  # Sandbox lifetime in seconds, covering setup, interaction and post-rollout verification.
+  lease_ttl_s: 1800.0
   default_cpus: 1.0
   default_memory_mb: 2048
   default_disk_mb: 4096

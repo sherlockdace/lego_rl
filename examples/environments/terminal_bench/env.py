@@ -93,7 +93,13 @@ class HarborTaskAdapter:
         test_command: str | None = None,
         inline_tests_max_bytes: int | None = int(_TASK_CFG.get("inline_tests_max_bytes", 262_144)),
         respect_task_network: bool = bool(_TASK_CFG.get("respect_task_network", False)),
+        lease_ttl_s: float = float(_TASK_CFG["lease_ttl_s"]),
     ) -> TaskSpec:
+        """Read task_dir into a TaskSpec for domain with a fixed lease_ttl_s in seconds.
+
+        Override test_command or inline_tests_max_bytes (None inlines all tests).
+        Enable respect_task_network to honor the task's network settings.
+        """
         root = Path(task_dir)
         instruction_path = root / "instruction.md"
         if not instruction_path.exists():
@@ -127,6 +133,7 @@ class HarborTaskAdapter:
                 env_cfg.get("storage_mb", env_cfg.get("storage")),
                 int(_TASK_CFG.get("default_disk_mb", 4096)),
             ),
+            lease_ttl_s=lease_ttl_s,
             network_mode=_resolve_network_mode(env_cfg, respect=respect_task_network),
             labels={"task_id": task_id},
         )

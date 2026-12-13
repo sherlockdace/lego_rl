@@ -14,6 +14,7 @@ from lego_rl.sandbox import LocalSubprocessSandboxProvider
 
 @pytest.mark.asyncio
 async def test_terminal_bench_post_rollout_injection_and_none_padding(tmp_path: Path) -> None:
+    """Run a long task under tmp_path and inject the hidden test only at verification."""
     task_dir = tmp_path / "sample-task"
     (task_dir / "tests").mkdir(parents=True)
     (task_dir / "instruction.md").write_text("Write 'ok-42' to answer.txt.", encoding="utf-8")
@@ -26,11 +27,13 @@ async def test_terminal_bench_post_rollout_injection_and_none_padding(tmp_path: 
     # Simulate PyArrow/Parquet None-padded union struct key alongside real hidden test
     task.ground_truth["hidden_tests"]["tests/unused_other_row.sh"] = None
 
-    provider = LocalSubprocessSandboxProvider(base_dir=tmp_path / "sbx")
+    now = [100.0]
+    provider = LocalSubprocessSandboxProvider(base_dir=tmp_path / "sbx", clock=lambda: now[0])
     env = create_env(provider)
     _, tools = await env.reset(task)
     assert [t.name for t in tools] == ["bash"]
 
+    now[0] += 900
     # Hidden tests must NOT exist inside rollout sandbox during step()
     peek = await env.step(
         Action(

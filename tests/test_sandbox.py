@@ -285,6 +285,10 @@ async def test_k8s_large_download_and_failed_scheduling() -> None:
     with pytest.raises(KeyError):
         await k8s.upload_bytes(kh, "/workspace/late", big_blob)
 
+    await k8s.acquire(SandboxSpec())
+    await k8s.aclose()
+    await k8s.aclose()
+    assert len(set(deleted_pods)) == 2
     deleted_pods.clear()
     with pytest.raises(TimeoutError):
         await K8sSandboxProvider(backend=_MockK8sBackend(fail_wait=True)).acquire(SandboxSpec())
@@ -504,8 +508,10 @@ async def test_provider_isolation_contracts() -> None:
 
 
 async def test_warm_pool_matches_workspace_and_caps_lease(tmp_path: Path) -> None:
-    """Use a short-lived standby under tmp_path only for a matching workspace."""
-    broker = WarmPoolBroker(LocalSubprocessSandboxProvider(base_dir=tmp_path))
+    """Reserve enough lifetime for each borrower, using real workspaces under tmp_path."""
+    now = [100.0]
+    backing = LocalSubprocessSandboxProvider(base_dir=tmp_path, clock=lambda: now[0])
+    broker = WarmPoolBroker(backing, clock=lambda: now[0])
     try:
         spec = SandboxSpec(lease_ttl_s=30)
         assert await broker.prewarm_image("local", base_spec=spec) == 1
@@ -514,13 +520,23 @@ async def test_warm_pool_matches_workspace_and_caps_lease(tmp_path: Path) -> Non
             different = await client.acquire(SandboxSpec(labels={"team": "another"}))
             await client.release(different, dirty=True)
             assert broker.metrics.warm_pool_misses == 1
+            now[0] += 25
             handle = await client.acquire(SandboxSpec(lease_ttl_s=600))
+            assert broker.metrics.warm_pool_misses == 2
+            assert handle.lease_expires_at == now[0] + 600
+            short = await client.acquire(SandboxSpec(lease_ttl_s=4))
             assert broker.metrics.warm_pool_hits == 1
-            entry = broker._active[handle.sandbox_id]
-            assert handle.lease_expires_at == entry.backend_handle.lease_expires_at
-            await client.exec(handle, "true")
-            assert entry.expires_at <= entry.backend_handle.lease_expires_at
-            await client.release(handle, dirty=True)
+            assert short.lease_expires_at == now[0] + 4
+            await client.release(short)
+            now[0] += 10
+            assert (await client.exec(handle, "true")).exit_code == 0
+            await client.release(handle)
+            await broker.prewarm_image("local")
+            now[0] += 595
+            fresh = await client.acquire(SandboxSpec())
+            assert broker.metrics.warm_pool_hits == 2
+            assert fresh.lease_expires_at == now[0] + 600
+            await client.release(fresh)
     finally:
         await broker.shutdown()
 

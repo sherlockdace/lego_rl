@@ -162,7 +162,7 @@ class WarmPoolBroker:
         *,
         base_spec: SandboxSpec | None = None,
     ) -> int:
-        """Pre-provision standby sandboxes for ``image`` up to ``count`` concurrently."""
+        """Warm image up to count instances. An explicit base_spec sets the backend's full lifetime."""
         pool = self._warm_pools.setdefault(image, deque())
         needed = max(0, count - len(pool))
         if needed == 0:
@@ -170,7 +170,8 @@ class WarmPoolBroker:
         spec = (
             base_spec.model_copy(update={"image": image})
             if base_spec is not None
-            else SandboxSpec(image=image, network_mode="none")
+            # Budget one default lease for standby time and one for the borrower.
+            else SandboxSpec(image=image, lease_ttl_s=2 * SandboxSpec().lease_ttl_s)
         )
         sem = asyncio.Semaphore(self._prewarm_concurrency)
 
@@ -215,29 +216,17 @@ class WarmPoolBroker:
             and warm_spec.env_vars == req_spec.env_vars
         )
 
-    async def _pop_compatible_warm(self, req_spec: SandboxSpec) -> SandboxHandle | None:
+    def _pop_compatible_warm(self, req_spec: SandboxSpec) -> SandboxHandle | None:
+        """Take a matching standby covering the entire req_spec lease, or return None."""
         pool = self._warm_pools.get(req_spec.image)
         if not pool:
             return None
-        now = self._clock()
-        expired_handles: list[SandboxHandle] = []
-        chosen: SandboxHandle | None = None
-        kept: deque[tuple[SandboxHandle, SandboxSpec]] = deque()
-        while pool:
-            handle, warm_spec = pool.popleft()
-            if handle.lease_expires_at <= now:
-                expired_handles.append(handle)
-            elif chosen is None and self._is_warm_spec_compatible(warm_spec, req_spec):
-                chosen = handle
-            else:
-                kept.append((handle, warm_spec))
-        self._warm_pools[req_spec.image] = kept
-        for stale in expired_handles:
-            try:
-                await self._backend.release(stale, dirty=True)
-            except Exception:
-                logger.exception("Error releasing expired warm standby sandbox '%s'", stale.sandbox_id)
-        return chosen
+        deadline = self._clock() + req_spec.lease_ttl_s
+        for index, (handle, spec) in enumerate(pool):
+            if handle.lease_expires_at >= deadline and self._is_warm_spec_compatible(spec, req_spec):
+                del pool[index]
+                return handle
+        return None
 
     async def _release_entry_unlocked(self, entry: _LeasedSandbox, *, dirty: bool) -> None:
         if entry.released:
@@ -366,6 +355,7 @@ class WarmPoolBroker:
 
         @app.post("/v1/sandboxes/acquire", response_model=SandboxHandle)
         async def acquire(req: AcquireSandboxRequest) -> SandboxHandle:
+            """Lease a compatible sandbox for req or create one when standby lifetime is insufficient."""
             await self.reap_expired()
             if len(self._active) + self._inflight_acquires >= self._max_active:
                 self.metrics.infra_errors += 1
@@ -378,7 +368,7 @@ class WarmPoolBroker:
             self._inflight_acquires += 1
             start = time.monotonic()
             try:
-                warm_handle = await self._pop_compatible_warm(req.spec)
+                warm_handle = self._pop_compatible_warm(req.spec)
                 if warm_handle is not None:
                     backend_handle = warm_handle
                     self.metrics.warm_pool_hits += 1

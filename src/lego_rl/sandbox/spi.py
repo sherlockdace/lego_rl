@@ -361,3 +361,8 @@ class LocalSubprocessSandboxProvider(SandboxProvider):
         for handle in expired:
             await self.release(handle)
         return len(expired)
+
+    async def aclose(self) -> None:
+        """Release all remaining workspaces on provider shutdown, including expired leases."""
+        for lease in list(self._entries.values()):
+            await self.release(lease.handle)

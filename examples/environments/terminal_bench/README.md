@@ -2,6 +2,10 @@
 
 基于 `lego_rl.sandbox.SandboxEnvironment` 与 **Post-Rollout Test Injection（结束后注入隐藏测试）** 组装的官方 **Harbor / Terminal-Bench 2.0** 格式环境示例。
 
+## 沙箱租期
+
+`HarborTaskAdapter` 默认把 1800 秒写入任务的 `sandbox_spec.lease_ttl_s`，覆盖示例中的准备、交互和判分时间。沙箱操作不会延长租期。需要更长时间时，可用 `HarborTaskAdapter.load_dataset(path, lease_ttl_s=3600)`。已导出的数据保留原租期，请重新导出或更新该字段。
+
 ## 核心特性
 
 1. **完整兼容官方 Harbor 任务目录规范（`HarborTaskAdapter`）**：

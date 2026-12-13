@@ -20,6 +20,7 @@ import shlex
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import AsyncExitStack
 from typing import Any, Protocol
 
 from lego_rl.sandbox.spi import (
@@ -446,3 +447,9 @@ class K8sSandboxProvider(SandboxProvider):
         if existed is not None:
             backend = await self._get_backend()
             await backend.delete_pod(self._namespace, handle.sandbox_id)
+
+    async def aclose(self) -> None:
+        """Release all remaining pods on provider shutdown, including expired leases."""
+        async with AsyncExitStack() as cleanup:
+            for lease in self._leases.values():
+                cleanup.push_async_callback(self.release, lease.handle)
