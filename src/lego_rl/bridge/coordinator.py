@@ -13,13 +13,20 @@ import uuid
 from collections.abc import Iterable
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from lego_rl.bridge.episode import ContextCompactor, EpisodeRunConfig, EpisodeRunner
 from lego_rl.bridge.policy_client import AbstractPolicyClient, ToolParser
 from lego_rl.bridge.rollout_logger import RolloutJsonlLogger
 from lego_rl.bridge.token_builder import ConversationTokenBuilder, TokenizerProtocol
-from lego_rl.env.protocol import EnvGroupBuilder, Environment, RewardResult, TaskSpec, TrajectorySummary
+from lego_rl.env.protocol import (
+    EnvGroupBuilder,
+    Environment,
+    RewardResult,
+    TaskSpec,
+    TrajectorySummary,
+    VerifyStatus,
+)
 from lego_rl.env.verifier import aggregate_metrics
 from lego_rl.provenance.records import (
     Trajectory,
@@ -35,11 +42,13 @@ _EpisodeOutcome = tuple[Trajectory, TrajectorySummary, RewardResult | None]
 class RolloutConfig(BaseModel):
     """Configuration governing group rollout concurrency, timeouts, and retries."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     group_size: int = Field(default=8, gt=0)
     oversample_size: int | None = None
     min_group_size: int | None = None
     baseline_probe_count: int = Field(default=0, ge=0)
-    max_turns: int = 16
+    max_turns: int = Field(default=16, gt=0)
     reset_timeout_s: float = Field(default=60.0, gt=0)
     step_timeout_s: float = Field(default=30.0, gt=0)
     verify_timeout_s: float = Field(default=120.0, gt=0)
@@ -109,6 +118,61 @@ class GroupRolloutResult(BaseModel):
     infra_error_details: list[str] = Field(default_factory=list)
 
 
+async def _score_group(
+    task: TaskSpec,
+    builder: EnvGroupBuilder,
+    outcomes: list[_EpisodeOutcome],
+    config: RolloutConfig,
+) -> list[_EpisodeOutcome]:
+    """Apply builder's group judge to task and return outcomes with updated scores.
+
+    Retry the same group under config's verification timeout and retry policy.
+    Update trajectories in place and mark unavailable scores as infrastructure errors.
+    """
+    if not outcomes:
+        return []
+    results = [r for _, _, r in outcomes if r is not None]
+    summaries = [summary for _, summary, _ in outcomes]
+    retries = config.infra_error_retries if config.retry_after_first_turn else 0
+    detail = ""
+    scores: list[RewardResult | None] = []
+    for attempt in range(retries + 1):
+        if attempt and config.infra_retry_backoff_s:
+            await asyncio.sleep(config.infra_retry_backoff_s * 2 ** (attempt - 1))
+        try:
+            async with asyncio.timeout(config.verify_timeout_s):
+                adjusted = await builder.compute_group_rewards(task, results, summaries)
+            if len(adjusted) != len(outcomes) or not all(isinstance(r, RewardResult) for r in adjusted):
+                raise ValueError("compute_group_rewards must return one RewardResult per trajectory")
+            scores = list(adjusted)
+            if all(r.status == VerifyStatus.OK for r in adjusted):
+                break
+        except Exception as exc:  # noqa: BLE001 - isolate third-party group judges
+            if attempt < retries:
+                continue
+            detail = f"Group judge failed: {type(exc).__name__}: {exc}"
+            scores = [None] * len(outcomes)
+
+    scored: list[_EpisodeOutcome] = []
+    for (traj, summary, _), score in zip(outcomes, scores, strict=True):
+        if score is None or score.status != VerifyStatus.OK:
+            traj.meta.status = TrajectoryStatus.INFRA_ERROR
+            traj.meta.error_detail = (
+                detail if score is None else f"Group judge returned {score.status.value}: {score.diagnostics}"
+            )
+            traj.reward = traj.success = None
+            traj.reward_components = {}
+            traj.diagnostics = dict(score.diagnostics) if score is not None else {}
+            scored.append((traj, summary, None))
+        else:
+            traj.reward = score.reward + traj.total_step_reward
+            traj.reward_components = dict(score.components)
+            traj.success = score.success
+            traj.diagnostics = dict(score.diagnostics)
+            scored.append((traj, summary, score))
+    return scored
+
+
 class GroupRolloutCoordinator:
     """Schedules concurrent episode coroutines for a ``TaskSpec`` group."""
 
@@ -146,7 +210,11 @@ class GroupRolloutCoordinator:
         current_step: int | None = None,
         partition: str = "train",
     ) -> GroupRolloutResult:
-        """Execute a rollout group concurrently using ``asyncio`` coroutines."""
+        """Run task with group_builder under config and return a filtered GroupRolloutResult.
+
+        group_id identifies the group (generated if absent), current_step enables
+        staleness checks, and partition labels debug logs. Releases discarded records.
+        """
         gid = group_id or f"grp-{task.task_id}-{uuid.uuid4().hex[:8]}"
         ep_cfg = config.to_episode_config()
 
@@ -202,21 +270,27 @@ class GroupRolloutCoordinator:
             for i, env in enumerate(probe_envs)
         ]
 
-        failed_outcomes: list[_EpisodeOutcome] = []
         try:
             (
                 completed_primary,
-                primary_failed,
-                dropped_infra,
+                failed_outcomes,
                 dropped_stale,
                 cancelled,
-                infra_details,
             ) = await self._collect_primary(
                 primary_tasks,
                 config=config,
                 current_step=current_step,
             )
-            failed_outcomes.extend(primary_failed)
+
+            scored = await _score_group(task, group_builder, completed_primary, config)
+            completed_primary = []
+            for outcome in scored:
+                traj = outcome[0]
+                if traj.meta.status == TrajectoryStatus.INFRA_ERROR:
+                    await self._runner.cleanup_provenance(traj)
+                    failed_outcomes.append(outcome)
+                else:
+                    completed_primary.append(outcome)
 
             is_valid_group = len(completed_primary) >= config.effective_min_group_size
             completed_probes: list[_EpisodeOutcome] = []
@@ -230,33 +304,20 @@ class GroupRolloutCoordinator:
                             outcome, config=config, current_step=current_step
                         )
                         if verdict == "infra":
-                            dropped_infra += 1
                             failed_outcomes.append(outcome)
-                            detail = outcome[0].meta.error_detail
-                            if detail and detail not in infra_details and len(infra_details) < 5:
-                                infra_details.append(detail)
                         elif verdict == "stale":
                             dropped_stale += 1
                         else:
                             completed_probes.append(outcome)
-        finally:
-            lingering = [t for t in (*primary_tasks, *probe_tasks) if not t.done()]
-            if lingering:
-                await self._cancel_tasks(lingering)
+        except BaseException:
+            # A cancelled judge may already own completed primary and probe records.
+            await self._cancel_tasks([*primary_tasks, *probe_tasks])
+            raise
 
-        valid_pairs = [(t, s, r) for t, s, r in completed_primary if r is not None]
-        if valid_pairs:
-            adjusted = await group_builder.compute_group_rewards(
-                task,
-                [r for _, _, r in valid_pairs],
-                [s for _, s, _ in valid_pairs],
-            )
-            for (traj, _, _), adj in zip(valid_pairs, adjusted, strict=True):
-                # Preserve accumulated step_rewards alongside terminal/group-adjusted reward.
-                traj.reward = adj.reward + traj.total_step_reward
-                traj.reward_components = dict(adj.components)
-                traj.success = adj.success
-                traj.diagnostics = dict(adj.diagnostics)
+        dropped_infra = len(failed_outcomes)
+        infra_details = list(dict.fromkeys(
+            traj.meta.error_detail for traj, _, _ in failed_outcomes if traj.meta.error_detail
+        ))[:5]
 
         group_metrics = aggregate_metrics([r for _, _, r in completed_primary if r is not None])
         if cancelled > 0:
@@ -307,13 +368,16 @@ class GroupRolloutCoordinator:
         *,
         config: RolloutConfig,
         current_step: int | None,
-    ) -> tuple[list[_EpisodeOutcome], list[_EpisodeOutcome], int, int, int, list[str]]:
+    ) -> tuple[list[_EpisodeOutcome], list[_EpisodeOutcome], int, int]:
+        """Collect primary_tasks until config.group_size pass at current_step.
+
+        Return retained and failed outcomes plus stale and cancellation
+        counts. Cancel stragglers and release sidecar records for discarded runs.
+        """
         completed: list[_EpisodeOutcome] = []
         failed: list[_EpisodeOutcome] = []
-        dropped_infra = 0
         dropped_stale = 0
         cancelled = 0
-        infra_details: list[str] = []
 
         pending: set[asyncio.Task[_EpisodeOutcome]] = set(primary_tasks)
         while pending:
@@ -324,22 +388,21 @@ class GroupRolloutCoordinator:
                     outcome, config=config, current_step=current_step
                 )
                 if verdict == "infra":
-                    dropped_infra += 1
                     failed.append(outcome)
-                    detail = outcome[0].meta.error_detail
-                    if detail and detail not in infra_details and len(infra_details) < 5:
-                        infra_details.append(detail)
                 elif verdict == "stale":
                     dropped_stale += 1
-                else:
+                elif len(completed) < config.group_size:
                     completed.append(outcome)
+                else:
+                    # Several successes can arrive in the same asyncio.wait batch.
+                    await self._runner.cleanup_provenance(outcome[0])
 
             if len(completed) >= config.group_size and pending:
                 cancelled += await self._cancel_tasks(pending)
                 pending.clear()
                 break
 
-        return completed[: config.group_size], failed, dropped_infra, dropped_stale, cancelled, infra_details
+        return completed, failed, dropped_stale, cancelled
 
     async def _classify_outcome(
         self,

@@ -860,3 +860,64 @@ async def test_rollout_jsonl_logger_sampling_error_capture_and_token_stats(tmp_p
     assert ts["supervised_tokens"] > 0
     assert ts["masked_obs_tokens"] > 0
     assert ts["response_tokens"] == ts["supervised_tokens"] + ts["masked_obs_tokens"]
+
+
+@pytest.mark.parametrize("minimum", [1, 2])
+async def test_group_judge_excludes_failed_scores_and_rechecks_minimum(minimum: int) -> None:
+    """Check partial and invalid groups for each required valid count in minimum."""
+    from unittest.mock import AsyncMock
+
+    store = MemoryProvenanceStore()
+    client = MockPolicyClient(lambda req, t: MockTurnScript(text="done"), provenance_store=store)
+    coord = GroupRolloutCoordinator(client, SimpleUTF8TokenBuilder(), provenance_store=store)
+    builder = DefaultEnvGroupBuilder(_SimpleCalcEnv)
+    judge = AsyncMock(
+        return_value=[
+            RewardResult(reward=0.75, success=True, components={"quality": 0.75}),
+            RewardResult(reward=0, status=VerifyStatus.INFRA_ERROR, diagnostics={"error": "503"}),
+        ]
+    )
+    builder.compute_group_rewards = judge
+    result = await coord.run_group(
+        TaskSpec(task_id="pair", prompt=[{"role": "user", "content": "solve"}]),
+        builder,
+        RolloutConfig(group_size=2, min_group_size=minimum, record_stability_info=True, infra_error_retries=1),
+    )
+    assert result.dropped_infra_errors == 1
+    assert judge.await_count == 2
+    assert "503" in result.infra_error_details[0]
+    assert result.is_valid_group == (minimum == 1)
+    assert store.size == len(result.group.trajectories) == (1 if minimum == 1 else 0)
+    assert result.group.group_metrics["component/quality/mean"] == 0.75
+    if result.is_valid_group:
+        assert result.group.trainable_trajectories()[0].reward == 0.75
+
+
+async def test_group_judge_exception_respects_retry_policy() -> None:
+    """Verify a temporary judge failure can recover without resampling or leaking scores."""
+    from unittest.mock import AsyncMock
+
+    client = MockPolicyClient(lambda req, t: MockTurnScript(text="done"))
+    coord = GroupRolloutCoordinator(client, SimpleUTF8TokenBuilder())
+    builder = DefaultEnvGroupBuilder(_SimpleCalcEnv)
+    task = TaskSpec(task_id="retry", prompt=[{"role": "user", "content": "solve"}])
+    judge = AsyncMock(side_effect=[TimeoutError(), [RewardResult(reward=0.8)], TimeoutError()])
+    builder.compute_group_rewards = judge
+    recovered = await coord.run_group(task, builder, RolloutConfig(group_size=1, infra_error_retries=1))
+    assert recovered.group.trajectories[0].reward == 0.8
+    failed = await coord.run_group(task, builder, RolloutConfig(group_size=1, retry_after_first_turn=False))
+    assert not failed.is_valid_group and failed.dropped_infra_errors == 1
+    assert judge.await_count == 3
+
+
+async def test_simultaneous_oversamples_release_extra_provenance() -> None:
+    """Ensure only retained trajectories own sidecar entries after fast oversampling."""
+    store = MemoryProvenanceStore()
+    client = MockPolicyClient(lambda req, t: MockTurnScript(text="done"), provenance_store=store)
+    coord = GroupRolloutCoordinator(client, SimpleUTF8TokenBuilder(), provenance_store=store)
+    result = await coord.run_group(
+        TaskSpec(task_id="extra", prompt=[{"role": "user", "content": "solve"}]),
+        DefaultEnvGroupBuilder(_SimpleCalcEnv),
+        RolloutConfig(group_size=1, oversample_size=4, record_stability_info=True),
+    )
+    assert store.size == len(result.group.all_provenance_refs()) == 1

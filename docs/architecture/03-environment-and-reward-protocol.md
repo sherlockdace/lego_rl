@@ -120,6 +120,10 @@ class EnvGroupBuilder(ABC):
         return list(results)
 ```
 
+`compute_group_rewards` 按输入顺序为每条轨迹返回一个 `RewardResult`。组级评分每次调用受 `verify_timeout_s` 限制。发生异常、返回数量或类型不符、返回 `INFRA_ERROR` 或 `TIMEOUT` 时，调度器按 `infra_error_retries` 与指数退避策略重试整个组的评分，复用已有轨迹和摘要，不再采样。设置 `retry_after_first_turn=false` 会关闭组级重试。评分服务应支持幂等调用，并将输入视为只读。
+
+最终调用如有个别评分失败，调度器剔除对应轨迹，清理其侧车记录，并重新判断 `min_group_size`。若整次调用异常或返回结构不合法，则整组不可用。有效轨迹使用最终评分计算分项指标，训练奖励保留逐步奖励之和。
+
 ---
 
 ## 3. Remote Env Server 协议（类 NeMo-Gym `ResourcesServer`）
