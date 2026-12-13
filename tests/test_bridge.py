@@ -18,6 +18,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx
 import pytest
 
@@ -587,6 +588,7 @@ async def test_local_harness_proxy_loopback_server_lifecycle() -> None:
 
 
 async def test_sandboxed_and_subprocess_agent_harnesses(tmp_path: Path) -> None:
+    """Check sandbox retry and subprocess cleanup with work files under tmp_path."""
     attempts = {"count": 0}
 
     async def fake_agent(ctx: HarnessContext) -> None:
@@ -748,14 +750,14 @@ async def test_sandboxed_and_subprocess_agent_harnesses(tmp_path: Path) -> None:
             await hang_harness.run(
                 HarnessContext(task=_sample_coding_task(), base_url="http://h/sessions/s2/v1", session_id="s2")
             )
-        grandchild_pid = int(pid_file.read_text().strip())
+        grandchild_pid = int((await anyio.Path(pid_file).read_text()).strip())
         alive = True
-        proc_stat = Path(f"/proc/{grandchild_pid}/stat")
+        proc_stat = anyio.Path(f"/proc/{grandchild_pid}/stat")
         for _ in range(20):
             try:
                 os.kill(grandchild_pid, 0)
-                if proc_stat.exists():
-                    txt = proc_stat.read_text(encoding="utf-8", errors="ignore")
+                if await proc_stat.exists():
+                    txt = await proc_stat.read_text(encoding="utf-8", errors="ignore")
                     idx = txt.rfind(")")
                     if idx != -1 and txt[idx + 2 : idx + 3] == "Z":
                         alive = False
@@ -870,12 +872,11 @@ async def test_group_judge_excludes_failed_scores_and_rechecks_minimum(minimum: 
     client = MockPolicyClient(lambda req, t: MockTurnScript(text="done"), provenance_store=store)
     coord = GroupRolloutCoordinator(client, SimpleUTF8TokenBuilder(), provenance_store=store)
     builder = DefaultEnvGroupBuilder(_SimpleCalcEnv)
-    judge = AsyncMock(
-        return_value=[
-            RewardResult(reward=0.75, success=True, components={"quality": 0.75}),
-            RewardResult(reward=0, status=VerifyStatus.INFRA_ERROR, diagnostics={"error": "503"}),
-        ]
-    )
+    partial = [
+        RewardResult(reward=0.75, success=True, components={"quality": 0.75}),
+        RewardResult(reward=0, status=VerifyStatus.INFRA_ERROR, diagnostics={"error": "503"}),
+    ]
+    judge = AsyncMock(side_effect=[partial, TimeoutError()])
     builder.compute_group_rewards = judge
     result = await coord.run_group(
         TaskSpec(task_id="pair", prompt=[{"role": "user", "content": "solve"}]),

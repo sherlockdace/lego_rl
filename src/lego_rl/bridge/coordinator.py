@@ -140,7 +140,8 @@ async def _score_group(
     summaries = [summary for _, summary, _ in outcomes]
     retries = config.infra_error_retries if config.retry_after_first_turn else 0
     detail = ""
-    scores: list[RewardResult | None] = []
+    scores: list[RewardResult | None] = [None] * len(outcomes)
+    best_count = -1
     for attempt in range(retries + 1):
         if attempt and config.infra_retry_backoff_s:
             await asyncio.sleep(config.infra_retry_backoff_s * 2 ** (attempt - 1))
@@ -149,14 +150,15 @@ async def _score_group(
                 adjusted = await builder.compute_group_rewards(task, results, summaries)
             if len(adjusted) != len(outcomes) or not all(isinstance(r, RewardResult) for r in adjusted):
                 raise ValueError("compute_group_rewards must return one RewardResult per trajectory")
-            scores = list(adjusted)
-            if all(r.status == VerifyStatus.OK for r in adjusted):
+            # Relative scores must come from a single judge call.
+            valid_count = sum(r.status == VerifyStatus.OK for r in adjusted)
+            if valid_count >= best_count:
+                scores = list(adjusted)
+                best_count = valid_count
+            if valid_count == len(outcomes):
                 break
         except Exception as exc:  # noqa: BLE001 - isolate third-party group judges
-            if attempt < retries:
-                continue
             detail = f"Group judge failed: {type(exc).__name__}: {exc}"
-            scores = [None] * len(outcomes)
 
     scored: list[_EpisodeOutcome] = []
     for (traj, summary, _), score in zip(outcomes, scores, strict=True):
