@@ -91,10 +91,11 @@ async def test_eval_resolves_each_domain_without_training_config() -> None:
         await evaluate_from_config(lego, [*tasks, TaskSpec(task_id="x", domain="unknown", prompt=[])], client)
 
 
-async def test_eval_custom_converter_and_owned_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Use monkeypatch to track provider ownership across a custom conversion and evaluation."""
+async def test_eval_custom_converter_and_owned_cleanup(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Track a provider via monkeypatch in evaluation and preflight of data from tmp_path."""
     from unittest.mock import AsyncMock
 
+    from lego_rl.cli import check_datasets
     from lego_rl.sandbox import LocalSubprocessSandboxProvider, SandboxProvider
 
     provider = LocalSubprocessSandboxProvider()
@@ -116,6 +117,19 @@ async def test_eval_custom_converter_and_owned_cleanup(monkeypatch: pytest.Monke
     report = await evaluate_from_config(cfg, [{"id": "case_1", "question": "2+2?"}], policy)
     assert report.valid_groups == 1
     assert report.group_results[0].group.trajectories[0].meta.task_id == "case_1"
+    provider.aclose.assert_awaited_once()
+
+    # A later domain fails after the quiz's shared provider has been opened.
+    cfg["environments"] = {"bad": {"factory": f"{__name__}:missing_factory"}}
+    provider.aclose.reset_mock()
+    with pytest.raises(ValueError, match="bad"):
+        await evaluate_from_config(cfg, [], policy)
+    provider.aclose.assert_awaited_once()
+    provider.aclose.reset_mock()
+    path = tmp_path / "questions.jsonl"
+    path.write_text('{"id":"case_1","question":"2+2?"}', encoding="utf-8")
+    check = await check_datasets([path], config={"lego_rl": cfg})
+    assert [error.code for error in check.errors] == ["invalid_env_config"]
     provider.aclose.assert_awaited_once()
 
 

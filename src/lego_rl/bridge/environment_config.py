@@ -198,13 +198,16 @@ def _build_group_builder(env: Any, lego_cfg: Any, registry: EnvRegistry) -> EnvG
     return builder
 
 
-def build_env_registry_from_lego_config(lego_cfg: Any) -> tuple[EnvRegistry, str | None]:
+def build_env_registry_from_lego_config(
+    lego_cfg: Any, *, registry: EnvRegistry | None = None
+) -> tuple[EnvRegistry, str | None]:
     """Return the registry and explicit fallback domain for a lego_cfg mapping or Hydra node.
 
     A plural-only environment map requires an exact domain match.
 
-    Raises ValueError for invalid environment definitions. Call registry.aclose()
-    after the last rollout to close configured builders and injected providers.
+    Pass an empty registry to own resources even if a later domain raises
+    ValueError during construction. Otherwise create one. Call registry.aclose()
+    to close configured builders and injected providers.
     """
     entries = environment_entries(lego_cfg)
     if not entries:
@@ -212,7 +215,8 @@ def build_env_registry_from_lego_config(lego_cfg: Any) -> tuple[EnvRegistry, str
             "config.lego_rl must configure at least one environment under "
             "`lego_rl.environment` or `lego_rl.environments`."
         )
-    registry = EnvRegistry()
+    if registry is None:
+        registry = EnvRegistry()
     for domain, env in entries.items():
         try:
             builder = _build_group_builder(env, lego_cfg, registry)

@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Iterable
 from typing import Any, Literal
 
+import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from lego_rl.bridge.episode import ContextCompactor, EpisodeRunConfig, EpisodeRunner
@@ -37,6 +38,7 @@ from lego_rl.provenance.records import (
 from lego_rl.provenance.store import ProvenanceStore
 
 _EpisodeOutcome = tuple[Trajectory, TrajectorySummary, RewardResult | None]
+_ALLOCATION_ERRORS = (TimeoutError, ConnectionError, httpx.HTTPError)
 
 
 class RolloutConfig(BaseModel):
@@ -221,24 +223,42 @@ class GroupRolloutCoordinator:
         gid = group_id or f"grp-{task.task_id}-{uuid.uuid4().hex[:8]}"
         ep_cfg = config.to_episode_config()
 
-        async def _retry_env() -> Environment:
-            return (await group_builder.make_envs(task, group_size=1))[0]
-
-        # Allocate initial primary environments as one batch so custom EnvGroupBuilder
-        # implementations can share read-only setup/snapshots across the group.
-        primary_envs = await group_builder.make_envs(task, group_size=config.effective_launch_size)
-        try:
-            probe_envs = (
-                await group_builder.make_envs(task, group_size=config.baseline_probe_count)
-                if config.baseline_probe_count > 0
-                else []
-            )
-        except BaseException:
-            for env in primary_envs:
+        async def _make_envs(size: int, retries: int = 0) -> list[Environment]:
+            """Allocate size environments as a batch, allowing retries on infrastructure failures."""
+            for attempt in range(retries + 1):
                 try:
-                    await env.close()
-                except Exception:
-                    pass
+                    async with asyncio.timeout(config.reset_timeout_s):
+                        envs = await group_builder.make_envs(task, group_size=size)
+                    break
+                except _ALLOCATION_ERRORS:
+                    if attempt == retries:
+                        raise
+                    if config.infra_retry_backoff_s:
+                        await asyncio.sleep(config.infra_retry_backoff_s * 2**attempt)
+            if len(envs) != size:
+                await asyncio.gather(*(env.close() for env in envs), return_exceptions=True)
+                raise ValueError(f"make_envs returned {len(envs)} environments, expected {size}")
+            return envs
+
+        async def _retry_env() -> Environment:
+            """Return one replacement within the episode runner's own retry budget."""
+            return (await _make_envs(1))[0]
+
+        primary_envs: list[Environment] = []
+        probe_envs: list[Environment] = []
+        allocation_drops = 0
+        infra_details: list[str] = []
+        try:
+            primary_envs = await _make_envs(config.effective_launch_size, config.infra_error_retries)
+            if config.baseline_probe_count:
+                probe_envs = await _make_envs(config.baseline_probe_count, config.infra_error_retries)
+        except _ALLOCATION_ERRORS as exc:
+            # An unavailable optional probe must not discard a healthy primary batch.
+            role = "probe" if primary_envs else "primary"
+            allocation_drops = config.baseline_probe_count if primary_envs else config.group_size
+            infra_details.append(f"make_envs ({role}) failed: {exc!r}")
+        except BaseException:
+            await asyncio.gather(*(env.close() for env in primary_envs), return_exceptions=True)
             raise
 
         primary_tasks: list[asyncio.Task[_EpisodeOutcome]] = [
@@ -317,16 +337,18 @@ class GroupRolloutCoordinator:
             await self._cancel_tasks([*primary_tasks, *probe_tasks])
             raise
 
-        dropped_infra = len(failed_outcomes)
-        infra_details = list(dict.fromkeys(
+        dropped_infra = allocation_drops + len(failed_outcomes)
+        infra_details.extend(
             traj.meta.error_detail for traj, _, _ in failed_outcomes if traj.meta.error_detail
-        ))[:5]
+        )
 
         primary_scores: list[RewardResult | None] = [
             RewardResult(reward=traj.reward, success=traj.success, components=traj.reward_components)
             for traj, _, _ in completed_primary
         ]
         primary_scores.extend(None for traj, _, _ in failed_outcomes if traj.meta.role == TrajectoryRole.PRIMARY)
+        if not primary_envs:
+            primary_scores = [None] * config.group_size
         group_metrics = aggregate_metrics(primary_scores)
         if cancelled > 0:
             group_metrics["straggler_cancelled_count"] = float(cancelled)
@@ -369,7 +391,7 @@ class GroupRolloutCoordinator:
             dropped_stale=dropped_stale,
             cancelled_stragglers=cancelled,
             baseline_reward_mean=baseline_reward_mean,
-            infra_error_details=infra_details,
+            infra_error_details=list(dict.fromkeys(infra_details))[:5],
         )
 
     async def _collect_primary(

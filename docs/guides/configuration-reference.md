@@ -150,11 +150,11 @@ lego_rl:
 | `oversample_size` | `int \| null` | `null`（关闭） | **组内超采 + 早停**：例如 `group_size=8, oversample_size=10` 时，先同时启动 10 条 rollout，一旦凑满 8 条有效轨迹立刻取消剩余 2 条长尾（straggler）并回收其沙箱。 |
 | `baseline_probe_count` | `int` | `0`（关闭） | 每组额外启动多少条 `role=BASELINE_PROBE` 的探针轨迹（不计入梯度更新，用于基线方差缩减或额外采样观测）。 |
 | `max_turns` | `int` | `16` | 单条轨迹最多允许与环境交互多少轮。单轮代码生成设为 `1`；多轮工具/终端 Agent 一般设 `8~30`。 |
-| `reset_timeout_s` | `float` | `60.0` | `env.reset()` 超时秒数（常包含拉起/申请沙箱耗时）。超时记为 `INFRA_ERROR` 并触发重试。 |
+| `reset_timeout_s` | `float` | `60.0` | 调度器调用 `make_envs()` 和 `env.reset()` 时，每次调用各自的超时秒数。超时记为 `INFRA_ERROR` 并触发重试。 |
 | `step_timeout_s` | `float` | `30.0` | 单轮 `env.step()` 超时秒数。 |
 | `verify_timeout_s` | `float` | `120.0` | `env.verify()` 最终打分超时秒数。 |
 | `episode_timeout_s` | `float` | `300.0` | 整条 episode 的总软超时秒数。到点后会立即停止继续交互，直接进入 `verify()` 结算当前成果（不误判为 `INFRA_ERROR`）。 |
-| `infra_error_retries` | `int` | `2` | 单条轨迹遇到 `INFRA_ERROR`（沙箱 OOM、网络断连、Verifier 5xx）时自动重试的最大次数。重试耗尽仍失败则丢弃该条，**绝不当成 `reward=0.0`**。 |
+| `infra_error_retries` | `int` | `2` | 初始批量分配、单条轨迹和组级评分各自遇到基础设施故障时的最大重试次数。耗尽后将缺失评分计入基础设施错误，排除在平均奖励之外。 |
 | `infra_retry_backoff_s` | `float` | `0.5`（纯 Python 直调 `RolloutConfig()` 默认 `0.0`） | `INFRA_ERROR` 指数退避重试的基础等待秒数。 |
 | `retry_after_first_turn` | `bool` | `true` | 是否在策略已采样至少 1 轮后仍对中途 `INFRA_ERROR` 重试。在容器/终端环境（如 Harbor / Terminal-Bench）建议设为 `false`：仅对**首轮前**沙箱启动/镜像拉取失败无偏重试，而对模型行动后引发的容器崩溃直接剔除（配合 `min_group_size`），避免引入 GRPO 组内正向采样偏置（Selection Bias）。 |
 | `max_staleness` | `int \| null` | `null`（关闭） | 异步训练陈旧度过滤上限：若轨迹采样时的 `policy_version` 落后当前步数超过该阈值，则自动过滤丢弃。 |

@@ -161,6 +161,35 @@ async def test_verifier_callable_adapters_metrics_and_registry() -> None:
     assert len(envs) == 2
 
 
+async def test_remote_reset_cancellation_releases_environment() -> None:
+    """Propagate a cancelled reset and close the environment before session registration."""
+    from lego_rl.sandbox import LocalSubprocessSandboxProvider, SandboxSpec
+
+    pool = LocalSubprocessSandboxProvider()
+    started = asyncio.Event()
+
+    class SlowReset(ToolEnvironment):
+        async def reset(self, task: TaskSpec, seed: int | None = None):
+            """Reserve a sandbox for task regardless of seed and wait for cancellation."""
+            self.handle = await pool.acquire(SandboxSpec())
+            started.set()
+            await asyncio.Event().wait()
+
+        async def close(self) -> None:
+            """Return the lease even when reset did not finish."""
+            await pool.release(self.handle)
+
+    server = RemoteEnvServer(env_factory=SlowReset)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://env") as http:
+        request = asyncio.create_task(http.post("/v1/sessions", json={"task": {"task_id": "cancel"}}))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert pool.active_count == 1
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    assert pool.active_count == server.active_session_count == 0
+
+
 @pytest.mark.asyncio
 async def test_remote_env_server_lifecycle_idempotency_ttl_and_affinity() -> None:
     """Load the initial prompt by ID and exercise session affinity, retries and expiry."""

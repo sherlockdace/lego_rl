@@ -222,10 +222,11 @@ def _validate_config_and_registry(
     cfg_dict: Mapping[str, Any],
     report: DatasetCheckReport,
     uses_verl: bool,
-) -> tuple[EnvRegistry, str | None] | None:
+    registry: EnvRegistry,
+) -> str | None:
     """Check cfg_dict and optional adapter flags when uses_verl, recording issues in report.
 
-    Return the registry and fallback when environments are configured.
+    Populate registry and return the optional fallback domain on success.
     """
     if not cfg_dict:
         return None
@@ -247,9 +248,9 @@ def _validate_config_and_registry(
     if "lego_rl" not in cfg_dict or cfg_dict["lego_rl"] is None:
         return None
     try:
-        registry, default = build_env_registry_from_lego_config(cfg_dict["lego_rl"])
+        _, default = build_env_registry_from_lego_config(cfg_dict["lego_rl"], registry=registry)
         report.registered_domains = registry.list_group_builders()
-        return registry, default
+        return default
     except Exception as exc:
         report.issues.append(
             CheckIssue(level="error", code="invalid_env_config", message=f"Invalid lego_rl environment config: {exc}")
@@ -431,10 +432,10 @@ async def check_datasets(
             )
         )
 
-    resolved = _validate_config_and_registry(cfg_dict, report, uses_verl)
-    if resolved is not None:
-        registry, default_name = resolved
-        try:
+    registry = EnvRegistry()
+    try:
+        default_name = _validate_config_and_registry(cfg_dict, report, uses_verl, registry)
+        if report.registered_domains:
             for dom in sorted(domain_counter.keys() - set(report.registered_domains)):
                 if default_name is not None:
                     report.issues.append(
@@ -455,11 +456,11 @@ async def check_datasets(
                     )
             if dry_run_reset > 0:
                 await _dry_run_registered_domains(registry, default_name, sample_tasks_by_domain, report)
-        finally:
-            try:
-                await registry.aclose()
-            except Exception as exc:  # noqa: BLE001 - report third-party cleanup errors
-                report.issues.append(CheckIssue("error", "registry_close_failed", str(exc)))
+    finally:
+        try:
+            await registry.aclose()
+        except Exception as exc:  # noqa: BLE001 - report third-party cleanup errors
+            report.issues.append(CheckIssue("error", "registry_close_failed", str(exc)))
 
     return report
 

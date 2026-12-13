@@ -149,8 +149,9 @@ async def evaluate_from_config(
     base, domains = build_eval_rollout_configs(lego_cfg)
     debug = RolloutDebugConfig(**config_dict(cfg_get(lego_cfg, "debug", {}), "lego_rl.debug"))
     async with AsyncExitStack() as cleanup:
-        registry, default = build_env_registry_from_lego_config(lego_cfg)
+        registry = EnvRegistry()
         cleanup.push_async_callback(registry.aclose)
+        _, default = build_env_registry_from_lego_config(lego_cfg, registry=registry)
         coordinator = GroupRolloutCoordinator(
             policy_client,
             tokenizer if tokenizer is not None else SimpleUTF8TokenBuilder(),

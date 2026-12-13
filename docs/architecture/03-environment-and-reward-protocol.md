@@ -120,7 +120,11 @@ class EnvGroupBuilder(ABC):
         return list(results)
 ```
 
-`compute_group_rewards` 按输入顺序为每条轨迹返回一个 `RewardResult`。组级评分每次调用受 `verify_timeout_s` 限制。发生异常、返回数量或类型不符、返回 `INFRA_ERROR` 或 `TIMEOUT` 时，调度器按 `infra_error_retries` 与指数退避策略重试整个组的评分，复用已有轨迹和摘要，不再采样。设置 `retry_after_first_turn=false` 会关闭组级重试。评分服务应支持幂等调用，并将输入视为只读。
+`make_envs` 应返回恰好 `group_size` 个独立实例。返回前出现异常或被取消时，构建器负责关闭已经创建的实例。默认构建器已处理这一情况。返回后由调度器负责关闭。每次异步分配和每次 `reset()` 分别受 `reset_timeout_s` 限制，同步工厂应避免阻塞事件循环。
+
+首批分配遇到超时、连接错误或 HTTP 客户端异常时，调度器按 `infra_error_retries` 和指数退避重试。主批次最终失败时，按请求的主轨迹数记入基础设施错误，不计超采名额。探针分配失败时保留主批次。单条轨迹重试时只申请一个替代环境，沿用该轨迹的重试预算。配置错误和返回数量错误会直接抛出。
+
+`compute_group_rewards` 按输入顺序为每条轨迹返回一个 `RewardResult`。组级评分每次调用受 `verify_timeout_s` 限制。发生异常、返回数量或类型不符、返回 `INFRA_ERROR` 或 `TIMEOUT` 时，调度器按 `infra_error_retries` 与指数退避策略重试整个组的评分，复用已有轨迹和摘要，不再采样。设置 `retry_after_first_turn=false` 会关闭组级评分重试。评分服务应支持幂等调用，并将输入视为只读。
 
 最终调用如有个别评分失败，调度器剔除对应轨迹，清理其侧车记录，并重新判断 `min_group_size`。若整次调用异常或返回结构不合法，则整组不可用。有效轨迹使用最终评分计算分项指标，训练奖励保留逐步奖励之和。
 

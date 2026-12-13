@@ -248,6 +248,7 @@ class RemoteEnvServer:
 
         @app.post("/v1/sessions", response_model=CreateSessionResponse)
         async def create_session(req: CreateSessionRequest) -> CreateSessionResponse:
+            """Reset req's task and return a leased session, closing the environment if reset fails."""
             await self.reap_expired_sessions()
             if len(self._sessions) + self._inflight_creates >= self._max_sessions:
                 raise HTTPException(
@@ -261,11 +262,13 @@ class RemoteEnvServer:
                 env = self._env_factory()
                 try:
                     obs, tools = await env.reset(task, seed=req.seed)
-                except Exception as exc:
+                except BaseException as exc:
                     try:
                         await env.close()
                     except Exception:
                         logger.exception("Error closing failed reset environment")
+                    if not isinstance(exc, Exception):
+                        raise
                     raise HTTPException(status_code=500, detail=f"Environment reset failed: {exc}") from exc
 
                 ttl = req.lease_ttl_s if req.lease_ttl_s is not None else self._default_lease_ttl_s

@@ -7,6 +7,7 @@ Architectural invariant: ``lego_rl.env`` MUST NOT import ``verl``, ``torch``,
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import asyncio
 from collections.abc import Callable, Sequence
 from enum import Enum
 import json
@@ -210,7 +211,10 @@ class EnvGroupBuilder(ABC):
 
     @abstractmethod
     async def make_envs(self, task: TaskSpec, group_size: int) -> list[Environment]:
-        """Instantiate ``group_size`` isolated environment instances."""
+        """Return group_size isolated environments for task.
+
+        On failure or cancellation, close any instances that have not been returned.
+        """
 
     async def compute_group_rewards(
         self,
@@ -229,6 +233,14 @@ class DefaultEnvGroupBuilder(EnvGroupBuilder):
         self._env_factory = env_factory
 
     async def make_envs(self, task: TaskSpec, group_size: int) -> list[Environment]:
+        """Return group_size fresh environments for task, closing partial batches on failure."""
         if group_size <= 0:
             raise ValueError(f"group_size must be positive, got {group_size}")
-        return [self._env_factory() for _ in range(group_size)]
+        envs = []
+        try:
+            for _ in range(group_size):
+                envs.append(self._env_factory())
+        except BaseException:
+            await asyncio.gather(*(env.close() for env in envs), return_exceptions=True)
+            raise
+        return envs

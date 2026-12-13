@@ -485,7 +485,9 @@ from lego_rl.bridge import evaluate_from_config
 report = await evaluate_from_config(config["lego_rl"], rows, policy_client, max_concurrency=8)
 ```
 
-入口自动关闭协调器、注册表和注入的共享资源。默认用 UTF-8 字节估计长度，需要精确 token 预算时传入 `tokenizer=`。若调用方已有协调器，可分别调用 `bridge.environment_config.build_env_registry_from_lego_config` 和 `bridge.rollout_config.build_eval_rollout_configs`，将基础设置及 `domain_configs` 传给 `EvalRunner.evaluate`，最后关闭自建对象。
+入口自动关闭协调器、注册表和注入的共享资源。即使后续域配置有误，独立评测和 `check-data` 也会关闭已注册的资源。默认用 UTF-8 字节估计长度，需要精确 token 预算时传入 `tokenizer=`。
+
+若调用方已有协调器，可先创建 `registry = EnvRegistry()`，再调用 `bridge.environment_config.build_env_registry_from_lego_config(lego_cfg, registry=registry)`。用 `bridge.rollout_config.build_eval_rollout_configs` 的返回值给 `EvalRunner.evaluate` 传入基础设置及 `domain_configs`。把构建和评测都放进同一个 `try` 块，在 `finally` 中执行 `await registry.aclose()`。
 
 ### 4.3 用 `WarmPoolBroker` 包装成共享温池服务
 

@@ -125,7 +125,11 @@ class EpisodeRunner:
         role: TrajectoryRole = TrajectoryRole.PRIMARY,
         trainable: bool = True,
     ) -> tuple[Trajectory, TrajectorySummary, RewardResult | None]:
-        """Run an episode using ``initial_env``, retrying on ``INFRA_ERROR``."""
+        """Run task in initial_env under config and return its trajectory, summary and optional score.
+
+        Use retry_env_supplier for infrastructure retries and offset seed on each attempt.
+        Preserve group_id, role and trainable across attempts. Close each acquired environment.
+        """
         last_result: tuple[Trajectory, TrajectorySummary, RewardResult | None] | None = None
         max_attempts = 1 + config.infra_error_retries
 
@@ -154,14 +158,17 @@ class EpisodeRunner:
                     ),
                     timeout=hard_watchdog_s,
                 )
-            except TimeoutError:
+            except TimeoutError as exc:
                 traj, summary, reward_res = self._make_infra_result(
                     episode_id=f"ep-{uuid.uuid4().hex[:10]}",
                     group_id=group_id,
                     task_id=task.task_id,
                     role=role,
                     trainable=trainable,
-                    detail=f"Episode watchdog timed out after {hard_watchdog_s:.1f}s",
+                    detail=(
+                        f"Replacement environment allocation failed: {exc!r}"
+                        if env is None else f"Episode watchdog timed out after {hard_watchdog_s:.1f}s"
+                    ),
                 )
             except asyncio.CancelledError:
                 raise

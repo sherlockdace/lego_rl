@@ -892,6 +892,37 @@ async def test_group_judge_excludes_failed_scores_and_rechecks_minimum(minimum: 
         assert result.group.trainable_trajectories()[0].reward == 0.75
 
 
+async def test_eval_isolates_batch_allocation_failures() -> None:
+    """Retry a partial allocation, close its orphan and retain the healthy domain's scores."""
+    from unittest.mock import AsyncMock, Mock
+
+    orphan = _SimpleCalcEnv()
+    orphan.close = AsyncMock()
+    broken = Mock(side_effect=[orphan, TimeoutError(), TimeoutError()])
+    recovering = Mock(side_effect=[ConnectionError(), _SimpleCalcEnv(), _SimpleCalcEnv()])
+    registry = EnvRegistry()
+    registry.register_env("down", broken)
+    registry.register_env("up", recovering)
+    tasks = [
+        TaskSpec(task_id=d, domain=d, prompt=[{"role": "user", "content": "2+2?"}], ground_truth={"answer": 4})
+        for d in ("down", "up")
+    ]
+    client = MockPolicyClient(lambda req, turn: MockTurnScript(text="ANSWER: 4"))
+    coord = GroupRolloutCoordinator(client, SimpleUTF8TokenBuilder())
+    try:
+        report = await EvalRunner(coord, env_registry=registry).evaluate(
+            tasks, RolloutConfig(group_size=2, infra_error_retries=1)
+        )
+    finally:
+        await coord.aclose()
+    orphan.close.assert_awaited_once()
+    assert broken.call_count == recovering.call_count == 3
+    assert report.valid_groups == 1 and report.total_trajectories == 4
+    assert report.dropped_infra_errors == report.retained_trajectories == 2
+    assert report.metrics["reward/mean"] == 1.0
+    assert "TimeoutError" in report.group_results[0].infra_error_details[0]
+
+
 async def test_group_judge_exception_respects_retry_policy() -> None:
     """Verify a temporary judge failure can recover without resampling or leaking scores."""
     from unittest.mock import AsyncMock
