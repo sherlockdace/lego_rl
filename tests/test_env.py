@@ -248,6 +248,24 @@ async def test_remote_env_server_lifecycle_idempotency_ttl_and_affinity() -> Non
 
         ver = await client.verify(TrajectorySummary(task_id="secret-1", final_text="ok", num_turns=1))
         assert ver.reward == 1.0
+        path = f"/v1/sessions/{client.session_id}/step"
+        for index in (0, 1):
+            blocked = await http.post(path, json={"action": act.model_dump(), "turn_index": index})
+            assert blocked.status_code == 409
+        repeated = await http.post(
+            f"/v1/sessions/{client.session_id}/verify", json={"trajectory_summary": {"task_id": "secret-1"}}
+        )
+        assert repeated.status_code == 409
+        assert step_executions == 1
+        await client.close()
+
+        await client.reset(client_task)
+        path = f"/v1/sessions/{client.session_id}/step"
+        terminal = {"action": {"raw_text": "finished"}, "turn_index": 0}
+        assert (await http.post(path, json=terminal)).json()["done"]
+        assert (await http.post(path, json=terminal)).status_code == 200
+        assert (await http.post(path, json={**terminal, "turn_index": 1})).status_code == 409
+        assert (await client.verify(TrajectorySummary(task_id="secret-1"))).reward == 1.0
         await client.close()
 
         # Re-resetting same RemoteEnvClient works cleanly, and TTL expiry returns 404 (lazy-reaped)

@@ -61,8 +61,9 @@
   - `max_step_cache_size`（默认 `2`）：每 session 保留的最近 `turn_index` 幂等结果条数上限（防止长对话缓存无限增长）；
   - `advertised_url`（可选）：多副本水平扩展时返回给客户端的本副本直连地址。
 - **Ground Truth 不出服务端**：对于防作弊敏感任务，客户端只需传 `task_id`（`use_task_id_only=True`），`Env Server` 通过 `task_loader(task_id)` 从受控存储加载 `ground_truth` 与测试脚本，防止任何环节泄露给模型。
-- **强制租约（Lease TTL）**：每个 Session 创建时绑定 `lease_ttl_s`，返回的 `lease_expires_at` 统一使用 **UTC Unix 时间戳（`time.time()`）** 以确保跨进程/跨主机可比；每次 `step` 自动续租；一旦训练进程崩溃未调用 `DELETE`，服务端后台 Reaper 自动回收 Session 及关联沙箱。
-- **幂等键（Idempotency Key）**：`step` 请求携带 `(session_id, turn_index)`，网络超时重试时避免重复执行有副作用的命令（如重复写入文件或重复提交）。
+- 会话创建时绑定 `lease_ttl_s`，响应中的 `lease_expires_at` 使用 UTC Unix 时间戳。开始执行新动作或验证时续租，缓存命中和被拒绝的请求不续租。调用方应在结束时发送 `DELETE`，后台回收器负责清理过期会话。
+- 网络重试可用相同的 `(session_id, turn_index)` 读取缓存。步骤返回 `done=true` 后，服务端允许读取已有缓存或开始验证，对新动作返回 HTTP 409。
+- 交互提前截断时也可以直接验证。服务端在调用验证器前清空步骤缓存并封闭会话，因为验证器可能已写入隐藏测试。此后所有 `step` 和重复的 `verify` 均返回 HTTP 409。验证失败或取消后也要创建新会话才能重新交互。
 - **多副本粘性路由与共享连接池**：水平扩展多个 `RemoteEnvServer` 副本时，服务端通过 `advertised_url` 在 `CreateSessionResponse.worker_url` 返回归属副本地址，`RemoteEnvClient` 后续 `step`/`verify`/`close` 自动直连该副本，避免跨副本 404；高并发下通过 `RemoteEnvGroupBuilder` 共享单个 `httpx.AsyncClient` 连接池，防止每个环境实例独立建池耗尽文件描述符。
 
 ---

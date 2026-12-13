@@ -21,7 +21,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from fastapi import FastAPI, HTTPException
@@ -85,6 +85,7 @@ class _SessionEntry:
     expires_at: float
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     step_cache: dict[int, StepResult] = field(default_factory=dict)
+    phase: Literal["active", "done", "verification"] = "active"
     closed: bool = False
 
 
@@ -199,7 +200,7 @@ class RemoteEnvServer:
 
     @asynccontextmanager
     async def _acquire_live_session(self, session_id: str):
-        """Acquire ``entry.lock``, reaping on TTL expiry and extending lease TTL when valid."""
+        """Yield the locked entry for session_id, rejecting expired or closed sessions."""
         entry = self._sessions.get(session_id)
         if entry is None:
             raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found or expired.")
@@ -216,10 +217,10 @@ class RemoteEnvServer:
                     self._reaped_count += 1
                 await self._close_entry_unlocked(entry)
                 raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found or expired.")
-            entry.expires_at = self._clock() + entry.lease_ttl_s
             yield entry
 
     def _build_app(self) -> FastAPI:
+        """Return the remote session API with lease maintenance and shutdown cleanup."""
         @asynccontextmanager
         async def lifespan(_app: FastAPI):
             stop_event = asyncio.Event()
@@ -293,11 +294,15 @@ class RemoteEnvServer:
 
         @app.post("/v1/sessions/{session_id}/step", response_model=StepResult)
         async def step_session(session_id: str, req: StepSessionRequest) -> StepResult:
+            """Return the cached or new step for req in session_id, rejecting actions after termination."""
             async with self._acquire_live_session(session_id) as entry:
                 if req.turn_index is not None and req.turn_index in entry.step_cache:
                     return entry.step_cache[req.turn_index]
+                if entry.phase != "active":
+                    raise HTTPException(status_code=409, detail="Session no longer accepts actions.")
 
                 start = self._clock()
+                entry.expires_at = start + entry.lease_ttl_s
                 try:
                     result = await entry.env.step(req.action)
                 except Exception as exc:
@@ -307,6 +312,8 @@ class RemoteEnvServer:
                     self._total_steps += 1
                     self._total_step_latency_ms += elapsed_ms
 
+                if result.done:
+                    entry.phase = "done"
                 if req.turn_index is not None and self._max_step_cache_size > 0:
                     entry.step_cache[req.turn_index] = result
                     while len(entry.step_cache) > self._max_step_cache_size:
@@ -316,7 +323,14 @@ class RemoteEnvServer:
 
         @app.post("/v1/sessions/{session_id}/verify", response_model=RewardResult)
         async def verify_session(session_id: str, req: VerifySessionRequest) -> RewardResult:
+            """Seal session_id and score req once, including when a budget ended interaction early."""
             async with self._acquire_live_session(session_id) as entry:
+                if entry.phase == "verification":
+                    raise HTTPException(status_code=409, detail="Verification already started.")
+                # Verification may expose hidden fixtures before it fails or is cancelled.
+                entry.phase = "verification"
+                entry.step_cache.clear()
+                entry.expires_at = self._clock() + entry.lease_ttl_s
                 try:
                     return await entry.env.verify(req.trajectory_summary)
                 except Exception as exc:

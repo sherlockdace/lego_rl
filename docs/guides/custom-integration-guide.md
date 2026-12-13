@@ -247,10 +247,10 @@ if __name__ == "__main__":
 | `GET /v1/health` | 无 | `{"status": "ok", "active_sessions": 12, "max_sessions": 1024, "reaped_sessions": 0, "avg_step_latency_ms": 18.5}` |
 
 **服务端实现 4 条关键约定**：
-1. **`turn_index` 幂等**：若网络抖动客户端重发同一 `turn_index` 的 `/step`，服务端应返回缓存结果，避免重复执行同一轮动作。
+1. 同一会话内用 `turn_index` 重放缓存结果。`done=true` 后拒绝新动作，开始验证后拒绝所有动作和重复验证，均返回 HTTP 409。详见[会话协议](../architecture/03-environment-and-reward-protocol.md)。
 2. **Session 亲和性**：如果你在负载均衡器后面部署了多个有状态副本，在 `POST /v1/sessions` 响应中填 `worker_url: "http://<pod-ip>:8100"`，`RemoteEnvClient` 会自动把后续 `/step`、`/verify`、`DELETE` 直连到该副本。
 3. **背压与错误码**：容量满返回 `HTTP 503`，内部异常返回 `HTTP 500`，Session 过期返回 `HTTP 404`；客户端会自动将其映射为 `INFRA_ERROR` 并重试，绝不当成 0 分。
-4. **租约自动回收**：每条 session 记录 `expires_at = now + lease_ttl_s`，每次 `/step` 续期，后台定时器清理超时孤儿 session 并释放底层资源。
+4. 开始执行新动作或验证时更新 `expires_at = now + lease_ttl_s`。后台定时清理过期会话并释放资源。
 
 ---
 
