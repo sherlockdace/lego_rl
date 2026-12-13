@@ -17,10 +17,11 @@ import binascii
 import logging
 import time
 import uuid
-from collections import deque
-from collections.abc import Callable, Sequence
+from collections import defaultdict, deque
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 import httpx
@@ -56,8 +57,9 @@ class UploadFileRequest(BaseModel):
 
 
 class PrefetchImagesRequest(BaseModel):
-    images: list[str]
+    images: list[str | SandboxSpec]
     count_per_image: int = Field(default=1, gt=0)
+    lease_ttl_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
 
 @dataclass
@@ -127,8 +129,15 @@ class WarmPoolBroker:
         warm_pool_targets: dict[str, int] | None = None,
         reaper_interval_s: float = 5.0,
         prewarm_concurrency: int = 8,
+        warm_lease_ttl_s: float = SandboxSpec().lease_ttl_s,
         clock: Callable[[], float] = time.time,
     ) -> None:
+        """Wrap backend and reserve warm_pool_targets counts by image.
+
+        Limit active leases to max_active_sandboxes and concurrent warm starts to
+        prewarm_concurrency. Use clock (Unix seconds) for expiry. Every reaper_interval_s
+        seconds refresh targets for a borrower lifetime of warm_lease_ttl_s seconds.
+        """
         if max_active_sandboxes <= 0:
             raise ValueError(f"max_active_sandboxes must be positive, got {max_active_sandboxes}")
         if prewarm_concurrency <= 0:
@@ -138,7 +147,9 @@ class WarmPoolBroker:
         self._max_active = max_active_sandboxes
         self._warm_targets: dict[str, int] = dict(warm_pool_targets or {})
         self._reaper_interval_s = reaper_interval_s
-        self._prewarm_concurrency = prewarm_concurrency
+        self._standby_spec = SandboxSpec(lease_ttl_s=2 * warm_lease_ttl_s)
+        self._prewarm_slots = asyncio.Semaphore(prewarm_concurrency)
+        self._prewarm_locks = defaultdict(asyncio.Lock)
         self._clock = clock
 
         self._active: dict[str, _LeasedSandbox] = {}
@@ -162,43 +173,50 @@ class WarmPoolBroker:
         *,
         base_spec: SandboxSpec | None = None,
     ) -> int:
-        """Warm image up to count instances. An explicit base_spec sets the backend's full lifetime."""
-        pool = self._warm_pools.setdefault(image, deque())
-        needed = max(0, count - len(pool))
-        if needed == 0:
-            return 0
-        spec = (
-            base_spec.model_copy(update={"image": image})
-            if base_spec is not None
-            # Budget one default lease for standby time and one for the borrower.
-            else SandboxSpec(image=image, lease_ttl_s=2 * SandboxSpec().lease_ttl_s)
-        )
-        sem = asyncio.Semaphore(self._prewarm_concurrency)
+        """Return the number of standbys added to reach count for image.
 
-        async def _acquire_one() -> SandboxHandle:
-            async with sem:
-                return await self._backend.acquire(spec)
+        An explicit base_spec sets the backend's full lifetime. Reserve half
+        for the borrower, the other half for waiting in the pool.
+        """
+        spec = (base_spec or self._standby_spec).model_copy(update={"image": image})
+        async with self._prewarm_locks[spec.image]:
+            pool = self._warm_pools.setdefault(spec.image, deque())
+            deadline = self._clock() + spec.lease_ttl_s / 2
+            await self._discard_standbys(pool, deadline, spec)
+            ready = sum(self._is_warm_spec_compatible(other, spec) for _, other in pool)
+            if ready >= count:
+                return 0
 
-        results = await asyncio.gather(*(_acquire_one() for _ in range(needed)), return_exceptions=True)
-        added = 0
-        first_error: BaseException | None = None
-        for res in results:
-            if isinstance(res, BaseException):
-                if first_error is None:
-                    first_error = res
-            else:
-                pool.append((res, spec))
-                added += 1
-        if first_error is not None:
-            raise first_error
-        return added
+            async def start() -> None:
+                """Register one backend lease as soon as it becomes available."""
+                async with self._prewarm_slots:
+                    handle = await self._backend.acquire(spec)
+                    pool.append((handle, spec))
 
-    async def prefetch_images(self, images: Sequence[str], *, count_per_image: int = 1) -> int:
-        """Warm standby sandboxes for an upcoming batch's images."""
+            starts = (start() for _ in range(count - ready))
+            for result in await asyncio.gather(*starts, return_exceptions=True):
+                if isinstance(result, BaseException):
+                    raise result
+            return count - ready
+
+    async def prefetch_images(
+        self, images: Sequence[str | SandboxSpec], *, count_per_image: int = 1, lease_ttl_s: float | None = None
+    ) -> int:
+        """Return additions for images, warming count_per_image matching standbys.
+
+        For image names, lease_ttl_s overrides the default borrower lifetime in seconds.
+        Full task specs provide their own lease and workspace requirements.
+        """
         total = 0
-        for img in dict.fromkeys(images):
-            target = max(count_per_image, self._warm_targets.get(img, 0))
-            total += await self.prewarm_image(img, target)
+        for item in images:
+            if isinstance(item, SandboxSpec):
+                image, count = item.image, count_per_image
+                spec = SandboxSpec.model_validate(item.model_dump() | {"lease_ttl_s": 2 * item.lease_ttl_s})
+            else:
+                image = item
+                count = max(count_per_image, self._warm_targets.get(image, 0))
+                spec = SandboxSpec(lease_ttl_s=2 * lease_ttl_s) if lease_ttl_s is not None else None
+            total += await self.prewarm_image(image, count, base_spec=spec)
         return total
 
     @staticmethod
@@ -246,6 +264,28 @@ class WarmPoolBroker:
         async with entry.lock:
             await self._release_entry_unlocked(entry, dirty=dirty)
 
+    async def _discard_standbys(
+        self, pool: deque[tuple[SandboxHandle, SandboxSpec]], deadline: float, spec: SandboxSpec | None = None
+    ) -> None:
+        """Release entries in pool that expire before deadline for spec, or all expired entries without spec."""
+        stale = []
+        # Keep the same queue object while backend acquisition is in flight.
+        for _ in range(len(pool)):
+            handle, other = pool.popleft()
+            if spec is None:
+                discard = handle.lease_expires_at <= deadline
+            else:
+                discard = handle.lease_expires_at < deadline and self._is_warm_spec_compatible(other, spec)
+            if discard:
+                stale.append(handle)
+            else:
+                pool.append((handle, other))
+        for handle in stale:
+            try:
+                await self._backend.release(handle, dirty=True)
+            except Exception:
+                logger.exception("Error releasing standby sandbox '%s'", handle.sandbox_id)
+
     async def reap_expired(self) -> int:
         """Reclaim all active leases and stale warm standbys whose TTL has elapsed."""
         now = self._clock()
@@ -259,23 +299,8 @@ class WarmPoolBroker:
             reaped += 1
             self.metrics.reaper_killed_orphans += 1
 
-        for img, pool in list(self._warm_pools.items()):
-            if not pool:
-                continue
-            kept: deque[tuple[SandboxHandle, SandboxSpec]] = deque()
-            stale_handles: list[SandboxHandle] = []
-            while pool:
-                handle, spec = pool.popleft()
-                if handle.lease_expires_at <= now:
-                    stale_handles.append(handle)
-                else:
-                    kept.append((handle, spec))
-            self._warm_pools[img] = kept
-            for stale in stale_handles:
-                try:
-                    await self._backend.release(stale, dirty=True)
-                except Exception:
-                    logger.exception("Error releasing expired standby sandbox '%s'", stale.sandbox_id)
+        for pool in list(self._warm_pools.values()):
+            await self._discard_standbys(pool, now)
         return reaped
 
     async def shutdown(self) -> None:
@@ -285,13 +310,8 @@ class WarmPoolBroker:
         for entry in active_entries:
             await self._release_entry(entry, dirty=True)
 
-        for pool in self._warm_pools.values():
-            while pool:
-                handle, _ = pool.popleft()
-                try:
-                    await self._backend.release(handle, dirty=True)
-                except Exception:
-                    logger.exception("Error releasing standby sandbox '%s' on shutdown", handle.sandbox_id)
+        for pool in list(self._warm_pools.values()):
+            await self._discard_standbys(pool, float("inf"))
         self._warm_pools.clear()
 
     async def _get_valid_active_entry(self, sandbox_id: str) -> _LeasedSandbox:
@@ -319,39 +339,43 @@ class WarmPoolBroker:
             entry.expires_at = min(entry.backend_handle.lease_expires_at, self._clock() + entry.spec.lease_ttl_s)
             yield entry
 
-    def _build_app(self) -> FastAPI:
-        @asynccontextmanager
-        async def lifespan(_app: FastAPI):
-            stop_event = asyncio.Event()
-            try:
-                for img, count in self._warm_targets.items():
-                    if count > 0:
-                        await self.prewarm_image(img, count)
-            except BaseException:
-                await self.shutdown()
-                raise
+    @asynccontextmanager
+    async def _lifespan(self, _app: FastAPI):
+        """Maintain configured targets while _app serves requests and release leases on exit."""
+        stop = asyncio.Event()
+        targets = [image for image, count in self._warm_targets.items() if count > 0]
 
-            async def _reaper_loop() -> None:
-                while not stop_event.is_set():
-                    try:
-                        await asyncio.wait_for(stop_event.wait(), timeout=self._reaper_interval_s)
-                    except TimeoutError:
-                        try:
-                            await self.reap_expired()
-                        except Exception:
-                            logger.exception("Unhandled error during WarmPoolBroker reap")
-
-            reaper_task = asyncio.create_task(_reaper_loop())
-            try:
-                yield
-            finally:
-                stop_event.set()
+        async def maintain(action: Callable[[], Awaitable[int]]) -> None:
+            """Run action periodically until shutdown, retrying failures on the next tick."""
+            while not stop.is_set():
                 try:
-                    await reaper_task
-                finally:
-                    await self.shutdown()
+                    await asyncio.wait_for(stop.wait(), self._reaper_interval_s)
+                except TimeoutError:
+                    pass
+                else:
+                    break
+                try:
+                    await action()
+                except Exception:
+                    logger.exception("WarmPoolBroker maintenance failed for %r", action)
 
-        app = FastAPI(title="lego-rl Sandbox WarmPool Broker", lifespan=lifespan)
+        try:
+            await self.prefetch_images(targets)
+            async with asyncio.TaskGroup() as group:
+                group.create_task(maintain(self.reap_expired))
+                if targets:
+                    group.create_task(maintain(partial(self.prefetch_images, targets)))
+                try:
+                    yield
+                finally:
+                    stop.set()
+        finally:
+            await self.shutdown()
+
+    def _build_app(self) -> FastAPI:
+        """Return the broker's HTTP API with startup, maintenance and shutdown hooks."""
+
+        app = FastAPI(title="lego-rl Sandbox WarmPool Broker", lifespan=self._lifespan)
 
         @app.post("/v1/sandboxes/acquire", response_model=SandboxHandle)
         async def acquire(req: AcquireSandboxRequest) -> SandboxHandle:
@@ -462,7 +486,10 @@ class WarmPoolBroker:
 
         @app.post("/v1/prefetch")
         async def prefetch(req: PrefetchImagesRequest) -> dict[str, Any]:
-            warmed = await self.prefetch_images(req.images, count_per_image=req.count_per_image)
+            """Warm the images in req and return new and total standby counts."""
+            warmed = await self.prefetch_images(
+                req.images, count_per_image=req.count_per_image, lease_ttl_s=req.lease_ttl_s
+            )
             return {"warmed": warmed, "standby_sandboxes": self.standby_count}
 
         @app.get("/v1/health")
@@ -566,9 +593,15 @@ class WarmPoolSandboxProvider(SandboxProvider):
         except httpx.HTTPError:
             pass
 
-    async def prefetch_images(self, images: Sequence[str], *, count_per_image: int = 1) -> dict[str, Any]:
-        req = PrefetchImagesRequest(images=list(images), count_per_image=count_per_image)
-        resp = await self._client.post(f"{self._base_url}/v1/prefetch", json=req.model_dump())
+    async def prefetch_images(
+        self, images: Sequence[str | SandboxSpec], *, count_per_image: int = 1, lease_ttl_s: float | None = None
+    ) -> dict[str, Any]:
+        """Request count_per_image standbys for images and return the broker's counts.
+
+        lease_ttl_s specifies borrower seconds for image names. A SandboxSpec includes its own lease.
+        """
+        req = PrefetchImagesRequest(images=list(images), count_per_image=count_per_image, lease_ttl_s=lease_ttl_s)
+        resp = await self._client.post(f"{self._base_url}/v1/prefetch", json=req.model_dump(exclude_none=True))
         resp.raise_for_status()
         return dict(resp.json())
 

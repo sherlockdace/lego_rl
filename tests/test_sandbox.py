@@ -507,6 +507,30 @@ async def test_provider_isolation_contracts() -> None:
         await HarborSandboxProvider().acquire(SandboxSpec(network_mode="egress_proxy"))
 
 
+async def test_prefetch_replaces_aging_standbys_and_matches_task_specs(tmp_path: Path) -> None:
+    """Exercise HTTP prefetch with real local sandboxes in tmp_path and a controlled clock."""
+    now = [100.0]
+    backing = LocalSubprocessSandboxProvider(base_dir=tmp_path, clock=lambda: now[0])
+    broker = WarmPoolBroker(backing, clock=lambda: now[0])
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=broker.app), base_url="http://wp") as http:
+        client = WarmPoolSandboxProvider("http://wp", http_client=http)
+        await client.prefetch_images(["local"])
+        now[0] += 601
+        results = await asyncio.gather(client.prefetch_images(["local"]), client.prefetch_images(["local"]))
+        assert sum(r["warmed"] for r in results) == backing.active_count == 1
+        await client.prefetch_images(["local"], lease_ttl_s=1800)
+        task = SandboxSpec(lease_ttl_s=1800, labels={"task_id": "test"})
+        await client.prefetch_images([task])
+        assert broker.standby_count == backing.active_count == 2
+        for spec in (task, SandboxSpec(lease_ttl_s=1800)):
+            handle = await client.acquire(spec)
+            assert handle.lease_expires_at == now[0] + 1800
+            await client.release(handle)
+        assert broker.metrics.warm_pool_hits == 2
+    await broker.shutdown()
+    assert backing.active_count == 0
+
+
 async def test_warm_pool_matches_workspace_and_caps_lease(tmp_path: Path) -> None:
     """Reserve enough lifetime for each borrower, using real workspaces under tmp_path."""
     now = [100.0]
