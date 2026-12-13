@@ -158,28 +158,24 @@ class EpisodeRunner:
                     ),
                     timeout=hard_watchdog_s,
                 )
-            except TimeoutError as exc:
-                traj, summary, reward_res = self._make_infra_result(
-                    episode_id=f"ep-{uuid.uuid4().hex[:10]}",
-                    group_id=group_id,
-                    task_id=task.task_id,
-                    role=role,
-                    trainable=trainable,
-                    detail=(
-                        f"Replacement environment allocation failed: {exc!r}"
-                        if env is None else f"Episode watchdog timed out after {hard_watchdog_s:.1f}s"
-                    ),
-                )
-            except asyncio.CancelledError:
-                raise
+                before_sampling = not traj.turns and summary.num_turns == 0
             except Exception as exc:
+                # A watchdog or unexpected exception loses the partial trajectory.
+                # Only a failed allocation is known to have preceded all actions.
+                before_sampling = env is None
+                if before_sampling:
+                    detail = f"Replacement environment allocation failed: {exc!r}"
+                elif isinstance(exc, TimeoutError):
+                    detail = f"Episode watchdog timed out after {hard_watchdog_s:.1f}s"
+                else:
+                    detail = f"Unhandled episode infrastructure error: {exc}"
                 traj, summary, reward_res = self._make_infra_result(
                     episode_id=f"ep-{uuid.uuid4().hex[:10]}",
                     group_id=group_id,
                     task_id=task.task_id,
                     role=role,
                     trainable=trainable,
-                    detail=f"Unhandled episode infrastructure error: {exc}",
+                    detail=detail,
                 )
             finally:
                 if env is not None:
@@ -193,8 +189,7 @@ class EpisodeRunner:
 
             await self.cleanup_provenance(traj)
             last_result = (traj, summary, reward_res)
-            sampled = bool(traj.turns) or summary.num_turns > 0
-            if sampled and not config.retry_after_first_turn:
+            if not before_sampling and not config.retry_after_first_turn:
                 return last_result
 
         assert last_result is not None
@@ -211,7 +206,11 @@ class EpisodeRunner:
         role: TrajectoryRole = TrajectoryRole.PRIMARY,
         trainable: bool = True,
     ) -> tuple[Trajectory, TrajectorySummary, RewardResult | None]:
-        """Execute a single episode attempt without retries."""
+        """Run task once in env with config and seed, returning trajectory, summary and optional score.
+
+        Use group_id, role and trainable to label the trajectory. Verify completed
+        work when the interaction budget expires. The caller closes the environment.
+        """
         if isinstance(env, HarnessEnvironment):
             return await self._harness_executor.run_once(
                 env=env,
@@ -265,10 +264,6 @@ class EpisodeRunner:
 
         try:
             for turn_index in range(config.max_turns):
-                if turn_index > 0 and self._clock() >= deadline:
-                    status = TrajectoryStatus.TRUNCATED_TIMEOUT
-                    break
-
                 if self._context_compactor is not None:
                     prompt_token_ids, messages = self._context_compactor(prompt_token_ids, messages)
 
@@ -297,14 +292,28 @@ class EpisodeRunner:
                     messages=list(messages),
                     tools=openai_tools,
                 )
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    status = TrajectoryStatus.TRUNCATED_TIMEOUT
+                    break
+                budget = asyncio.timeout(remaining)
                 try:
-                    sample_out = await self._policy_client.sample_turn(req, turn_index=turn_index)
-                except asyncio.CancelledError:
-                    raise
+                    async with budget:
+                        sample_out = await self._policy_client.sample_turn(req, turn_index=turn_index)
                 except Exception as exc:
-                    return _infra(f"Policy sampling failed on turn {turn_index}: {exc}")
-                if sample_out.record.provenance_ref is not None:
-                    allocated_sequence_ids.append(sample_out.record.provenance_ref.sequence_id)
+                    if isinstance(exc, TimeoutError) and budget.expired():
+                        status = TrajectoryStatus.TRUNCATED_TIMEOUT
+                        break
+                    return _infra(f"Policy sampling failed on turn {turn_index}: {exc!r}")
+                ref = sample_out.record.provenance_ref
+                if budget.expired() or self._clock() >= deadline:
+                    # A client can return a late sample even after cancellation.
+                    if ref is not None and self._provenance_store is not None:
+                        await self._provenance_store.delete([ref.sequence_id])
+                    status = TrajectoryStatus.TRUNCATED_TIMEOUT
+                    break
+                if ref is not None:
+                    allocated_sequence_ids.append(ref.sequence_id)
                 final_text = sample_out.text
                 accumulated_response_tokens += len(sample_out.record.gen_token_ids)
 
@@ -317,11 +326,16 @@ class EpisodeRunner:
                     assistant_msg["tool_calls"] = [tc.to_openai_dict() for tc in action.tool_calls]
                 messages.append(assistant_msg)
 
+                if self._clock() >= deadline:
+                    turns.append(TurnEvent(sampling=sample_out.record, done=True))
+                    status = TrajectoryStatus.TRUNCATED_TIMEOUT
+                    break
                 if sample_out.stop_reason == "length":
                     turns.append(TurnEvent(sampling=sample_out.record, done=True))
                     status = TrajectoryStatus.TRUNCATED_LENGTH
                     break
 
+                # Once dispatched, let the action settle under its RPC timeout before verification.
                 try:
                     step_res = await asyncio.wait_for(
                         env.step(action),
@@ -375,6 +389,10 @@ class EpisodeRunner:
                 prompt_token_ids = token_update.next_prompt_ids
                 accumulated_response_tokens += len(token_update.obs_token_ids)
 
+                if self._clock() >= deadline:
+                    status = TrajectoryStatus.TRUNCATED_TIMEOUT
+                    break
+
                 if step_res.done:
                     if saw_step_timeout:
                         status = TrajectoryStatus.TRUNCATED_TIMEOUT
@@ -389,10 +407,6 @@ class EpisodeRunner:
                     and accumulated_response_tokens >= config.max_response_tokens
                 ):
                     status = TrajectoryStatus.TRUNCATED_LENGTH
-                    break
-
-                if self._clock() >= deadline:
-                    status = TrajectoryStatus.TRUNCATED_TIMEOUT
                     break
 
             summary = TrajectorySummary(

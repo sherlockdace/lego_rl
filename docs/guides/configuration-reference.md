@@ -126,10 +126,10 @@ lego_rl:
 | `reset_timeout_s` | `float` | `60.0` | 调度器调用 `make_envs()` 和 `env.reset()` 时，每次调用各自的超时秒数。超时记为 `INFRA_ERROR` 并触发重试。 |
 | `step_timeout_s` | `float` | `30.0` | 单轮 `env.step()` 超时秒数。 |
 | `verify_timeout_s` | `float` | `120.0` | `env.verify()` 最终打分超时秒数。 |
-| `episode_timeout_s` | `float` | `300.0` | 整条 episode 的总软超时秒数。到点后会立即停止继续交互，直接进入 `verify()` 结算当前成果（不误判为 `INFRA_ERROR`）。 |
+| `episode_timeout_s` | `float` | `300.0` | 交互的软时限。到期停止采样，丢弃迟到的响应，不再派发动作。已发出的 `step` 仍受 `step_timeout_s` 约束，返回后验证已有成果。初始化和验证单独计时。 |
 | `infra_error_retries` | `int` | `2` | 初始批量分配、单条轨迹和组级评分各自遇到基础设施故障时的最大重试次数。耗尽后将缺失评分计入基础设施错误，排除在平均奖励之外。 |
 | `infra_retry_backoff_s` | `float` | 独立评测 `0.0`，verl 适配器 `0.5` | `INFRA_ERROR` 指数退避重试的基础等待秒数。 |
-| `retry_after_first_turn` | `bool` | `true` | 是否在策略已采样至少 1 轮后仍对中途 `INFRA_ERROR` 重试。在容器/终端环境（如 Harbor / Terminal-Bench）建议设为 `false`：仅对**首轮前**沙箱启动/镜像拉取失败无偏重试，而对模型行动后引发的容器崩溃直接剔除（配合 `min_group_size`），避免引入 GRPO 组内正向采样偏置（Selection Bias）。 |
+| `retry_after_first_turn` | `bool` | `true` | 设为 `false` 时，仅重试能确认在首轮采样完成前发生的基础设施故障，例如环境分配或初始化失败。硬超时导致进度未知时也不重跑。此设置同时关闭组级判分重试。对带副作用的终端任务建议设为 `false`。 |
 | `max_staleness` | `int \| null` | `null`（关闭） | 异步训练陈旧度过滤上限：若轨迹采样时的 `policy_version` 落后当前步数超过该阈值，则自动过滤丢弃。 |
 | `max_prompt_tokens` | 正整数或 null | `null` | 单轮输入预算。默认 UTF-8 构建器按字节计算。 |
 | `prompt_truncation` | `left`、`right`、`error` | `left` | 超限时从左、右裁剪，或报告错误。 |

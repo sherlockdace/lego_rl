@@ -42,6 +42,6 @@ flowchart TD
 ## 发生故障时看哪里
 
 1. 初始化超时先查 `reset_timeout_s`、后端容量和组分配日志。组分配失败可能没有轨迹文件，错误在 `infra_error_details`。
-2. 区分命令达到时限与执行服务失联。前者保留任务结果供验证器判分，后者按基础设施错误重试并排除缺失评分。组级判分失败复用已有摘要。具体口径见[环境协议](03-environment-and-reward-protocol.md)。
+2. 逐步环境与 `SandboxedAgentHarness` 在自身交互预算耗尽时验证已有成果，验证成功的轨迹标记为 `TRUNCATED_TIMEOUT`。策略服务、工具或验证器抛出的独立超时按基础设施故障处理，缺失评分的轨迹会被排除。组级判分重试复用已有摘要。具体口径见[环境协议](03-environment-and-reward-protocol.md)。
 3. 对比 `total_trajectories`、`retained_trajectories` 和各组取消数。超采达到目标后会取消长尾。提供当前版本并设置 `max_staleness` 时，以轨迹最早的已知版本判定陈旧度。
 4. 查 [沙箱租约](05-sandbox-management.md)、[采样记录](04-sampling-provenance-and-algorithms.md)和[适配器交付](06-verl-integration-and-roadmap.md)。依赖约束和测试入口见 [AGENTS.md](../../AGENTS.md)。

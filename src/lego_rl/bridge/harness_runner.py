@@ -144,6 +144,10 @@ class SandboxedAgentHarness(AgentHarness):
         self._prepare_rollout = prepare_rollout
 
     async def run(self, ctx: HarnessContext) -> RewardResult:
+        """Run the agent in ctx's sandbox and return its score or an infrastructure failure.
+
+        Only expiration of the agent's own budget permits verification of partial work.
+        """
         spec = SandboxSpec.model_validate(ctx.task.sandbox_spec) if ctx.task.sandbox_spec else SandboxSpec()
         handle: SandboxHandle | None = None
         try:
@@ -155,26 +159,18 @@ class SandboxedAgentHarness(AgentHarness):
             ctx.sandbox_provider = self._rollout_provider
             ctx.sandbox_handle = handle
 
+            seconds = ctx.episode_timeout_s
+            budget = asyncio.timeout(seconds if seconds and seconds > 0 else None)
             try:
-                if ctx.episode_timeout_s is not None and ctx.episode_timeout_s > 0:
-                    await asyncio.wait_for(self._run_agent(ctx), timeout=ctx.episode_timeout_s)
-                else:
+                async with budget:
                     await self._run_agent(ctx)
             except TimeoutError:
-                # Soft agent-loop timeout: preserve partial sandbox edits and invoke verifier
-                # (matching EpisodeRunner's episode_timeout_s behavior), while keeping sandbox
-                # acquire/prepare/verify infrastructure timeouts classified as INFRA_ERROR.
+                if not budget.expired():
+                    raise
+            if budget.expired():
                 ctx.metadata["agent_timed_out"] = True
 
             return await _invoke_harness_verifier(self._verifier, ctx)
-        except asyncio.CancelledError:
-            raise
-        except TimeoutError as exc:
-            return RewardResult(
-                reward=0.0,
-                status=VerifyStatus.TIMEOUT,
-                diagnostics={"stage": "sandboxed_harness", "error": str(exc)},
-            )
         except Exception as exc:
             return RewardResult(
                 reward=0.0,

@@ -372,6 +372,40 @@ async def test_oversampling_straggler_cancellation_probes_and_staleness() -> Non
     assert len(packed_trainable) == 2
 
 
+async def test_sampling_deadline_preserves_completed_actions_without_replay() -> None:
+    """Stop a blocked second sample at the episode deadline and verify only the completed turn."""
+    calls: list[int] = []
+
+    def respond(request, turn):
+        """Record turn for each request and stall after the first tool call."""
+        calls.append(turn)
+        if turn:
+            return MockTurnScript(text="late", delay_s=2)
+        return MockTurnScript(
+            text="work",
+            tool_calls=[ToolCall(id="c", name="calculate", arguments={"expression": "2+2"})],
+        )
+
+    coord = GroupRolloutCoordinator(MockPolicyClient(respond), SimpleUTF8TokenBuilder())
+    result = await coord.run_group(
+        _sample_coding_task(),
+        DefaultEnvGroupBuilder(_SimpleCalcEnv),
+        RolloutConfig(
+            group_size=1,
+            episode_timeout_s=0.1,
+            reset_timeout_s=0.1,
+            verify_timeout_s=0.1,
+            step_timeout_s=0.1,
+            infra_error_retries=1,
+            retry_after_first_turn=False,
+        ),
+    )
+    assert calls == [0, 1]
+    assert result.is_valid_group
+    (traj,) = result.group.trajectories
+    assert len(traj.turns) == 1 and traj.meta.status == TrajectoryStatus.TRUNCATED_TIMEOUT
+
+
 async def test_timeouts_length_truncation_step_rewards_and_compaction_split() -> None:
     tokenizer = SimpleUTF8TokenBuilder()
     now = [0.0]
@@ -655,28 +689,36 @@ async def test_sandboxed_and_subprocess_agent_harnesses(tmp_path: Path) -> None:
     assert res.group.trajectories[0].reward == 1.0
     assert provider.active_count == 0
 
-    # TimeoutError inside SandboxedAgentHarness -> TRUNCATED_TIMEOUT (not retried as INFRA_ERROR)
-    timeout_attempts = {"n": 0}
+    # Only the harness deadline can turn a timeout into a scored partial solution.
+    dependency_failed = False
 
     async def slow_agent(ctx: HarnessContext) -> None:
-        timeout_attempts["n"] += 1
+        """Sample via ctx and then stall or signal an independent dependency failure."""
         assert ctx.asgi_app is not None
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=ctx.asgi_app), base_url="http://h") as http:
             await http.post(f"/sessions/{ctx.session_id}/v1/chat/completions", json={"messages": list(ctx.task.prompt)})
-        raise TimeoutError("agent exceeded wall-clock deadline")
+        if dependency_failed:
+            raise TimeoutError("dependency offline")
+        await asyncio.Event().wait()
 
-    timeout_res = await coord.run_group(
-        _sample_coding_task(),
-        DefaultEnvGroupBuilder(
-            lambda: HarnessEnvironment(
-                SandboxedAgentHarness(provider, slow_agent, verifier=verifier, prepare_rollout=_prepare_bugfix_sandbox),
-                use_tcp_server=False,
-            )
-        ),
-        RolloutConfig(group_size=1, min_group_size=1, max_turns=4, infra_error_retries=2),
+    timed_builder = DefaultEnvGroupBuilder(
+        lambda: HarnessEnvironment(
+            SandboxedAgentHarness(provider, slow_agent, verifier=lambda ctx: RewardResult(reward=0.5)),
+            use_tcp_server=False,
+        )
     )
-    assert timeout_attempts["n"] == 1
+    timeout_res = await coord.run_group(
+        _sample_coding_task(), timed_builder, RolloutConfig(group_size=1, episode_timeout_s=0.1)
+    )
     assert timeout_res.group.trajectories[0].meta.status == TrajectoryStatus.TRUNCATED_TIMEOUT
+    assert timeout_res.primary_scores[0].reward == 0.5
+    dependency_failed = True
+    failed = await coord.run_group(
+        _sample_coding_task(), timed_builder, RolloutConfig(group_size=1, infra_error_retries=0)
+    )
+    assert failed.primary_scores == [None] and failed.dropped_infra_errors == 1
+    assert "dependency offline" in failed.infra_error_details[0]
+    assert provider.active_count == 0
 
     # SubprocessAgentHarness injects OPENAI_BASE_URL / LEGO_SESSION_ID, scrubs host secrets, and kills process group on timeout
     captured: dict[str, Any] = {}
