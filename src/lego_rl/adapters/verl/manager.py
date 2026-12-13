@@ -38,12 +38,13 @@ from lego_rl.bridge.environment_config import (
     configured_task_converter,
     convert_task_row,
 )
-from lego_rl.bridge.packer import TrajectoryPacker
+from lego_rl.bridge.packer import PackedSubTrajectory, TrajectoryPacker
 from lego_rl.bridge.policy_client import AbstractPolicyClient, ToolParser
 from lego_rl.bridge.rollout_logger import RolloutJsonlLogger
 from lego_rl.bridge.token_builder import ConversationTokenBuilder, TokenizerProtocol
 from lego_rl.env.protocol import EnvGroupBuilder
 from lego_rl.env.registry import EnvRegistry, resolve_task_environment
+from lego_rl.provenance.records import TrajectoryGroup, TrajectoryRole
 from lego_rl.provenance.store import ProvenanceStore
 
 __all__ = [
@@ -226,6 +227,30 @@ class LegoRolloutWorker:
                 if self._owns_env_registry and self._registry is not None:
                     await self._registry.aclose()
 
+    def _pack_sessions(self, group: TrajectoryGroup, cfg: RolloutConfig) -> list[list[PackedSubTrajectory]]:
+        """Pack group under cfg before publishing. Count each usable primary once, never probes or splits."""
+        sessions = []
+        primaries = 0
+        for traj in group.trajectories:
+            probe = traj.meta.role == TrajectoryRole.BASELINE_PROBE
+            if not traj.meta.is_valid_for_training and not (probe and self._include_non_trainable):
+                continue
+            segments = [
+                sub for sub in self._packer.pack_trajectory(traj, max_response_tokens=cfg.max_response_tokens)
+                if len(sub.response_ids) and (probe or sub.response_mask.any())
+            ]
+            if segments:
+                sessions.append(segments)
+                if traj.meta.role == TrajectoryRole.PRIMARY:
+                    primaries += 1
+        if primaries < cfg.effective_min_group_size:
+            logger.warning(
+                "Group %s has %d usable primary sessions after packing, requires %d",
+                group.group_id, primaries, cfg.effective_min_group_size,
+            )
+            return []
+        return sessions
+
     async def _run_prompt_group(self, prompt: dict[str, Any], *, partition_id: str) -> None:
         """Roll out prompt and publish its group or failure status to partition_id."""
         uid = str(prompt["uid"])
@@ -306,11 +331,13 @@ class LegoRolloutWorker:
                 )
                 return
 
-            trajectories = (
-                list(result.group.trajectories)
-                if self._include_non_trainable
-                else result.group.trainable_trajectories()
-            )
+            sessions = self._pack_sessions(result.group, cfg)
+            if not sessions:
+                await self._tq.async_kv_put(
+                    key=uid, partition_id=partition_id, tag=prompt_status_tag(PROMPT_FAILURE)
+                )
+                return
+
             # Preserve verl V1 trainer/validation required columns (`reward_model`,
             # `data_source`, `raw_prompt`) while stripping internal-only lego-rl keys
             # and prompt-only dataset tensors whose lengths would mismatch packed outputs.
@@ -333,20 +360,7 @@ class LegoRolloutWorker:
             prompt_meta.setdefault("data_source", task.domain)
             prompt_meta.setdefault("reward_model", {})
 
-            session_id = 0
-            for traj in trajectories:
-                packed_subs = [
-                    sub
-                    for sub in self._packer.pack_trajectory(
-                        traj,
-                        max_response_tokens=cfg.max_response_tokens,
-                    )
-                    if len(sub.response_ids) > 0
-                    and (int(sub.response_mask.sum()) > 0 or (self._include_non_trainable and not sub.trainable))
-                ]
-                if not packed_subs:
-                    continue
-
+            for session_id, packed_subs in enumerate(sessions):
                 keys: list[str] = []
                 fields_list: list[dict[str, Any]] = []
                 tags_list: list[dict[str, Any]] = []
@@ -371,19 +385,11 @@ class LegoRolloutWorker:
                     partition_id=partition_id,
                     tag=session_tag(SESSION_FINISHED, session_id),
                 )
-                session_id += 1
 
-            status = PROMPT_FINISHED if session_id > 0 else PROMPT_FAILURE
-            if status == PROMPT_FAILURE:
-                logger.warning(
-                    "Prompt group uid=%s partition=%s produced 0 non-empty sessions; marking PROMPT_FAILURE",
-                    uid,
-                    partition_id,
-                )
             await self._tq.async_kv_put(
                 key=uid,
                 partition_id=partition_id,
-                tag=prompt_status_tag(status),
+                tag=prompt_status_tag(PROMPT_FINISHED),
             )
         except Exception:
             logger.exception("Error executing lego-rl prompt group uid=%s", uid)

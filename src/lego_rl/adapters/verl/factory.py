@@ -13,6 +13,7 @@ Supports 4 universal environment wiring modes (zero hardcoded task types):
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Mapping
 from typing import Any
@@ -167,8 +168,11 @@ def _create_single_worker(
 class _RayLegoRolloutWorkerImpl:
     """Module-level Ray actor target (avoids closure cloudpickle issues across nodes)."""
 
-    def __init__(self, cfg: Any, client: Any) -> None:
-        self._worker = _create_single_worker(cfg, client)
+    async def __init__(self, cfg: Any, client: Any) -> None:
+        """Connect to the queue and build the actor's worker from cfg and the model client."""
+        # TransferQueue's synchronous startup waits on ray.get for controller configuration.
+        backend = await asyncio.to_thread(VerlTransferQueueBackend)
+        self._worker = _create_single_worker(cfg, client, tq_backend=backend)
 
     async def generate_sequences(self, batch: Any) -> None:
         await self._worker.generate_sequences(batch)

@@ -882,3 +882,29 @@ async def test_completed_worker_failure_reaches_manager() -> None:
     with pytest.raises(ConnectionError, match="queue offline"):
         await manager.wait_all()
     await manager.aclose()
+
+
+@pytest.mark.parametrize("minimum, expected", [(2, PROMPT_FAILURE), (1, PROMPT_FINISHED)])
+async def test_publish_only_if_enough_primary_sessions_have_tokens(minimum, expected) -> None:
+    """Check minimum after packing and verify expected status before any partial publication."""
+    from lego_rl.bridge import MockPolicyClient, MockTurnScript
+
+    replies = iter(["ok", "", "probe"])
+    queue = InMemoryTransferQueueBackend()
+    worker = LegoRolloutWorker(
+        policy_client=MockPolicyClient(lambda request, turn: MockTurnScript(text=next(replies))),
+        tokenizer=SimpleUTF8TokenBuilder(),
+        tq_backend=queue,
+        rollout_config=RolloutConfig(group_size=2, min_group_size=minimum, baseline_probe_count=1),
+        default_group_builder=DefaultEnvGroupBuilder(_SimpleMathEnv),
+        include_non_trainable=True,
+        converter=VerlTrajectoryConverter(use_torch=False),
+    )
+    await worker.generate_sequences([{"uid": "demo", "prompt": "hello"}])
+    await worker.aclose()
+    tags = queue.tags["train"]
+    assert tags["demo"]["status"] == expected
+    if expected == PROMPT_FAILURE:
+        assert set(tags) == {"demo"} and not queue.fields
+    else:
+        assert sum(tag.get("is_session", False) for tag in tags.values()) == 2

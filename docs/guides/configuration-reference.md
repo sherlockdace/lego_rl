@@ -64,7 +64,7 @@ uv run lego-rl check-data examples/environments/python_bugfix/data/example.jsonl
 | `custom` | 加载你自定义的任何 `Environment` 类或工厂函数（支持 `pkg.mod.fn` 或 `pkg.mod:fn` 写法，包括 `ToolEnvironment`、`SandboxEnvironment` 等所有任务）。 | • `factory` (`str`, **必填**)：环境工厂路径，如 `examples.environments.python_bugfix.env:create_env`<br>• `kwargs` (`dict`, 可选)：透传给 `factory` 的自定义关键字参数<br>• **自动依赖注入**：若 `factory` 签名包含 `sandbox_provider` 或 `verify_provider`，框架自动按本域（或全局）`sandbox` / `verify_sandbox` 构建并注入对应 `SandboxProvider`<br>• `sandbox` / `verify_sandbox` / `rollout` (可选)：按域覆盖全局沙箱与 rollout 超参 |
 | `custom_group` | 加载你自定义的 `EnvGroupBuilder`（支持自定义组级批量初始化 `make_envs()` 与组级相对打分 `compute_group_rewards()`）。 | • `factory` (`str`, **必填**)：返回 `EnvGroupBuilder` 实例的工厂路径（同样支持 `kwargs` 与 `sandbox_provider` / `verify_provider` 自动注入）<br>• `sandbox` / `verify_sandbox` / `rollout` (可选)：按域覆盖 |
 | `remote_http` | 连接外部独立部署的 `RemoteEnvServer` HTTP 服务（或任意语言实现同协议的 5 端点 REST 微服务）；训练侧零环境依赖。 | • `endpoint` (`str`, **必填**)：远程服务地址，如 `http://env-server:8100`<br>• `lease_ttl_s` (`float`, 默认 `600.0`)：单条 session 租约秒数，超时服务端自动回收<br>• `timeout_s` (`float`, 默认 `60.0`)：单次 HTTP 请求超时秒数<br>• `use_task_id_only` (`bool`, 默认 `false`)：设为 `true` 时客户端只传 `task_id`，隐藏测试集与 `ground_truth` 永不离开远程服务端<br>• `rollout` (可选)：按域覆盖全局 `lego_rl.rollout` |
-| `harness` | 外部智能体通过会话代理发起策略请求，自己控制交互。 | `harness` 为工厂路径，`kwargs` 为可选参数。默认 `use_tcp_server=true`、`proxy_host=127.0.0.1`、`proxy_port=0`、`model_name=lego-rl-policy`、`enforce_sampling_params=true`。同一协调器共享代理。 |
+| `harness` | 外部智能体控制交互。独立评测可自带模型，训练时通过会话代理采样。 | `harness` 为工厂路径，`kwargs` 为可选参数。默认 `use_tcp_server=true`、`proxy_host=127.0.0.1`、`proxy_port=0`、`model_name=lego-rl-policy`、`enforce_sampling_params=true`。同一协调器共享代理。 |
 
 **多域混合配置示例（含按域独立沙箱与按域 `rollout` 超参）**：
 
@@ -119,7 +119,7 @@ lego_rl:
 | 参数 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `group_size` | `int` | 独立评测默认 `1`，verl 适配器继承 `actor_rollout_ref.rollout.n`（默认 `1`；纯 Python 直调 `RolloutConfig()` 默认 `8`） | 每道题并发采样多少条轨迹（GRPO 的 `G`）。支持单样本通过 `__rollout_n__` 动态覆盖。 |
-| `min_group_size` | `int \| null` | `group_size` | **Partial-Group Fallback 阈值**：若同组中部分轨迹发生 `INFRA_ERROR` 被剔除，只要剩余有效轨迹 `>= min_group_size`，该组依然进入训练，不浪费其余已跑完的算力；否则整组丢弃。 |
+| `min_group_size` | `int \| null` | `group_size` | 每组最少有效主轨迹数。独立评测按有效评分判断。verl 写入队列前还会检查打包后有可训练 token 的主轨迹数，探针和额外分段不计入。 |
 | `oversample_size` | `int \| null` | `null`（关闭） | **组内超采 + 早停**：例如 `group_size=8, oversample_size=10` 时，先同时启动 10 条 rollout，一旦凑满 8 条有效轨迹立刻取消剩余 2 条长尾（straggler）并回收其沙箱。 |
 | `baseline_probe_count` | `int` | `0`（关闭） | 每组额外启动多少条 `role=BASELINE_PROBE` 的探针轨迹（不计入梯度更新，用于基线方差缩减或额外采样观测）。 |
 | `max_turns` | `int` | `16` | 单条轨迹最多允许与环境交互多少轮。单轮代码生成设为 `1`；多轮工具/终端 Agent 一般设 `8~30`。 |

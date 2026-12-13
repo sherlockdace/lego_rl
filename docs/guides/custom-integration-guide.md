@@ -258,7 +258,20 @@ if __name__ == "__main__":
 
 ### 3.1 交互与采样
 
-`AgentHarness.run(ctx)` 控制交互，调用 `ctx.base_url` 下的 Chat Completions 服务并返回 `RewardResult`。独立评测和适配器使用相同的 Harness 工厂。外部程序通过会话地址访问代理，进程内实现也可用 `use_tcp_server: false` 和 `httpx.ASGITransport(app=ctx.asgi_app)`。参见[混合工作流测试](../../tests/test_environment_config.py)。
+`AgentHarness.run(ctx)` 自行管理模型、工具、上下文和 SDK 重试，完成验证后返回 `RewardResult`。未捕获的异常按基础设施错误处理。框架不会从某个 SDK 的异常中推断任务得分。
+
+自带模型的智能体可以直接做独立评测。将下面的工厂路径替换为自己的实现。
+
+```python
+from lego_rl.bridge import evaluate_from_config
+
+cfg = {"environment": {"harness": "my_tasks.agent:create_harness"}}
+report = await evaluate_from_config(cfg, [{"task_id": "case-1"}])
+```
+
+省略 `policy_client` 时，`ctx.base_url` 和 `ctx.asgi_app` 都为 `None`，不会启动代理。记录的轮数只包含代理观察到的采样。没有采样记录的有效评分仍计入评测，不能用于训练。若设置 `retry_after_first_turn: false`，框架在无法确定外部智能体是否已经行动时不会重跑。
+
+逐步交互环境需要 `policy_client`。为 Harness 传入客户端后，外部程序可通过 `ctx.base_url` 调用 Chat Completions，进程内实现也可用 `use_tcp_server: false` 和 `httpx.ASGITransport(app=ctx.asgi_app)`。接入 verl 时，需通过该代理调用训练策略以记录真实采样。参见[混合工作流测试](../../tests/test_environment_config.py)。
 
 代理把请求交给当前策略客户端。能否获得精确 token、logprob 与 top-k 取决于该客户端和推理引擎。代理支持把完整结果编码成 SSE 帧，收到首帧的时间包含完整采样等待。上下文重写会影响[轨迹切分](../architecture/04-sampling-provenance-and-algorithms.md)。
 
@@ -266,7 +279,8 @@ if __name__ == "__main__":
 
 只要你的 CLI Agent 支持通过环境变量指定 OpenAI 兼容接口，`SubprocessAgentHarness` 就能零改造直接拉起它：
 
-`SubprocessAgentHarness` 会自动给子进程注入以下环境变量：
+`SubprocessAgentHarness` 会注入下列变量。其中 `OPENAI_*` 仅在启用代理时由框架设置。子进程默认过滤宿主机的敏感凭证。
+
 - `OPENAI_BASE_URL`：`http://127.0.0.1:<port>/sessions/{sid}/v1`
 - `OPENAI_API_KEY`：`ctx.api_key`
 - `OPENAI_MODEL`：`ctx.model`

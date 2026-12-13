@@ -217,3 +217,33 @@ async def test_mixed_harness_and_step_workflows_share_eval(
     assert report.valid_groups == 2
     assert report.metrics["domain/step/reward/mean"] == report.metrics["domain/agent/reward/mean"] == 1
     assert [len(group.group.trajectories[0].turns) for group in report.group_results] == [1, 2]
+
+
+async def test_step_environment_requires_a_policy() -> None:
+    """Report the configuration error directly instead of retrying the episode."""
+    cfg = {"environment": {"factory": f"{__name__}:make_quiz"}}
+    with pytest.raises(ValueError, match="policy_client"):
+        await evaluate_from_config(cfg, [{"task_id": "one"}])
+
+
+@pytest.mark.parametrize("with_proxy", [False, True])
+async def test_external_harness_can_return_a_score_without_model_calls(
+    monkeypatch: pytest.MonkeyPatch, with_proxy: bool
+) -> None:
+    """Register an external agent via monkeypatch and optionally offer a proxy via with_proxy."""
+    from lego_rl.bridge import AgentHarness, HarnessContext
+
+    class ExternalAgent(AgentHarness):
+        async def run(self, ctx: HarnessContext) -> RewardResult:
+            """Use the task from ctx and return an independently verified score."""
+            assert (ctx.base_url is not None) == (ctx.asgi_app is not None) == with_proxy
+            return RewardResult(reward=0.75, success=True)
+
+    monkeypatch.setattr(f"{__name__}.external", ExternalAgent, raising=False)
+    cfg = {"environment": {"harness": f"{__name__}:external", "use_tcp_server": False}}
+    kwargs = {"policy_client": MockPolicyClient(lambda *_: pytest.fail("unexpected sampling"))} if with_proxy else {}
+    report = await evaluate_from_config(cfg, [{"task_id": "opaque"}], **kwargs)
+    assert report.valid_groups == 1 and report.dropped_infra_errors == 0
+    (traj,) = report.group_results[0].group.trajectories
+    assert traj.reward == 0.75 and traj.success
+    assert not traj.meta.trainable and not traj.turns

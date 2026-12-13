@@ -143,7 +143,7 @@ def eval_tool_parser(lego_cfg: Any) -> ToolParser | None:
 async def evaluate_from_config(
     lego_cfg: Any,
     rows: Sequence[TaskSpec | Mapping[str, Any]],
-    policy_client: AbstractPolicyClient,
+    policy_client: AbstractPolicyClient | None = None,
     *,
     tokenizer: ConversationTokenBuilder | TokenizerProtocol | None = None,
     tool_parser: ToolParser | None = None,
@@ -152,7 +152,8 @@ async def evaluate_from_config(
     """Run standalone evaluation from the lego_rl node and return per-task results.
 
     Convert raw rows with the configured converter or native schema. TaskSpec inputs
-    bypass conversion. The caller owns policy_client. For exact token budgets supply
+    bypass conversion. Omit policy_client for harnesses that run their own model.
+    The caller owns any supplied policy_client. For exact token budgets supply
     its tokenizer, otherwise text evaluation uses UTF-8 bytes. Limit concurrent
     groups with max_concurrency. An explicit tool_parser overrides the configured text parser.
     """

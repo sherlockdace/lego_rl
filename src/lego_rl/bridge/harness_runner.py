@@ -1,10 +1,4 @@
-"""External black-box Agent Harness abstractions & policy-free sandbox orchestration.
-
-Bridges arbitrary external Agent Harnesses (SWE-agent, OpenHands, Codex CLI,
-Claude Code, OpenAI SDK loops) into ``lego-rl``'s unified ``EpisodeRunner`` ->
-``GroupRolloutCoordinator`` -> ``LegoRolloutWorker`` -> ``verl`` TransferQueue
-pipeline with zero duplicated scheduling, retry, or provenance code.
-"""
+"""Run external agents with optional policy tracing and sandbox isolation."""
 
 from __future__ import annotations
 
@@ -64,7 +58,7 @@ class HarnessContext:
     """Runtime connection & sandbox context injected into an ``AgentHarness``."""
 
     task: TaskSpec
-    base_url: str
+    base_url: str | None
     session_id: str
     api_key: str = "lego-rl-local"
     model: str = "lego-rl-policy"
@@ -103,12 +97,11 @@ async def _invoke_harness_verifier(verifier: HarnessVerifyHook, ctx: HarnessCont
 
 
 class AgentHarness(ABC):
-    """Minimal contract for wrapping an external black-box Agent Harness for RL training.
+    """External agent contract shared by standalone evaluation and training.
 
-    Implementations receive a ``HarnessContext`` containing an OpenAI-compatible
-    ``base_url`` (pointing at ``LocalHarnessProxy``'s ``/sessions/{sid}/v1`` route)
-    that transparently captures exact TITO ``token_ids``, ``rollout_logprobs``,
-    ``rollout_topk_*`` (for ``verl`` Score Centering), and ``routed_experts``.
+    The agent owns its model calls, tools and retry logic. A supplied policy
+    exposes a tracked Chat Completions endpoint through ``ctx.base_url``.
+    An external agent can return a verified score without using that endpoint.
     """
 
     @abstractmethod
@@ -183,16 +176,10 @@ class SandboxedAgentHarness(AgentHarness):
 
 
 class SubprocessAgentHarness(AgentHarness):
-    """Launches a black-box CLI agent subprocess wired to ``LocalHarnessProxy``.
+    """Launch a CLI agent with task and session IDs and optional sandbox details.
 
-    Passes standard OpenAI environment variables so unmodified CLI agents work
-    out of the box:
-    - ``OPENAI_BASE_URL`` = ``ctx.base_url`` (``http://127.0.0.1:<port>/sessions/{sid}/v1``)
-    - ``OPENAI_API_KEY``  = ``ctx.api_key``
-    - ``OPENAI_MODEL``    = ``ctx.model``
-    - ``LEGO_SESSION_ID`` = ``ctx.session_id``
-    - ``LEGO_TASK_ID``    = ``ctx.task.task_id``
-    - ``LEGO_SANDBOX_ID`` = ``ctx.sandbox_handle.sandbox_id`` (when sandbox attached)
+    When a policy proxy is available, point the CLI at its OpenAI-compatible
+    endpoint via OPENAI_BASE_URL, OPENAI_API_KEY and OPENAI_MODEL.
     """
 
     def __init__(
@@ -217,6 +204,7 @@ class SubprocessAgentHarness(AgentHarness):
         self._scrub_host_env = scrub_host_env
 
     async def run(self, ctx: HarnessContext) -> RewardResult:
+        """Run the CLI with ctx and pass its bounded output to the verifier."""
         argv = list(self._command(ctx) if callable(self._command) else self._command)
         if not argv:
             return RewardResult(
@@ -227,15 +215,9 @@ class SubprocessAgentHarness(AgentHarness):
 
         env = scrub_sensitive_env(dict(os.environ)) if self._scrub_host_env else dict(os.environ)
         env.update(self._extra_env)
-        env.update(
-            {
-                "OPENAI_BASE_URL": ctx.base_url,
-                "OPENAI_API_KEY": ctx.api_key,
-                "OPENAI_MODEL": ctx.model,
-                "LEGO_SESSION_ID": ctx.session_id,
-                "LEGO_TASK_ID": ctx.task.task_id,
-            }
-        )
+        env.update(LEGO_SESSION_ID=ctx.session_id, LEGO_TASK_ID=ctx.task.task_id)
+        if ctx.base_url is not None:
+            env.update(OPENAI_BASE_URL=ctx.base_url, OPENAI_API_KEY=ctx.api_key, OPENAI_MODEL=ctx.model)
         if ctx.sandbox_handle is not None:
             env["LEGO_SANDBOX_ID"] = ctx.sandbox_handle.sandbox_id
             if ctx.sandbox_handle.endpoint:
@@ -288,11 +270,8 @@ class SubprocessAgentHarness(AgentHarness):
 class HarnessEnvironment(Environment):
     """Adapter presenting any ``AgentHarness`` to ``EpisodeRunner`` / ``GroupRolloutCoordinator``.
 
-    Rather than driving ``reset -> step -> verify`` directly, ``EpisodeRunner``
-    detects ``HarnessEnvironment``, opens a tracked session on its shared
-    ``LocalHarnessProxy``, runs ``harness.run(ctx)``, and materializes the
-    captured TITO ``Trajectory`` so GRPO group scheduling, retries, straggler
-    cancellation, and ``verl`` ``TransferQueue`` publishing work identically.
+    The harness owns the loop and verification. A policy client optionally
+    supplies tracked sampling for callers that need token trajectories.
     """
 
     def __init__(
@@ -320,10 +299,8 @@ class HarnessEnvironment(Environment):
         task: TaskSpec,
         seed: int | None = None,
     ) -> tuple[Observation, list[ToolSchema]]:
-        raise RuntimeError(
-            "HarnessEnvironment is executed via EpisodeRunner/GroupRolloutCoordinator "
-            "(backed by LocalHarnessProxy), not direct reset()/step() calls."
-        )
+        """Reject direct resets. The Harness receives task and seed in its context."""
+        raise RuntimeError("Use run_harness(ctx) to execute a HarnessEnvironment.")
 
     async def step(self, action: Action) -> StepResult:
         raise RuntimeError("HarnessEnvironment does not support direct step() calls.")
@@ -342,43 +319,22 @@ def _extract_last_assistant_text(messages: list[dict[str, Any]]) -> str:
     return ""
 
 
-def _make_harness_infra_result(
-    *,
-    episode_id: str,
-    group_id: str,
-    task_id: str,
-    role: TrajectoryRole,
-    trainable: bool,
-    detail: str,
-    num_turns: int = 0,
-) -> tuple[Trajectory, TrajectorySummary, RewardResult | None]:
-    traj = Trajectory(
-        meta=TrajectoryMeta(
-            episode_id=episode_id,
-            group_id=group_id,
-            task_id=task_id,
-            role=role,
-            trainable=trainable,
-            status=TrajectoryStatus.INFRA_ERROR,
-            error_detail=detail,
-        ),
-    )
-    summary = TrajectorySummary(task_id=task_id, num_turns=num_turns)
-    return traj, summary, None
-
-
 class HarnessEpisodeExecutor:
-    """Executes ``HarnessEnvironment`` episodes against a shared ``LocalHarnessProxy``."""
+    """Executes ``HarnessEnvironment`` episodes with optional model tracing."""
 
     def __init__(
         self,
-        policy_client: AbstractPolicyClient,
+        policy_client: AbstractPolicyClient | None,
         token_builder: ConversationTokenBuilder,
         *,
         provenance_store: ProvenanceStore | None = None,
         tool_parser: ToolParser | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        """Use policy_client and token_builder for tracing, or None for independent execution.
+
+        provenance_store and tool_parser serve tracked turns. clock supplies lease times.
+        """
         self._policy_client = policy_client
         self._token_builder = token_builder
         self._provenance_store = provenance_store
@@ -387,7 +343,10 @@ class HarnessEpisodeExecutor:
         self._proxy: LocalHarnessProxy | None = None
         self._proxy_lock = asyncio.Lock()
 
-    async def _ensure_proxy(self, env: HarnessEnvironment, config: Any) -> LocalHarnessProxy:
+    async def _ensure_proxy(self, env: HarnessEnvironment, config: Any) -> LocalHarnessProxy | None:
+        """Provide a shared proxy for env with config defaults only when a policy was supplied."""
+        if self._policy_client is None:
+            return None
         async with self._proxy_lock:
             if self._proxy is None:
                 self._proxy = LocalHarnessProxy(
@@ -420,93 +379,87 @@ class HarnessEpisodeExecutor:
         role: TrajectoryRole,
         trainable: bool,
     ) -> tuple[Trajectory, TrajectorySummary, RewardResult | None]:
+        """Run env on task with config and seed, returning trajectory, summary and verified score.
+
+        group_id and role identify the run. Only tracked turns can be trainable.
+        """
         episode_id = f"ep-{uuid.uuid4().hex[:10]}"
         proxy = await self._ensure_proxy(env, config)
-        lease_ttl_s = max(config.reset_timeout_s + config.episode_timeout_s + config.verify_timeout_s + 60.0, 300.0)
-        sid = proxy.open_session(
-            task_id=task.task_id,
-            group_id=group_id,
-            session_id=episode_id,
-            lease_ttl_s=lease_ttl_s,
-            sampling_params=config.sampling_params,
-            enforce_sampling_params=env.enforce_sampling_params,
-            record_rollout_logprobs=config.record_rollout_logprobs,
-            record_sampling_logprobs=config.record_sampling_logprobs,
-            record_stability_info=config.record_stability_info,
-            max_turns=config.max_turns,
-            max_prompt_tokens=config.max_prompt_tokens,
-            max_response_tokens=config.max_response_tokens,
-            prompt_truncation=config.prompt_truncation,
-            role=role,
-            trainable=trainable,
-        )
+        if proxy is not None:
+            lease_ttl_s = max(config.reset_timeout_s + config.episode_timeout_s + config.verify_timeout_s + 60.0, 300.0)
+            proxy.open_session(
+                task_id=task.task_id,
+                group_id=group_id,
+                session_id=episode_id,
+                lease_ttl_s=lease_ttl_s,
+                sampling_params=config.sampling_params,
+                enforce_sampling_params=env.enforce_sampling_params,
+                record_rollout_logprobs=config.record_rollout_logprobs,
+                record_sampling_logprobs=config.record_sampling_logprobs,
+                record_stability_info=config.record_stability_info,
+                max_turns=config.max_turns,
+                max_prompt_tokens=config.max_prompt_tokens,
+                max_response_tokens=config.max_response_tokens,
+                prompt_truncation=config.prompt_truncation,
+                role=role,
+                trainable=trainable,
+            )
         ctx = HarnessContext(
             task=task,
-            base_url=proxy.session_base_url(sid),
-            session_id=sid,
+            base_url=proxy.session_base_url(episode_id) if proxy else None,
+            session_id=episode_id,
             model=env.model_name,
             seed=seed,
             max_turns=config.max_turns,
             episode_timeout_s=config.episode_timeout_s,
-            asgi_app=proxy.app,
+            asgi_app=proxy.app if proxy else None,
         )
 
-        finished = False
+        meta = TrajectoryMeta(
+            episode_id=episode_id, group_id=group_id, task_id=task.task_id, role=role, trainable=False
+        )
 
-        def _infra(detail: str, turns: int = 0) -> tuple[Trajectory, TrajectorySummary, RewardResult | None]:
-            return _make_harness_infra_result(
-                episode_id=episode_id,
-                group_id=group_id,
-                task_id=task.task_id,
-                role=role,
-                trainable=trainable,
-                detail=detail,
-                num_turns=turns,
-            )
+        def _infra(detail: str) -> tuple[Trajectory, TrajectorySummary, None]:
+            """Report detail without a score and preserve the number of tracked turns for retry policy."""
+            count = proxy.get_session_turn_count(episode_id) if proxy else 0
+            meta.status = TrajectoryStatus.INFRA_ERROR
+            meta.error_detail = detail
+            return Trajectory(meta=meta), TrajectorySummary(task_id=task.task_id, num_turns=count), None
 
-        async def _abort_infra(detail: str) -> tuple[Trajectory, TrajectorySummary, RewardResult | None]:
-            nonlocal finished
-            turns_count = proxy.get_session_turn_count(sid)
-            await proxy.abort_session(sid)
-            finished = True
-            return _infra(detail, turns_count)
-
+        hard_limit = config.reset_timeout_s + config.episode_timeout_s + config.verify_timeout_s
         try:
-            reward_res = await asyncio.wait_for(
-                env.run_harness(ctx),
-                timeout=config.reset_timeout_s + config.episode_timeout_s + config.verify_timeout_s,
-            )
-            truncated_by_budget, last_error = proxy.get_session_diagnostics(sid)
-            if last_error is not None:
-                return await _abort_infra(last_error)
-
+            reward_res = await asyncio.wait_for(env.run_harness(ctx), timeout=hard_limit)
+            truncated, error = proxy.get_session_diagnostics(episode_id) if proxy else (False, None)
+            if error is not None:
+                return _infra(error)
             if reward_res.status != VerifyStatus.OK:
-                return await _abort_infra(
-                    f"Harness verify returned {reward_res.status.value}: {reward_res.diagnostics}"
-                )
+                return _infra(f"Harness verify returned {reward_res.status.value}: {reward_res.diagnostics}")
 
             if ctx.metadata.get("agent_timed_out"):
-                traj_status = TrajectoryStatus.TRUNCATED_TIMEOUT
-            elif truncated_by_budget:
-                traj_status = TrajectoryStatus.TRUNCATED_LENGTH
-            else:
-                traj_status = TrajectoryStatus.COMPLETED
+                meta.status = TrajectoryStatus.TRUNCATED_TIMEOUT
+            elif truncated:
+                meta.status = TrajectoryStatus.TRUNCATED_LENGTH
 
-            try:
-                traj, messages = await proxy.afinish_session_with_messages(
-                    sid,
+            if proxy is None:
+                traj = Trajectory(
+                    meta=meta,
                     reward=reward_res.reward,
                     success=reward_res.success,
-                    status=traj_status,
                     reward_components=reward_res.components,
                     diagnostics=reward_res.diagnostics,
                 )
-            except KeyError:
-                finished = True
-                return _infra(f"Harness session '{sid}' expired before completion.")
-            finished = True
+                return traj, TrajectorySummary(task_id=task.task_id), reward_res
+
+            traj, messages = await proxy.afinish_session_with_messages(
+                episode_id,
+                reward=reward_res.reward,
+                success=reward_res.success,
+                status=meta.status,
+                reward_components=reward_res.components,
+                diagnostics=reward_res.diagnostics,
+            )
             if not traj.turns:
-                return _infra("Harness completed without issuing any tracked LLM turns.")
+                traj.meta.trainable = False
             summary = TrajectorySummary(
                 task_id=task.task_id,
                 messages=messages,
@@ -515,17 +468,10 @@ class HarnessEpisodeExecutor:
             )
             return traj, summary, reward_res
         except TimeoutError:
-            _, last_error = proxy.get_session_diagnostics(sid)
-            hard_limit = config.reset_timeout_s + config.episode_timeout_s + config.verify_timeout_s
-            return await _abort_infra(
-                last_error or f"Harness watchdog timed out without verification after {hard_limit:.1f}s"
-            )
-        except asyncio.CancelledError:
-            await proxy.abort_session(sid)
-            finished = True
-            raise
+            return _infra(f"Harness timed out without verification (watchdog limit {hard_limit:.1f}s)")
         except Exception as exc:
-            return await _abort_infra(f"Harness execution infrastructure error: {exc}")
+            return _infra(f"Harness execution infrastructure error: {exc}")
         finally:
-            if not finished:
-                await proxy.abort_session(sid)
+            if proxy is not None:
+                # Idempotent after finish, also releases records on failure or cancellation.
+                await proxy.abort_session(episode_id)

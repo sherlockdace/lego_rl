@@ -25,6 +25,9 @@ verl = [
     "verl @ git+https://github.com/verl-project/verl.git@da2978ea1dff19a50f3e19606c31db41f785eb78 ; python_version < '3.13'",
     # Required by the V1 backend and pinned in the same upstream requirements.txt.
     "TransferQueue==0.1.12 ; python_version < '3.13'",
+    # Imported by pinned verl V1 padding and request routing at startup.
+    "einops ; python_version < '3.13'",
+    "cachetools ; python_version < '3.13'",
 ]
 k8s = ["kubernetes"]
 

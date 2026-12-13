@@ -21,6 +21,8 @@
 | 采样 | [VerlPolicyClient 与 VerlContinuousTokenBuilder](../../src/lego_rl/adapters/verl/llm_client.py) 按每轮[剩余预算](04-sampling-provenance-and-algorithms.md)请求生成，处理实际 token、工具调用、模型版本和可选采样信息。 |
 | 交付 | [converter](../../src/lego_rl/adapters/verl/converter.py) 转换[对齐后的轨迹](04-sampling-provenance-and-algorithms.md)，[tq_backend](../../src/lego_rl/adapters/verl/tq_backend.py) 写入原生队列。组无效时标记失败，基础设施错误不产生零分样本。 |
 
+训练和验证分区都需要真实策略采样。Worker 在写入第一条会话前，按该分区的 `min_group_size` 检查打包后仍含可训练 token 的主轨迹数。一条主轨迹即使切成多段也只计一次。探针和仅有评分的结果不计入。数量不足时只写入 `PROMPT_FAILURE`，可在独立评测中查看有效评分。
+
 本地和 Ray 派发都会立即返回。调用 `await manager.wait_all()` 等待派发和 Worker 内的评测全部结束。无效组沿用队列中的 `PROMPT_FAILURE` 标记。对于队列写入失败等后台任务未处理的异常，管理器和 Worker 各自保留首个未报告的异常，在后续提交、等待或关闭时向调用方抛出。关闭时即使发生异常也会执行资源清理。
 
 ## 3. 验证与升级

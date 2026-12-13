@@ -185,7 +185,7 @@ class GroupRolloutCoordinator:
 
     def __init__(
         self,
-        policy_client: AbstractPolicyClient,
+        policy_client: AbstractPolicyClient | None,
         tokenizer: ConversationTokenBuilder | TokenizerProtocol,
         *,
         provenance_store: ProvenanceStore | None = None,
@@ -194,6 +194,11 @@ class GroupRolloutCoordinator:
         episode_runner: EpisodeRunner | None = None,
         rollout_logger: RolloutJsonlLogger | None = None,
     ) -> None:
+        """Use episode_runner or build one with policy_client and tokenizer.
+
+        Omit the policy for self-contained harnesses. provenance_store, context_compactor
+        and tool_parser configure tracked turns. rollout_logger receives group diagnostics.
+        """
         self._runner = episode_runner or EpisodeRunner(
             policy_client=policy_client,
             tokenizer=tokenizer,

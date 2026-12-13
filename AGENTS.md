@@ -6,13 +6,14 @@ This file records durable engineering decisions for all agents and contributors.
 
 ## 1. Project Mission & Scope
 
-**`lego-rl`** is an independent framework for agent environments, verifiers, sandboxes, and evaluation. Users can drive an environment directly or call `lego_rl.bridge.evaluate_from_config` without installing or importing a training adapter.
+**`lego-rl`** provides reusable agent environments for RL training and standalone evaluation. Both uses share task execution, sandboxing, and verification. Trainer adapters turn recorded interactions into the data each runtime needs. Users can drive an environment directly or call `lego_rl.bridge.evaluate_from_config` without installing or importing a training adapter.
 
 ### Design principles — 简洁但不简陋
 
 - **Start from a real use case.** Identify the user-visible failure, integration difficulty, or measured bottleneck. Choose the smallest complete solution that handles errors, cancellation, and cleanup. A review comment is a hypothesis until checked.
 - **Keep the common path short.** A new task should normally need a factory, its verification logic, and an explicit configuration. Keep task-specific prompts, reward rules, data conversion, and file layouts in the task package. Users should be able to add a task without editing the scheduler or a trainer adapter.
-- **Give workflows equal standing.** A caller can drive an environment step by step, or an existing agent can own the loop through a Harness. Share lifecycle, failure, and scoring semantics. Preserve each workflow's natural interface and avoid requiring methods it cannot implement.
+- **Give workflows equal standing.** A caller can drive an environment step by step, or an existing agent can own the loop through a Harness. Share lifecycle, failure, and scoring semantics. The Harness owns its model SDK, context, tools, and internal retries. The framework manages the attempt deadline and resources it owns. Consume explicit verification results and leave SDK-specific recovery to the Harness.
+- **Distinguish a score from a training sample.** Accept verified scores in standalone evaluation even when the agent supplies its own model. Never invent model calls, tokens, or log probabilities. For training, preserve real sampling records and check usable primary trajectories after packing, before publishing a group. Probes and context splits cannot make up a missing primary.
 - **Separate independent choices.** Task format, workflow, sandbox backend, runtime isolation, pooling, and trainer integration can vary independently. For example, loading a Harbor task does not require the Harbor backend. See [sandbox composition](docs/architecture/05-sandbox-management.md).
 - **Prefer explicit configuration.** Several readable YAML recipes are fine. Add a setting when users need a meaningful choice. Keep defaults and precedence easy to trace, and share parsing between preflight and execution.
 - **Refactor around responsibilities.** Extract a boundary when it isolates a dependency, removes competing implementations of a rule, or lets callers replace a component they actually use. Function length alone is a weak signal. Avoid speculative registries, base classes, wrappers, and new dependencies.
@@ -92,6 +93,7 @@ Read the relevant guide or design document before changing a component. Check it
   - For a bug report, reproduce it on the current revision when feasible, then repeat the same check after the fix. If reproduction is unavailable, state the evidence and uncertainty. Distinguish local simulations from real service or GPU runs.
   - Prefer a small behavioral regression test that fails for the original bug. Reuse existing coverage and remove obsolete duplication. Avoid tests coupled to implementation details, arbitrary coverage targets, or extra CI gates without a demonstrated need.
   - Keep all packages CPU-testable with `uv run --locked pytest` without `verl`, `torch`, or GPUs. Preserve tests for import boundaries, TITO prefix continuity and truncation, exclusion of infrastructure failures, and provenance TTL cleanup.
+  - When changing trainer integration, verify the pinned runtime’s training and validation data paths where available. Report which components were real, which were simulated, and whether a training step ran.
   - GPU smoke tests are opt-in. On a GPU host with the pinned `verl` and SGLang or vLLM installed, use the following command.
     ```bash
     LEGO_RL_RUN_GPU_TESTS=1 \

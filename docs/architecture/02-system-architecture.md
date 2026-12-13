@@ -11,7 +11,7 @@ flowchart TD
     G --> P[EpisodeRunner]
     P --> E
     P --> H[HarnessEpisodeExecutor]
-    H --> X[LocalHarnessProxy]
+    H -->|注入策略时| X[LocalHarnessProxy]
     P --> C[AbstractPolicyClient]
     X --> C
     E --> T[工具或远程服务]
@@ -27,7 +27,7 @@ flowchart TD
 | [environment_config](../../src/lego_rl/bridge/environment_config.py) | 转换输入，按域绑定工厂和共享资源。注册表持有它所构建的 Provider 和组工厂，关闭时逆序释放。 |
 | [eval_runner](../../src/lego_rl/bridge/eval_runner.py) | 按域路由，限制同时运行的任务组，按输入顺序返回报告。独立入口关闭注册表和协调器，调用方保留策略客户端。 |
 | [coordinator](../../src/lego_rl/bridge/coordinator.py) | 批量申请，启动主轨迹和可选探针，处理超采、陈旧度、组级判分和资源回收。 |
-| [episode](../../src/lego_rl/bridge/episode.py) | 逐次执行、超时、重试和关闭。逐步环境在每轮调用策略与 step。已有智能体通过 [Harness](../../src/lego_rl/bridge/harness_runner.py) 自行推进循环，通过代理请求策略。两条路径共享组调度和评分契约。 |
+| [episode](../../src/lego_rl/bridge/episode.py) | 逐次执行、超时、重试和关闭。逐步环境在每轮调用策略与 step。已有智能体通过 [Harness](../../src/lego_rl/bridge/harness_runner.py) 自行推进循环，可自带模型评测或通过代理请求策略。两条路径共享组调度和评分契约。 |
 | [sandbox](../../src/lego_rl/sandbox/) | 为命令、文件传输、验证工作区提供租约。远程环境由服务端管理工作区。 |
 | [provenance](../../src/lego_rl/provenance/) 与 [packer](../../src/lego_rl/bridge/packer.py) | 保存采样信息、按前缀连续性切段并对齐字段。训练框架专用转换在 [adapters](../../src/lego_rl/adapters/) 中。 |
 

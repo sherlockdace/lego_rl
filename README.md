@@ -2,7 +2,7 @@
 
 English | [简体中文](README_CN.md)
 
-Build agent environments, run tools, and verify outcomes. A task can run in Python, behind an HTTP service, or in a sandbox. Standalone evaluation needs no trainer, GPU, or API key when using a mock policy.
+Use the same agent environments, tools, and verifiers for RL training and standalone evaluation. A task can run in Python, behind an HTTP service, or in a sandbox. Standalone evaluation needs no trainer, GPU, or API key when using a mock policy.
 
 ## Run a complete episode on CPU
 
@@ -35,7 +35,7 @@ uv run pytest
 | Goal | Start here |
 | --- | --- |
 | Drive an environment from your own loop | [Environment protocol](docs/architecture/03-environment-and-reward-protocol.md) with `reset`, `step`, `verify`, and `close` |
-| Evaluate one or more domains | Pass the `lego_rl` node, task rows or `TaskSpec` objects, and a policy client to [evaluate_from_config](src/lego_rl/bridge/eval_runner.py). For exact token budgets pass the model's tokenizer. |
+| Evaluate one or more domains | Pass the `lego_rl` node, task rows or `TaskSpec` objects, and a policy client to [evaluate_from_config](src/lego_rl/bridge/eval_runner.py). Harnesses with their own model can omit the client. For exact token budgets pass the model's tokenizer. |
 | Add a tool, verifier, remote service, or harness | [Integration guide](docs/guides/custom-integration-guide.md) and [examples](examples/README.md) |
 | Choose workspace persistence, isolation, and pooling | [Sandbox selection](docs/architecture/05-sandbox-management.md). Install optional providers with `uv sync --extra harbor` or `uv sync --extra k8s`. |
 | Attach a training runtime | [Optional verl V1 adapter](docs/architecture/06-verl-integration-and-roadmap.md) owns prompt conversion, engine sampling and TransferQueue publishing. Training algorithms live upstream. |

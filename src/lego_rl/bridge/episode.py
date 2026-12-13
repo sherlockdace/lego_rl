@@ -79,7 +79,7 @@ class EpisodeRunner:
 
     def __init__(
         self,
-        policy_client: AbstractPolicyClient,
+        policy_client: AbstractPolicyClient | None,
         tokenizer: ConversationTokenBuilder | TokenizerProtocol,
         *,
         provenance_store: ProvenanceStore | None = None,
@@ -87,6 +87,11 @@ class EpisodeRunner:
         tool_parser: ToolParser | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        """Drive steps with policy_client or run independent harnesses when it is None.
+
+        tokenizer, context_compactor, tool_parser and provenance_store serve tracked
+        model turns. clock gives monotonic seconds for the episode deadline.
+        """
         self._policy_client = policy_client
         self._token_builder = ensure_token_builder(tokenizer)
         self._provenance_store = provenance_store
@@ -158,8 +163,11 @@ class EpisodeRunner:
                     ),
                     timeout=hard_watchdog_s,
                 )
-                before_sampling = not traj.turns and summary.num_turns == 0
+                # Without tracking the external agent may already have acted.
+                before_sampling = self._policy_client is not None and not traj.turns and summary.num_turns == 0
             except Exception as exc:
+                if self._policy_client is None and env is not None and not isinstance(env, HarnessEnvironment):
+                    raise  # Missing policy is a configuration error. Retrying cannot fix it.
                 # A watchdog or unexpected exception loses the partial trajectory.
                 # Only a failed allocation is known to have preceded all actions.
                 before_sampling = env is None
@@ -221,6 +229,9 @@ class EpisodeRunner:
                 role=role,
                 trainable=trainable,
             )
+
+        if self._policy_client is None:
+            raise ValueError("Step-based environments require a policy_client.")
 
         episode_id = f"ep-{uuid.uuid4().hex[:10]}"
         turns: list[TurnEvent] = []
@@ -442,7 +453,7 @@ class EpisodeRunner:
                     group_id=group_id,
                     task_id=task.task_id,
                     role=role,
-                    trainable=trainable,
+                    trainable=trainable and bool(turns),
                     status=status,
                 ),
                 turns=turns,
