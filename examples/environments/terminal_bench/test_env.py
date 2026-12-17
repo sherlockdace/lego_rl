@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
 from examples.environments.terminal_bench.env import HarborTaskAdapter, create_env
 from lego_rl.env import Action, ToolCall, TrajectorySummary, VerifyStatus
-from lego_rl.sandbox import LocalSubprocessSandboxProvider
+from lego_rl.sandbox import ExecResult, LocalSubprocessSandboxProvider
 
 
 @pytest.mark.asyncio
@@ -158,6 +159,48 @@ async def test_harbor_reward_txt_reward_json_and_anti_hacking_purge(tmp_path: Pa
     assert res_partial.components["subtest_a"] == 1.0
     assert res_partial.diagnostics["reward_source"] == "reward.json"
     await env_partial.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("failure", "stage"), [
+    ("prepare", "prepare_verifier"),
+    ("upload", "upload_hidden_tests"),
+    ("chmod", "upload_hidden_tests"),
+    ("read", "read_reward"),
+    ("strict_read", "read_reward"),
+])
+async def test_verifier_io_failures_are_not_scores(tmp_path: Path, failure: str, stage: str) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "instruction.md").write_text("Solve task.")
+    (tmp_path / "tests/test.sh").write_text('echo 0 > "$HARBOR_VERIFIER_DIR/reward.txt"\nexit 0\n')
+    task = HarborTaskAdapter.load_task_dir(tmp_path)
+    provider = LocalSubprocessSandboxProvider(base_dir=tmp_path / "work")
+    if failure == "upload":
+        provider.upload_bytes = AsyncMock(side_effect=ConnectionError("upload failed"))
+    elif failure in ("read", "strict_read"):
+        provider.download_bytes = AsyncMock(side_effect=TimeoutError("download failed"))
+    else:
+        execute = provider.exec
+
+        async def fail_setup(handle, command, **kwargs):
+            if failure == "prepare" and command.startswith("rm "):
+                return ExecResult(exit_code=1, stderr="cleanup failed")
+            if failure == "chmod" and command.startswith("chmod "):
+                return ExecResult(exit_code=-1, timed_out=True)
+            return await execute(handle, command, **kwargs)
+
+        provider.exec = fail_setup
+
+    env = create_env(provider, strict_reward_file=failure == "strict_read")
+    try:
+        await env.reset(task)
+        await env.step(Action(raw_text="done"))
+        result = await env.verify(TrajectorySummary(task_id=task.task_id))
+        assert result.status == VerifyStatus.INFRA_ERROR
+        assert result.diagnostics["stage"] == stage
+    finally:
+        await env.close()
+    assert provider.active_count == 0
 
 
 def test_harbor_dataset_cache_discovery_shuffle_and_hold_out_split(tmp_path: Path) -> None:

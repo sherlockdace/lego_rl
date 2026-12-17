@@ -17,7 +17,8 @@
    - `step()` 阶段沙箱内**不存在**任何隐藏测试文件；
    - `verify()` 注入测试前，先强制执行 `rm -rf /tests /logs/verifier/reward.txt /logs/verifier/reward.json`，**彻底清除模型在 `step()` 阶段可能伪造的满分文件或符号链接陷阱**；
    - 自动为 `.sh` 脚本赋可执行权限，并对未显式声明 `WORKDIR` 的镜像做 `PWD != /` 保护（防止部分 Harbor `test.sh` 检测到 `PWD=/` 早退）；
-   - 严格按 Harbor 规范优先解析 `/logs/verifier/reward.txt`（支持 `[0, 1]` 连续部分分，解决 `test.sh` 写 `0.0` 但 `exit 0` 的误判问题）与 `/logs/verifier/reward.json`（自动提取数值指标写入 `RewardResult.components`），未产出奖励文件时默认回退 `exit_code == 0`（或设 `strict_reward_file: true` 强制要求奖励文件）。
+   - 优先读取 `/logs/verifier/reward.txt`，其次读取 `reward.json`。只有确认两个文件都不存在时，才允许按退出码判分。设置 `strict_reward_file: true` 后，缺失奖励文件计 0 分。空文件按格式错误处理。
+   - 清理旧文件、上传隐藏测试、设置脚本权限、查找或下载奖励文件失败时，返回 `INFRA_ERROR`，不计入评分。测试命令自身耗尽时间预算仍计 0 分。
 3. **无采样偏置重试与冷启动限流（[`configs/verl_grpo.yaml`](configs/verl_grpo.yaml)）**：
    - `lego_rl.sandbox.max_concurrent_acquires: 16` 限制瞬时容器冷启动/构建并发峰值；
    - `lego_rl.rollout.retry_after_first_turn: false` 仅对首轮采样前的镜像拉取/启动抖动无偏重试，对模型行动后引发的容器崩溃直接作为 `INFRA_ERROR` 剔除，配合 `min_group_size: 6` 消除 GRPO 组内正向 Selection Bias。

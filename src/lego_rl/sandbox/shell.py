@@ -33,6 +33,7 @@ from lego_rl.env.tools import (
     ToolDefinition,
     ToolEnvironment,
     ToolError,
+    ToolInfraError,
     build_tool_definition,
 )
 from lego_rl.env.verifier import VerifierLike, VerifyContext
@@ -93,7 +94,11 @@ async def _exec_bash_command(
 ) -> str:
     if not isinstance(raw_command, str):
         raise ToolError("Tool 'bash' requires a string 'command' argument.")
-    exec_res = await provider.exec(handle, raw_command, timeout_s=timeout_s)
+    try:
+        exec_res = await provider.exec(handle, raw_command, timeout_s=timeout_s)
+    except TimeoutError as exc:
+        # Only an explicit timed_out result confirms the command exhausted its budget.
+        raise ToolInfraError(f"Sandbox exec RPC timed out: {exc}") from exc
     if exec_res.timed_out:
         raise TimeoutError(
             f"{exec_res.stdout}\n{exec_res.stderr}\n[Command timed out after {timeout_s}s]".strip()

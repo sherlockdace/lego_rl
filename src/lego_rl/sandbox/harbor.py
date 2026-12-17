@@ -225,19 +225,16 @@ class HarborSandboxProvider(SandboxProvider):
         effective_cwd = cwd if cwd is not None else spec.workdir
         timeout_sec = max(1, math.ceil(timeout_s))
         start = time.monotonic()
-        try:
-            raw = await asyncio.wait_for(
-                backend.exec(
-                    command,
-                    cwd=effective_cwd,
-                    env=merged_env,
-                    timeout_sec=timeout_sec,
-                ),
-                timeout=timeout_s + 5.0,
-            )
-        except TimeoutError:
-            duration_ms = (time.monotonic() - start) * 1000.0
-            return ExecResult(exit_code=-1, timed_out=True, duration_ms=duration_ms)
+        # The outer deadline guards the backend call. Only the backend can report a command timeout.
+        raw = await asyncio.wait_for(
+            backend.exec(
+                command,
+                cwd=effective_cwd,
+                env=merged_env,
+                timeout_sec=timeout_sec,
+            ),
+            timeout=timeout_s + 5.0,
+        )
         duration_ms = (time.monotonic() - start) * 1000.0
 
         stdout_bytes = (getattr(raw, "stdout", "") or "").encode("utf-8", errors="replace")

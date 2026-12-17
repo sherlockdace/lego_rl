@@ -135,7 +135,7 @@ class SandboxProvider(ABC):
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
-        """Execute a command inside the sandbox with timeout and output bounds."""
+        """Return timed_out=True for a command deadline. Raise on transport or backend failure."""
 
     @abstractmethod
     async def upload_bytes(self, handle: SandboxHandle, remote_path: str, data: bytes) -> None:

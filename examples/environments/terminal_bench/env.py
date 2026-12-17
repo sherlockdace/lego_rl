@@ -29,7 +29,6 @@ from lego_rl.env import Environment, RewardResult, TaskSpec, VerifyContext, Veri
 from lego_rl.sandbox import (
     LocalSubprocessSandboxProvider,
     SandboxEnvironment,
-    SandboxHandle,
     SandboxProvider,
     SandboxSpec,
     upload_files,
@@ -231,34 +230,26 @@ def _normalize_test_target_path(rel_path: str, *, containerized: bool) -> str:
     return f"/{clean.as_posix()}" if containerized else clean.as_posix()
 
 
-async def _read_sandbox_text(provider: SandboxProvider, handle: SandboxHandle, path: str) -> str | None:
-    try:
-        text = (await provider.download_bytes(handle, path)).decode("utf-8", errors="replace").strip()
-        return text or None
-    except Exception:
-        return None
-
-
-async def _extract_harbor_reward(
-    provider: SandboxProvider,
-    handle: SandboxHandle,
+def _parse_harbor_reward(
+    source: str,
+    text: str,
     *,
     verifier_dir: str,
     exit_code: int,
     strict_reward_file: bool,
 ) -> tuple[float, str, dict[str, float], str | None]:
-    if (txt := await _read_sandbox_text(provider, handle, f"{verifier_dir}/reward.txt")) is not None:
+    if source == "reward.txt":
         try:
-            val = float(txt.splitlines()[0].strip())
+            val = float(text.partition("\n")[0].strip())
             if not math.isfinite(val):
                 raise ValueError("non-finite reward")
             return val, "reward.txt", {}, None
         except ValueError as exc:
             return 0.0, "reward.txt", {}, f"Malformed reward.txt: {exc}"
 
-    if (js := await _read_sandbox_text(provider, handle, f"{verifier_dir}/reward.json")) is not None:
+    if source == "reward.json":
         try:
-            data = json.loads(js)
+            data = json.loads(text)
             if isinstance(data, dict):
                 nums = {
                     str(k): float(v)
@@ -268,7 +259,7 @@ async def _extract_harbor_reward(
                 if nums:
                     val = nums["reward"] if "reward" in nums else next(iter(nums.values()))
                     return val, "reward.json", nums, None
-            return 0.0, "reward.json", {}, f"Unsupported reward.json: {js[:100]!r}"
+            return 0.0, "reward.json", {}, f"Unsupported reward.json: {text[:100]!r}"
         except (ValueError, json.JSONDecodeError) as exc:
             return 0.0, "reward.json", {}, f"Malformed reward.json: {exc}"
 
@@ -327,6 +318,14 @@ def make_post_rollout_test_verifier(
             cmd = f'if [ "$PWD" = "/" ]; then cd {shlex.quote(fallback_container_workdir)} 2>/dev/null || cd /tmp; fi; {cmd}'
         exec_cwd = handle.workdir if containerized else None
 
+        async def checked_exec(command: str) -> str:
+            """Require verifier housekeeping commands to succeed before using their results."""
+            result = await provider.exec(handle, command, timeout_s=min(15.0, timeout_s), cwd=exec_cwd)
+            if result.timed_out or result.exit_code != 0:
+                raise RuntimeError(f"exit_code={result.exit_code}, timed_out={result.timed_out}: {result.stderr}")
+            return result.stdout.strip()
+
+        stage = "prepare_verifier"
         try:
             # Purge any agent-planted `/tests` symlinks or fake `/logs/verifier/reward.*` files first.
             prep_cmd = (
@@ -334,45 +333,47 @@ def make_post_rollout_test_verifier(
                 f"{shlex.quote(f'{verifier_dir}/reward.txt')} {shlex.quote(f'{verifier_dir}/reward.json')} && "
                 f"mkdir -p -- {shlex.quote(tests_root)} {shlex.quote(verifier_dir)}"
             )
-            await provider.exec(handle, prep_cmd, timeout_s=min(15.0, timeout_s), cwd=exec_cwd)
+            await checked_exec(prep_cmd)
+            stage = "upload_hidden_tests"
+            await upload_files(provider, handle, files_to_upload)
+            if sh_files := [shlex.quote(p) for p in files_to_upload if p.endswith(".sh")]:
+                await checked_exec(f"chmod +x {' '.join(sh_files)}")
 
-            try:
-                if files_to_upload:
-                    await upload_files(provider, handle, files_to_upload)
-                if sh_files := [shlex.quote(p) for p in files_to_upload if p.endswith(".sh")]:
-                    await provider.exec(
-                        handle, f"chmod +x -- {' '.join(sh_files)}", timeout_s=min(15.0, timeout_s), cwd=exec_cwd
-                    )
-            except (ValueError, OSError) as exc:
+            stage = "run_tests"
+            exec_res = await provider.exec(
+                handle, cmd, timeout_s=timeout_s, cwd=exec_cwd, env={"HARBOR_VERIFIER_DIR": verifier_dir}
+            )
+            if exec_res.timed_out:
                 return RewardResult(
                     reward=0.0,
                     success=False,
                     components={"tests": 0.0, "test_passed": 0.0},
                     status=VerifyStatus.OK,
-                    diagnostics={"stage": "upload_hidden_tests", "error": str(exc)},
+                    diagnostics={"timed_out": True, "stdout": exec_res.stdout, "stderr": exec_res.stderr},
                 )
 
-            exec_res = await provider.exec(
-                handle, cmd, timeout_s=timeout_s, cwd=exec_cwd, env={"HARBOR_VERIFIER_DIR": verifier_dir}
+            # Providers report missing files differently. Confirm absence before using the exit code.
+            stage = "read_reward"
+            source = await checked_exec(
+                f"cd {shlex.quote(verifier_dir)} && "
+                "if [ -e reward.txt ]; then echo reward.txt; "
+                "elif [ -e reward.json ]; then echo reward.json; else echo missing; fi"
             )
+            text = ""
+            if source in ("reward.txt", "reward.json"):
+                data = await provider.download_bytes(handle, f"{verifier_dir}/{source}")
+                text = data.decode("utf-8", errors="replace").strip()
+            elif source != "missing":
+                raise RuntimeError(f"Unexpected reward file lookup result: {source!r}")
         except Exception as exc:
             return RewardResult(
                 reward=0.0,
                 status=VerifyStatus.INFRA_ERROR,
-                diagnostics={"error": f"Verifier sandbox error: {exc}"},
+                diagnostics={"stage": stage, "error": f"Verifier sandbox error: {exc}"},
             )
 
-        if exec_res.timed_out:
-            return RewardResult(
-                reward=0.0,
-                success=False,
-                components={"tests": 0.0, "test_passed": 0.0},
-                status=VerifyStatus.OK,
-                diagnostics={"timed_out": True, "stdout": exec_res.stdout, "stderr": exec_res.stderr},
-            )
-
-        reward, source, extra, parse_err = await _extract_harbor_reward(
-            provider, handle, verifier_dir=verifier_dir, exit_code=exec_res.exit_code, strict_reward_file=strict_reward_file
+        reward, source, extra, parse_err = _parse_harbor_reward(
+            source, text, verifier_dir=verifier_dir, exit_code=exec_res.exit_code, strict_reward_file=strict_reward_file
         )
         diagnostics: dict[str, Any] = {
             "reward_source": source,

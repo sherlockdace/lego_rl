@@ -40,6 +40,8 @@
 
 [SandboxProvider](../../src/lego_rl/sandbox/spi.py) 定义五个异步操作。调用方用 `await provider.acquire(spec)` 获取句柄，在同一租约中调用 `exec`、`upload_bytes`、`download_bytes`，并在 finally 中调用 `await provider.release(handle)`。`exec` 的 `timeout_s`、`cwd`、`env` 和 `release` 的 `dirty` 只能按关键字传入。无状态实现应声明 `supports_persistent_workspace = False`。快照是可选能力。
 
+命令耗尽自身预算时，Provider 返回 `ExecResult(timed_out=True)`，bash 工具将其报告为 `StepStatus.TIMEOUT`。若 `exec` 抛出 `TimeoutError`，或 Harbor 适配器等待后端返回时超时，bash 工具报告 `StepStatus.INFRA_ERROR`。自定义后端应将已确认的命令超时转换为显式结果，避免把服务故障计入任务评分。
+
 `SandboxSpec` 定义镜像、构建目录、工作目录、资源、网络、租期、输出限制、环境变量与标签。具体生效范围由后端决定。默认网络字段为 `none`，本地子进程没有网络隔离。配置字段见[配置参考](../guides/configuration-reference.md)。
 
 ## 5. 租约、隔离与故障

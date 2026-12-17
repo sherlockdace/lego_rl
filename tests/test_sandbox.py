@@ -7,14 +7,16 @@ import base64
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
-from lego_rl.env import Action, RewardResult, TaskSpec, ToolCall, TrajectorySummary, VerifyContext, VerifyStatus
+from lego_rl.env import Action, RewardResult, StepStatus, TaskSpec, ToolCall, TrajectorySummary, VerifyContext, VerifyStatus
 from lego_rl.sandbox import (
     CleanRoomOutcome,
     CleanRoomVerifier,
+    ExecResult,
     HarborSandboxProvider,
     K8sSandboxProvider,
     LocalSubprocessSandboxProvider,
@@ -95,6 +97,30 @@ async def test_local_sandbox_bounded_output_timeout_kill_and_reaper(
     with pytest.raises(KeyError, match="expired"):
         await provider.download_bytes(handle, "late")
     assert await provider.reap_expired() == 1
+    assert provider.active_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["custom", "harbor"])
+async def test_bash_distinguishes_rpc_timeout_from_command_timeout(backend: str) -> None:
+    service = AsyncMock()
+    service.exec.side_effect = [ExecResult(exit_code=-1, timed_out=True), TimeoutError("RPC unavailable")]
+    if backend == "harbor":
+        provider = HarborSandboxProvider(backend_factory=lambda spec: service)
+    else:
+        provider = LocalSubprocessSandboxProvider()
+        provider.exec = service.exec
+    env = SandboxEnvironment(provider, verifier=lambda ctx: RewardResult(reward=1.0))
+    action = Action(raw_text="", tool_calls=[ToolCall(id="1", name="bash", arguments={"command": "pwd"})])
+    try:
+        await env.reset(TaskSpec(task_id="timeouts"))
+        command = await env.step(action)
+        assert command.status == StepStatus.TIMEOUT and not command.done
+        rpc = await env.step(action)
+        assert rpc.status == StepStatus.INFRA_ERROR and rpc.done
+        assert "RPC unavailable" in rpc.error_detail
+    finally:
+        await env.close()
     assert provider.active_count == 0
 
 
